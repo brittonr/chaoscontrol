@@ -993,8 +993,6 @@ impl SimulationController {
                 self.vms[i].vm.dlog_tick_marker(self.tick);
             }
 
-            self.release_expired_fault_windows()?;
-
             // Step each VM by quantum exits (round-robin)
             for i in 0..self.vms.len() {
                 match self.vms[i].status {
@@ -1131,6 +1129,9 @@ impl SimulationController {
 
             // Advance global tick after every checked round effect.
             self.tick = next_tick;
+            // A snapshot at the new tick must not retain a window that ended here.
+            // r[impl chaoscontrol.fault_surface.clock_freeze]
+            self.release_expired_fault_windows()?;
 
             // Poll and apply faults.
             let attempts = self

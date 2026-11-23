@@ -2057,8 +2057,7 @@ impl Explorer {
                     controller.restore_all(snap)?;
                 }
                 timings.restore_ms += started.elapsed().as_secs_f64() * 1000.0;
-                // Reset all VMs to Running — snapshots may have been taken
-                // after idle detection paused a VM.
+                // Resume scheduler-idle slots; process faults remain in effect.
                 controller.reset_vm_statuses();
             }
 

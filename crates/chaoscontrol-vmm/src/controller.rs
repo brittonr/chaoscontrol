@@ -3518,13 +3518,15 @@ impl SimulationController {
         combined
     }
 
-    /// Reset all VM statuses to Running and the tick counter to a
-    /// snapshot's tick. Called implicitly by `restore_all`, but
-    /// exposed for manual control.
+    /// Resume slots paused only by the scheduler after restoring a branch parent.
+    /// Fault-owned statuses and pending process observations remain authoritative.
+    // r[impl chaoscontrol.fault_outcomes.snapshot_state]
     pub fn reset_vm_statuses(&mut self) {
         self.assert_controller_healthy();
         for slot in &mut self.vms {
-            slot.status = VmStatus::Running;
+            if slot.status == VmStatus::Paused && slot.process_fault_attempt.is_none() {
+                slot.status = VmStatus::Running;
+            }
         }
     }
 

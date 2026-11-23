@@ -430,3 +430,59 @@ fn pending_surface_vectors_cannot_omit_vm_slots_at_restore_preflight() {
         );
     }
 }
+
+// r[verify chaoscontrol.fault_outcomes.snapshot_state]
+#[test]
+fn reset_after_restore_preserves_process_fault_attempts() {
+    for fault in [
+        Fault::ProcessKill { target: 0 },
+        Fault::ProcessPause {
+            target: 0,
+            duration_ns: 3 * NANOSECONDS_PER_SIMULATION_TICK,
+        },
+        Fault::ProcessRestart { target: 0 },
+    ] {
+        let mut controller = controller_with_nodes(1);
+        if matches!(fault, Fault::ProcessRestart { .. }) {
+            let slot = &mut controller.vms[0];
+            slot.initial_snapshot = Some(slot.vm.snapshot().unwrap());
+            controller
+                .apply_fault(&Fault::ProcessKill { target: 0 })
+                .unwrap();
+        }
+        controller.apply_fault(&fault).unwrap();
+        let parent = serialized_snapshot(&mut controller);
+        assert!(parent.process_fault_attempt[0].is_some(), "{fault:?}");
+        assert!(!matches!(
+            parent.vm_snapshots[0].1,
+            VmStatus::Running | VmStatus::Paused
+        ));
+        controller.restore_all(&parent).unwrap();
+        controller.reset_vm_statuses();
+        controller
+            .begin_counterfactual_fault_run(FaultSchedule::new())
+            .unwrap();
+        let child = serialized_snapshot(&mut controller);
+        assert_eq!(
+            child.vm_snapshots[0].1, parent.vm_snapshots[0].1,
+            "{fault:?}"
+        );
+        assert_eq!(
+            child.process_fault_attempt, parent.process_fault_attempt,
+            "{fault:?}"
+        );
+        controller.restore_all(&child).unwrap();
+    }
+}
+
+#[test]
+fn reset_after_restore_resumes_an_idle_slot() {
+    let mut controller = controller_with_nodes(1);
+    controller.vms[0].status = VmStatus::Paused;
+    let parent = serialized_snapshot(&mut controller);
+    controller.restore_all(&parent).unwrap();
+    controller.reset_vm_statuses();
+    let child = serialized_snapshot(&mut controller);
+    assert_eq!(child.vm_snapshots[0].1, VmStatus::Running);
+    assert_eq!(child.process_fault_attempt[0], None);
+}

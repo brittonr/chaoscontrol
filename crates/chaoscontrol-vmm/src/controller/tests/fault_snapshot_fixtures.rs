@@ -59,6 +59,33 @@ fn serialized_snapshot(controller: &mut SimulationController) -> SimulationSnaps
     ciborium::de::from_reader(bytes.as_slice()).unwrap()
 }
 
+// r[verify chaoscontrol.fault_surface.clock_freeze]
+#[test]
+fn reset_after_restore_accepts_a_snapshot_at_the_clock_release_tick() {
+    const RELEASE_TICK: u64 = 1;
+    let mut controller = controller_with_nodes(1);
+    controller
+        .apply_fault(&Fault::ClockFreeze {
+            target: 0,
+            duration_ticks: RELEASE_TICK,
+        })
+        .unwrap();
+    let frozen = serialized_snapshot(&mut controller);
+    assert_eq!(
+        frozen.clock_freeze[0].map(|(_, tick)| tick),
+        Some(RELEASE_TICK)
+    );
+    controller.restore_all(&frozen).unwrap();
+
+    // An idle slot still advances the controller's logical clock.
+    controller.vms[0].status = VmStatus::Paused;
+    controller.step_round().unwrap();
+    let boundary = serialized_snapshot(&mut controller);
+    assert_eq!(boundary.tick, RELEASE_TICK);
+    assert_eq!(boundary.clock_freeze[0], None);
+    controller.restore_all(&boundary).unwrap();
+}
+
 #[test]
 fn throttle_snapshot_restores_exact_budget_and_release_and_rejects_drift() {
     // r[verify chaoscontrol.fault_mechanisms.fixtures]

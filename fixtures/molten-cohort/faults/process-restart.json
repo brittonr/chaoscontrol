@@ -3,7 +3,7 @@
   "faults": [],
   "process_faults": [
     {
-      "at_tick": 60,
+      "at_tick": 100,
       "vm": 1,
       "target": "molten-node",
       "action": "restart",

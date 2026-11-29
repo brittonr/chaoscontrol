@@ -1,7 +1,7 @@
 # Molten cohort guest contract
 
 Contract id: `chaoscontrol.molten-cohort-guest.v1`.
-Cairn change: [`add-molten-bounded-cohort`](../.cairn/changes/add-molten-bounded-cohort/proposal.md).
+Cairn change: [`add-molten-bounded-cohort`](../.cairn/archive/2026-11-29-add-molten-bounded-cohort/proposal.md) (archived; accepted spec [`molten-bounded-cohort`](../.cairn/specs/molten-bounded-cohort/spec.md)).
 Aspen counterpart: `docs/chaoscontrol-guest-node.md` in brittonr/aspen (guest node
 schema `molten.chaoscontrol-guest.v1`).
 

@@ -1,5 +1,6 @@
 // r[verify chaoscontrol.molten_cohort.intake]
 // r[verify chaoscontrol.molten_cohort.experimental_trust]
+// r[verify chaoscontrol.molten_cohort.validation]
 use super::*;
 use crate::observation::{
     projection_ref, Bounds, MarkerPolicy, Participant, PROFILE_SCHEMA, SCHEMA,

@@ -77,6 +77,9 @@ pub struct ProtocolObservationCollector {
     drains: Vec<Drain>,
     retained_bytes: u64,
     rejections: ProtocolCollectionRejections,
+    /// Highest source sequence a decoded envelope or drain named. Taking the
+    /// retained records keeps it; only a reset (restore) clears it.
+    highest_sequence: u64,
 }
 
 impl ProtocolObservationCollector {
@@ -88,6 +91,7 @@ impl ProtocolObservationCollector {
             drains: Vec::new(),
             retained_bytes: 0,
             rejections: ProtocolCollectionRejections::default(),
+            highest_sequence: 0,
         }
     }
 
@@ -125,6 +129,7 @@ impl ProtocolObservationCollector {
             self.reject_malformed();
             return;
         };
+        self.highest_sequence = self.highest_sequence.max(observation.source_sequence);
         let Ok(encoded) = serde_json::to_vec(&observation) else {
             self.reject_malformed();
             return;
@@ -151,6 +156,7 @@ impl ProtocolObservationCollector {
             self.reject_malformed();
             return;
         };
+        self.highest_sequence = self.highest_sequence.max(drain.last_sequence);
         if self.drains.len() as u64 >= self.limits.drains {
             self.rejections.drain_bound = self.rejections.drain_bound.saturating_add(1);
             return;
@@ -177,16 +183,21 @@ impl ProtocolObservationCollector {
     ///
     /// A controller restart restores the boot snapshot, which clears the
     /// collector. Carrying the earlier records keeps the pre-restart stream
-    /// visible, so a restarted producer that repeats source sequences under
-    /// the same generation assembles as conflicting instead of silently
-    /// replacing its history. Earlier rejection counts are added back, and
-    /// retention bounds still apply.
+    /// visible, and carrying `highest_sequence` (the pre-restart
+    /// [`Self::highest_sequence`], which outlives records the runner already
+    /// took) lets the restarted producer resume after it through
+    /// [`Self::resume_sequence`]. A producer that still repeats source
+    /// sequences under the same generation assembles as conflicting instead
+    /// of silently replacing its history. Earlier rejection counts are added
+    /// back, and retention bounds still apply.
     pub fn carry(
         &mut self,
         records: Vec<ProtocolObservation>,
         drains: Vec<Drain>,
         rejections: ProtocolCollectionRejections,
+        highest_sequence: u64,
     ) {
+        self.highest_sequence = self.highest_sequence.max(highest_sequence);
         let carried = &mut self.rejections;
         carried.malformed = carried.malformed.saturating_add(rejections.malformed);
         carried.scheduler_claimed = carried
@@ -227,6 +238,18 @@ impl ProtocolObservationCollector {
         std::mem::take(&mut self.records)
     }
 
+    /// Highest source sequence named by any envelope or drain this collector
+    /// decoded or carried since construction or the last reset; 0 for none.
+    pub fn highest_sequence(&self) -> u64 {
+        self.highest_sequence
+    }
+
+    /// The next source sequence a producer on this VM must use: one after
+    /// [`Self::highest_sequence`].
+    pub fn resume_sequence(&self) -> u64 {
+        self.highest_sequence.saturating_add(1)
+    }
+
     /// Canonical bytes currently retained for this VM.
     pub fn retained_bytes(&self) -> u64 {
         self.retained_bytes
@@ -246,6 +269,7 @@ impl ProtocolObservationCollector {
         self.drains.clear();
         self.retained_bytes = 0;
         self.rejections = ProtocolCollectionRejections::default();
+        self.highest_sequence = 0;
     }
 
     fn reject_malformed(&mut self) {
@@ -527,8 +551,9 @@ mod tests {
         let records = collector.take_records();
         let drains = collector.take_drains();
         let rejections = collector.rejections();
+        let highest = collector.highest_sequence();
         collector.reset();
-        collector.carry(records, drains, rejections);
+        collector.carry(records, drains, rejections, highest);
         collect(&mut collector, &envelope());
         // The restarted producer repeated sequence 1: both stay visible.
         assert_eq!(collector.records().len(), 2);
@@ -546,10 +571,58 @@ mod tests {
             carried,
             carried_drains,
             ProtocolCollectionRejections::default(),
+            0,
         );
         assert_eq!(bounded.records().len(), 1);
         assert_eq!(bounded.rejections().record_bound, 1);
         assert_eq!(bounded.rejections().drain_bound, 1);
+    }
+
+    // r[verify chaoscontrol.molten_cohort.inline_projection]
+    #[test]
+    fn resume_sequence_outlives_taken_records_and_carries_across_restart() {
+        let mut collector = ProtocolObservationCollector::default();
+        assert_eq!(
+            collector.resume_sequence(),
+            1,
+            "an empty stream starts at 1"
+        );
+        let mut third = envelope();
+        third["source_sequence"] = json!(3);
+        collect(&mut collector, &third);
+        assert_eq!(collector.take_records().len(), 1);
+        assert_eq!(
+            collector.resume_sequence(),
+            4,
+            "taking records keeps the mark"
+        );
+        let mut drain = drain_value();
+        drain["last_sequence"] = json!(5);
+        collector.collect_drain(&serde_json::to_vec(&drain).unwrap());
+        assert_eq!(
+            collector.resume_sequence(),
+            6,
+            "a drain's last sequence counts"
+        );
+
+        // A whole-VM restart resets the collector, then carries the mark.
+        let highest = collector.highest_sequence();
+        collector.reset();
+        assert_eq!(
+            collector.resume_sequence(),
+            1,
+            "a restore forgets the abandoned branch"
+        );
+        collector.carry(
+            Vec::new(),
+            Vec::new(),
+            ProtocolCollectionRejections::default(),
+            highest,
+        );
+        assert_eq!(collector.resume_sequence(), 6);
+        // A malformed envelope names no sequence and moves nothing.
+        collector.collect(b"not-json", SCHEDULER);
+        assert_eq!(collector.resume_sequence(), 6);
     }
 
     mod guest_history {

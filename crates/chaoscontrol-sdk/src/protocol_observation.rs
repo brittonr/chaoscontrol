@@ -127,6 +127,15 @@ impl ProtocolObservationProducer {
         self.next_sequence
     }
 
+    /// Continue the stream at `next_sequence`, never moving it backward.
+    ///
+    /// A producer rebuilt after a whole-VM restart passes
+    /// [`vmm_resume_sequence`], so it does not repeat the sequences the VMM
+    /// carried across the restart under the same generation.
+    pub fn resume_at(&mut self, next_sequence: u64) {
+        self.next_sequence = self.next_sequence.max(next_sequence);
+    }
+
     /// Losses recorded since construction.
     pub fn dropped(&self) -> u64 {
         self.dropped
@@ -231,6 +240,17 @@ impl ProtocolObservationProducer {
     }
 }
 
+/// The next source sequence after this VM's retained protocol stream, which
+/// the VMM carries across a whole-VM restart: 1 on a first boot, and one after
+/// the highest sequence used before the restart afterwards. `None` when the
+/// SDK is disabled or the VMM did not answer; a producer then keeps its own
+/// count.
+pub fn vmm_resume_sequence() -> Option<u64> {
+    let (next_sequence, status) =
+        crate::transport::hypercall_simple(chaoscontrol_protocol::CMD_PROTOCOL_RESUME_SEQUENCE, 0);
+    (status == chaoscontrol_protocol::STATUS_OK && next_sequence > 0).then_some(next_sequence)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,6 +278,26 @@ mod tests {
         assert_eq!(producer.dropped(), 1);
         producer.record_dropped(2);
         assert_eq!(producer.dropped(), 3);
+    }
+
+    #[test]
+    fn resume_continues_the_stream_and_never_rewinds() {
+        let mut producer = producer();
+        producer.resume_at(5);
+        assert_eq!(producer.observe(REF, REF, None).unwrap(), 5);
+        producer.resume_at(2);
+        assert_eq!(
+            producer.next_sequence(),
+            6,
+            "a lower resume point never rewinds"
+        );
+        if !crate::is_in_vm() {
+            assert_eq!(
+                vmm_resume_sequence(),
+                None,
+                "a disabled SDK invents no sequence"
+            );
+        }
     }
 
     #[test]

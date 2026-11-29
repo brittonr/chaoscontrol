@@ -5593,16 +5593,24 @@ impl DeterministicVm {
         self.protocol_observations.take_drains()
     }
 
-    /// Re-admit protocol records and drains retained before a whole-VM
-    /// restart; see [`crate::protocol_observation::ProtocolObservationCollector::carry`].
+    /// Re-admit protocol records, drains and the highest producer sequence
+    /// retained before a whole-VM restart; see
+    /// [`crate::protocol_observation::ProtocolObservationCollector::carry`].
     pub fn carry_protocol_evidence(
         &mut self,
         records: Vec<chaoscontrol_smr::observation::ProtocolObservation>,
         drains: Vec<chaoscontrol_smr::observation::Drain>,
         rejections: crate::protocol_observation::ProtocolCollectionRejections,
+        highest_sequence: u64,
     ) {
         self.protocol_observations
-            .carry(records, drains, rejections);
+            .carry(records, drains, rejections, highest_sequence);
+    }
+
+    /// Highest protocol source sequence this VM's producer has used since
+    /// boot or the last restore, including records the runner already took.
+    pub fn protocol_highest_sequence(&self) -> u64 {
+        self.protocol_observations.highest_sequence()
     }
 
     /// Retained protocol-observation bytes and rejection counts.
@@ -5736,6 +5744,12 @@ impl DeterministicVm {
             // idle reset already happened at the VMCALL boundary; the command
             // itself carries no state.
             (0, chaoscontrol_protocol::STATUS_OK)
+        } else if page.command == chaoscontrol_protocol::CMD_PROTOCOL_RESUME_SEQUENCE {
+            // A restarted producer continues after the stream the VMM carried.
+            (
+                self.protocol_observations.resume_sequence(),
+                chaoscontrol_protocol::STATUS_OK,
+            )
         } else if page.command == chaoscontrol_protocol::CMD_PROCESS_FAULT_POLL {
             response_payload = true;
             match self.fault_engine.write_process_fault_response(&mut page) {

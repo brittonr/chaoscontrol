@@ -227,14 +227,21 @@ fn runnable_watchdog_retry_limit(interval_us: i64) -> u32 {
     u32::try_from(intervals.max(1)).unwrap_or(u32::MAX)
 }
 
+/// The per-entry TSC write for a single-vCPU guest: the virtual counter when
+/// it is ahead of the guest-visible TSC, otherwise none. The guest TSC never
+/// moves backward under a running guest, whose TSC clocksource would stand
+/// still until the TSC caught up again.
+fn single_vcpu_entry_tsc_write(virtual_tsc: u64, guest_tsc: u64) -> Option<u64> {
+    (virtual_tsc > guest_tsc).then_some(virtual_tsc)
+}
+
 /// KVM TSS address — must be set before create_irq_chip.
 /// Placed at the top of the 32-bit address space (3 pages needed by KVM).
 const KVM_TSS_ADDRESS: usize = 0xfffb_d000;
 
 /// Get the current CLOCK_MONOTONIC time in nanoseconds.
 ///
-/// Used to synchronize KVM PIT's `count_load_time` with our virtual time.
-#[allow(dead_code)]
+/// Host-side operational diagnostics only; never guest-visible time.
 fn monotonic_ns() -> i64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -834,6 +841,9 @@ pub struct DeterministicVm {
     watchdog_microseconds: i64,
     /// Consecutive host-watchdog interrupts with no intervening guest exit.
     host_watchdog_retries: u32,
+    /// Host monotonic time and guest RIP at the first interrupt of the
+    /// current runnable retry series; operational diagnostics only.
+    host_watchdog_series_start: Option<(i64, u64)>,
 
     // Execution statistics
     exit_count: u64,
@@ -1460,6 +1470,7 @@ impl DeterministicVm {
                     .unwrap_or(SINGLE_VCPU_WATCHDOG_MICROSECONDS)
             },
             host_watchdog_retries: 0,
+            host_watchdog_series_start: None,
             last_kvm_pit_mode: 0xFF, // impossible value forces first sync
             exit_count: 0,
             diagnostic_controller_tick: None,
@@ -1861,11 +1872,10 @@ impl DeterministicVm {
 
     /// Write a specific TSC value to the active vCPU's IA32_TSC MSR.
     ///
-    /// KVM advances the guest-visible TSC based on real wall-clock time
-    /// between VM entries and exits. By writing our virtual TSC value
-    /// before every `vcpu.run()`, we ensure RDTSC always starts from a
-    /// deterministic value, eliminating jitter from variable exit counts
-    /// caused by host interrupts and serial polling.
+    /// KVM applies a host-initiated write only when it is at least one
+    /// second from the TSC it expects for this VM; a closer write counts as
+    /// synchronization and leaves the guest TSC advancing from its current
+    /// offset. Coarse mode fails if KVM rejects the MSR write.
     fn write_tsc_to_guest(&self, value: u64) -> Result<(), VmError> {
         use kvm_bindings::{kvm_msr_entry, Msrs};
 
@@ -1889,13 +1899,52 @@ impl DeterministicVm {
         Ok(())
     }
 
+    /// Read the active vCPU's guest-visible TSC (`IA32_TSC`).
+    fn read_guest_tsc(&self) -> Result<u64, VmError> {
+        const MSR_IA32_TSC: u32 = 0x10;
+
+        let mut msrs = kvm_bindings::Msrs::from_entries(&[kvm_bindings::kvm_msr_entry {
+            index: MSR_IA32_TSC,
+            ..Default::default()
+        }])
+        .map_err(|_| GuestMemoryWriteSnafu.build())?;
+        let read = self.vcpus[self.active_vcpu]
+            .get_msrs(&mut msrs)
+            .context(GetRegistersSnafu)?;
+        if read != 1 {
+            return Err(VmError::ProgressCapability {
+                message: "KVM did not return the guest TSC".into(),
+            });
+        }
+        Ok(msrs.as_slice()[0].data)
+    }
+
     /// Sync the virtual TSC to the guest vCPU before each run.
     ///
-    /// This is the critical determinism fix: it overwrites KVM's
-    /// real-time TSC drift with our deterministic counter so every
-    /// guest execution slice starts at an exact, reproducible value.
+    /// Coarse and multi-vCPU modes overwrite the guest TSC with the virtual
+    /// counter at every entry.
+    ///
+    /// A single-vCPU guest only ever moves forward. KVM treats a host
+    /// `IA32_TSC` write within one second of the TSC it expects as
+    /// synchronization and ignores it, so between such writes the guest TSC
+    /// advances with the host inside and between `KVM_RUN` calls and runs
+    /// ahead of the virtual counter, which advances only with exits. After a
+    /// host gap of more than a second (a VM held at the setup barrier, a
+    /// sibling VM computing without exits, a loaded host), KVM applies the
+    /// write instead and the guest TSC jumps back by all of that drift. The
+    /// guest's TSC clocksource then stands still until the TSC catches up,
+    /// and a guest polling its clock spins without an exit into the runnable
+    /// host watchdog. So the virtual counter is written only when it is
+    /// ahead of the guest TSC; see [`single_vcpu_entry_tsc_write`].
     fn sync_tsc_to_guest(&self) -> Result<(), VmError> {
-        self.write_tsc_to_guest(self.virtual_tsc.guest_read())
+        let virtual_tsc = self.virtual_tsc.guest_read();
+        if self.vcpus.len() == 1 && !self.coarse_mode() {
+            return match single_vcpu_entry_tsc_write(virtual_tsc, self.read_guest_tsc()?) {
+                Some(value) => self.write_tsc_to_guest(value),
+                None => Ok(()),
+            };
+        }
+        self.write_tsc_to_guest(virtual_tsc)
     }
 
     fn setup_boot_params(&self, initrd_info: Option<(u64, u64)>) -> Result<(), VmError> {
@@ -4283,6 +4332,28 @@ impl DeterministicVm {
         self.arm_preemption_timer(0);
     }
 
+    /// Log where a runnable single-vCPU guest was when its retry series
+    /// exceeded the runnable watchdog: host wall time of the series, guest
+    /// RIP and privilege level at its start and end, and the guest-visible
+    /// TSC against the virtual TSC written at each entry. Operational
+    /// diagnostics only; nothing here feeds a verdict.
+    fn log_runnable_watchdog_timeout(&self, vcpu: usize) {
+        let (start_ns, start_rip) = self.host_watchdog_series_start.unwrap_or((0, 0));
+        let elapsed_ms = monotonic_ns().saturating_sub(start_ns) / 1_000_000;
+        let rip = self.vcpus[vcpu].get_regs().map_or(0, |regs| regs.rip);
+        let cpl = self.vcpus[vcpu]
+            .get_sregs()
+            .map_or(u16::MAX, |sregs| sregs.cs.selector & 3);
+        let guest_tsc = self.read_guest_tsc().ok();
+        log::warn!(
+            "VM{} vCPU {vcpu} runnable watchdog: {} interrupts over {elapsed_ms} ms with no exit; \
+             rip {start_rip:#x} -> {rip:#x} cpl {cpl}; guest tsc {guest_tsc:?} virtual tsc {}",
+            self.vm_id,
+            self.host_watchdog_retries,
+            self.virtual_tsc.read(),
+        );
+    }
+
     /// Bind host-local execution helpers to the current worker thread.
     pub fn init_thread_timer(&mut self) -> Result<(), VmError> {
         let coarse = self.scheduler.progress_mode() == ProgressMode::KvmDebugBoundary;
@@ -4626,6 +4697,7 @@ impl DeterministicVm {
         let exact_progress_boundary_missing = !interrupted && !guest_progress_observed;
         if guest_progress_observed {
             self.host_watchdog_retries = 0;
+            self.host_watchdog_series_start = None;
         }
         if num_vcpus > 1 && exact_progress_boundary_missing {
             return Err(self.poison_after_possible_guest_progress(
@@ -5058,9 +5130,14 @@ impl DeterministicVm {
                         // timeout. Retries change no guest-visible state, exit
                         // count, or virtual time.
                         self.host_watchdog_retries = self.host_watchdog_retries.saturating_add(1);
+                        if self.host_watchdog_series_start.is_none() {
+                            let rip = self.vcpus[executed_vcpu].get_regs().map_or(0, |r| r.rip);
+                            self.host_watchdog_series_start = Some((monotonic_ns(), rip));
+                        }
                         if self.host_watchdog_retries
                             > runnable_watchdog_retry_limit(self.watchdog_microseconds)
                         {
+                            self.log_runnable_watchdog_timeout(executed_vcpu);
                             Err(VmError::HostWatchdogTimeout {
                                 vcpu: executed_vcpu,
                             })
@@ -5847,6 +5924,50 @@ mod runtime_readiness;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_vcpu_entry_tsc_write_only_moves_the_guest_tsc_forward() {
+        assert_eq!(single_vcpu_entry_tsc_write(10, 9), Some(10));
+        assert_eq!(single_vcpu_entry_tsc_write(10, 10), None);
+        assert_eq!(single_vcpu_entry_tsc_write(9, 10), None);
+        assert_eq!(single_vcpu_entry_tsc_write(u64::MAX, 0), Some(u64::MAX));
+        assert_eq!(single_vcpu_entry_tsc_write(0, u64::MAX), None);
+    }
+
+    /// A single-vCPU guest TSC that ran ahead of the virtual counter by more
+    /// than KVM's one-second synchronization window (a VM held at the setup
+    /// barrier while the host advanced its TSC) must not be rewound to the
+    /// virtual counter at the next entry: the guest clock would stand still
+    /// for the whole drift and a clock-polling guest would spin into the
+    /// runnable host watchdog. A virtual counter ahead of the guest TSC is
+    /// still written.
+    #[test]
+    fn single_vcpu_entry_sync_never_rewinds_the_guest_tsc() {
+        const DRIFT_SECONDS: u64 = 10;
+        let mut vm = DeterministicVm::new(VmConfig::default()).unwrap();
+        let one_second = u64::from(vm.virtual_tsc.tsc_khz()) * 1000;
+        let drift = one_second * DRIFT_SECONDS;
+        // KVM treats a host write of zero as synchronization, so the virtual
+        // counter starts one second in.
+        vm.virtual_tsc.set(one_second);
+        let ahead = vm.virtual_tsc.guest_read() + drift;
+        vm.write_tsc_to_guest(ahead).unwrap();
+        assert!(
+            vm.read_guest_tsc().unwrap() >= ahead,
+            "drift setup not applied"
+        );
+
+        vm.sync_tsc_to_guest().unwrap();
+        assert!(
+            vm.read_guest_tsc().unwrap() >= ahead,
+            "per-entry sync rewound the guest TSC"
+        );
+
+        vm.virtual_tsc.set(vm.read_guest_tsc().unwrap() + drift);
+        let virtual_ahead = vm.virtual_tsc.guest_read();
+        vm.sync_tsc_to_guest().unwrap();
+        assert!(vm.read_guest_tsc().unwrap() >= virtual_ahead);
+    }
 
     #[test]
     fn runnable_watchdog_bound_is_a_duration_not_an_interrupt_count() {

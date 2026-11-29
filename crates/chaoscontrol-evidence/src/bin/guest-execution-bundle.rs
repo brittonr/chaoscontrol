@@ -7,34 +7,56 @@
 //!   history through the consumer oracle, and writes a signed bundle.
 //! - `verify` re-measures a bundle and its signatures with no other input.
 //! - `trust-retire` deletes the campaign's secret key.
+//! - `replay-verdict` compares a retained campaign with a replay of its setup
+//!   checkpoint (`guest-cohort-run --replay-bundle`) and writes the replay
+//!   class.
+//! - `candidate-verdict` judges a newly bound candidate campaign against a
+//!   retained finding.
 //!
 //! Evidence class: `guest-execution`, claim `bounded-guest-observations`.
-//! Production trust, release signing and replay are non-claims.
+//! Production trust and release signing are non-claims; a replay verdict is
+//! replay evidence for its recorded inputs only.
 // r[impl chaoscontrol.molten_cohort.intake]
 // r[impl chaoscontrol.molten_cohort.experimental_trust]
 
+use chaoscontrol_evidence::cohort_replay::{
+    compare_replay, judge_candidate, CampaignFacts, Outcome, RunFacts, ViolationKey,
+    CANDIDATE_VERDICT_SCHEMA, REPLAY_VERDICT_SCHEMA,
+};
+
 use chaoscontrol_evidence::guest_execution::{
-    generate_campaign_key, measure_artifacts, read_json, resolve, sign, signature_path,
-    verify_signature, write_json_new, CAMPAIGN_KEY, TRUST_FILE,
+    generate_campaign_key, measure_artifacts, measure_file, read_json, resolve, sign,
+    signature_path, verify_signature, write_json_new, CAMPAIGN_KEY, TRUST_FILE,
 };
 use chaoscontrol_smr::observation::bundle::{
     admit_trust, build_bundle, verify_bundle, BundleInputs, ExperimentalTrust,
     GuestExecutionBundle, RetainedArtifact, RunManifest, EXPERIMENTAL_KEY_CLASS, RUN_SCHEMA,
     SIGNATURE_NAMESPACE, TRUST_NON_CLAIMS, TRUST_SCHEMA,
 };
-use chaoscontrol_smr::observation::guest::{sources_ref, GuestSource};
+use chaoscontrol_smr::observation::guest::{sources_ref, GuestHistory, GuestSource};
 use chaoscontrol_smr::observation::{Drain, ProtocolObservation, ProtocolProfile};
 use chaoscontrol_smr::{admit_profile, SmrWorkloadProfile};
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+/// Non-claims of every cohort replay and candidate verdict.
+const REPLAY_NON_CLAIMS: [&str; 4] = [
+    "exact-instruction-replay",
+    "whole-campaign-repeatability",
+    "production-trust",
+    "universal-protocol-correctness",
+];
 
 const USAGE: &str = "usage:
   guest-execution-bundle trust-init --campaign-id ID --sources FILE --out DIR
   guest-execution-bundle export --run DIR --profile FILE --workload FILE --sources FILE \
 --boundary BLAKE3_REF --trust DIR --out DIR
   guest-execution-bundle verify --bundle DIR
-  guest-execution-bundle trust-retire --trust DIR";
+  guest-execution-bundle trust-retire --trust DIR
+  guest-execution-bundle replay-verdict --original CAMPAIGN_DIR --replay CAMPAIGN_DIR --out FILE
+  guest-execution-bundle candidate-verdict --finding CAMPAIGN_DIR --candidate CAMPAIGN_DIR --out FILE";
 const BUNDLE_FILE: &str = "bundle.json";
 const HISTORY_FILE: &str = "guest-history.json";
 const INPUTS_DIR: &str = "inputs";
@@ -281,22 +303,196 @@ fn trust_retire(mut map: BTreeMap<String, String>) -> CliResult<()> {
     Ok(())
 }
 
-fn main() {
+/// One campaign directory as the verdict commands read it: `bundle/` when
+/// export succeeded, otherwise the export error class in `export.txt`, and
+/// the run directory `run/` for the schedule, its outcomes and the
+/// observations of an unexported run.
+struct Campaign {
+    facts: CampaignFacts,
+    observations: Vec<ProtocolObservation>,
+    drains: Vec<Drain>,
+    setup_snapshot: serde_json::Value,
+}
+
+fn load_campaign(dir: &Path) -> CliResult<Campaign> {
+    let run_dir = dir.join(RUN_DIR);
+    let bundle_dir = dir.join("bundle");
+    let bundle_path = bundle_dir.join(BUNDLE_FILE);
+    let (base, artifacts, bundle) = if bundle_path.exists() {
+        let bundle: GuestExecutionBundle = io(read_json(&bundle_path))?;
+        (bundle_dir.clone(), bundle.artifacts.clone(), Some(bundle))
+    } else {
+        let manifest: RunManifest = io(read_json(&run_dir.join("run.json")))?;
+        (run_dir.clone(), manifest.artifacts, None)
+    };
+    let located =
+        |role: &str| -> CliResult<PathBuf> { io(resolve(&base, role_location(&artifacts, role)?)) };
+    let observations: Vec<ProtocolObservation> = io(read_json(&located("observations")?))?;
+    let drains: Vec<Drain> = io(read_json(&located("drains")?))?;
+    let run_config: serde_json::Value = io(read_json(&located("run-config")?))?;
+    let outcome = match &bundle {
+        Some(bundle) => {
+            let history: GuestHistory = io(read_json(&bundle_dir.join(HISTORY_FILE)))?;
+            Outcome::Verdict {
+                verdict: bundle.verdict.clone(),
+                violations: history
+                    .history
+                    .violations
+                    .into_iter()
+                    .map(|violation| ViolationKey {
+                        class: violation.class,
+                        replica_id: violation.replica_id,
+                    })
+                    .collect(),
+            }
+        }
+        None => {
+            let export = io(std::fs::read_to_string(dir.join("export.txt")))?;
+            let class = export
+                .lines()
+                .find_map(|line| line.strip_prefix("guest-execution-bundle: "))
+                .and_then(|rest| rest.split(": ").next())
+                .unwrap_or("export-error");
+            Outcome::Rejected {
+                class: class.into(),
+            }
+        }
+    };
+    let schedule_path = run_dir.join("fault-schedule.json");
+    let (fault_schedule_ref, faults_reached) = if schedule_path.exists() {
+        let schedule: serde_json::Value = io(read_json(&schedule_path))?;
+        let outcomes: serde_json::Value = io(read_json(&run_dir.join("fault-outcomes.json")))?;
+        let scheduled = |field: &str| schedule[field].as_array().map_or(0, Vec::len) as u64;
+        let reached = outcomes["counters"]["applied"].as_u64() == Some(scheduled("faults"))
+            && run_config["process_faults_queued"].as_u64() == Some(scheduled("process_faults"));
+        (Some(io(measure_file(&schedule_path))?.0), reached)
+    } else {
+        (None, true)
+    };
+    Ok(Campaign {
+        facts: CampaignFacts {
+            execution_ref: bundle.as_ref().map(|b| b.execution_ref.clone()),
+            profile_ref: bundle.as_ref().map(|b| b.profile_ref.clone()),
+            workload_profile_ref: bundle.as_ref().map(|b| b.workload_profile_ref.clone()),
+            fault_schedule_ref,
+            outcome,
+            faults_reached,
+        },
+        observations,
+        drains,
+        setup_snapshot: run_config["setup_snapshot"].clone(),
+    })
+}
+
+/// Exit status: 0 for a reproduced finding, 1 for any other replay class.
+fn replay_verdict(mut map: BTreeMap<String, String>) -> CliResult<ExitCode> {
+    let original_dir = PathBuf::from(take(&mut map, "original")?);
+    let replay_dir = PathBuf::from(take(&mut map, "replay")?);
+    let out = PathBuf::from(take(&mut map, "out")?);
+    finish(map)?;
+    let original = load_campaign(&original_dir)?;
+    let replay = load_campaign(&replay_dir)?;
+    let replay_config: serde_json::Value =
+        io(read_json(&replay_dir.join(RUN_DIR).join("run-config.json")))?;
+    if original.setup_snapshot.is_null()
+        || replay_config["origin"] != "setup-snapshot"
+        || replay_config["replay_of"].as_str() != original.facts.execution_ref.as_deref()
+        || replay.setup_snapshot != original.setup_snapshot
+    {
+        return Err("the replay did not restore this bundle's setup snapshot".into());
+    }
+    let comparison = compare_replay(
+        &RunFacts {
+            observations: &original.observations,
+            drains: &original.drains,
+            outcome: &original.facts.outcome,
+        },
+        &RunFacts {
+            observations: &replay.observations,
+            drains: &replay.drains,
+            outcome: &replay.facts.outcome,
+        },
+    );
+    let class = io(serde_json::to_value(comparison.replay_class).map_err(std::io::Error::other))?;
+    io(write_json_new(
+        &out,
+        &serde_json::json!({
+            "schema": REPLAY_VERDICT_SCHEMA,
+            "original_execution_ref": original.facts.execution_ref,
+            "replay_execution_ref": replay.facts.execution_ref,
+            "setup_snapshot": original.setup_snapshot,
+            "original_outcome": original.facts.outcome,
+            "replay_outcome": replay.facts.outcome,
+            "comparison": comparison,
+            "non_claims": REPLAY_NON_CLAIMS,
+        }),
+    ))?;
+    println!(
+        "replay_class={} first_divergence={:?} verdict={}",
+        class.as_str().unwrap_or_default(),
+        comparison.first_divergence,
+        out.display()
+    );
+    Ok(
+        if comparison.replay_class
+            == chaoscontrol_replay_evidence_core::dto::ReplayClass::SnapshotBackedReproduced
+        {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        },
+    )
+}
+
+fn candidate_verdict(mut map: BTreeMap<String, String>) -> CliResult<ExitCode> {
+    let finding_dir = PathBuf::from(take(&mut map, "finding")?);
+    let candidate_dir = PathBuf::from(take(&mut map, "candidate")?);
+    let out = PathBuf::from(take(&mut map, "out")?);
+    finish(map)?;
+    let finding = load_campaign(&finding_dir)?;
+    let candidate = load_campaign(&candidate_dir)?;
+    let judgement = judge_candidate(&finding.facts, &candidate.facts);
+    io(write_json_new(
+        &out,
+        &serde_json::json!({
+            "schema": CANDIDATE_VERDICT_SCHEMA,
+            "finding": finding.facts,
+            "candidate": candidate.facts,
+            "judgement": judgement,
+            "non_claims": REPLAY_NON_CLAIMS,
+        }),
+    ))?;
+    println!(
+        "candidate={:?} reason={} verdict={}",
+        judgement.class,
+        judgement.reason,
+        out.display()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn main() -> ExitCode {
     let mut arguments: Vec<String> = std::env::args().skip(1).collect();
     if arguments.is_empty() {
         eprintln!("{USAGE}");
-        std::process::exit(2);
+        return ExitCode::from(2);
     }
     let command = arguments.remove(0);
+    let done = |result: CliResult<()>| result.map(|()| ExitCode::SUCCESS);
     let result = flags(arguments).and_then(|map| match command.as_str() {
-        "trust-init" => trust_init(map),
-        "export" => export(map),
-        "verify" => verify(map),
-        "trust-retire" => trust_retire(map),
+        "trust-init" => done(trust_init(map)),
+        "export" => done(export(map)),
+        "verify" => done(verify(map)),
+        "trust-retire" => done(trust_retire(map)),
+        "replay-verdict" => replay_verdict(map),
+        "candidate-verdict" => candidate_verdict(map),
         other => Err(format!("unknown command {other}\n{USAGE}")),
     });
-    if let Err(error) = result {
-        eprintln!("guest-execution-bundle: {error}");
-        std::process::exit(1);
+    match result {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("guest-execution-bundle: {error}");
+            ExitCode::FAILURE
+        }
     }
 }

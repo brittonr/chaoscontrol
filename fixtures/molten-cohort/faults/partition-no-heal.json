@@ -2,16 +2,16 @@
   "schema": "chaoscontrol.guest-cohort-fault-schedule.v1",
   "faults": [
     {
-      "at_tick": 40,
-      "label": "isolate-a-forever",
+      "at_tick": 20,
+      "label": "isolate-c-forever",
       "fault": {
         "NetworkPartition": {
           "side_a": [
-            0
+            2
           ],
           "side_b": [
-            1,
-            2
+            0,
+            1
           ]
         }
       }

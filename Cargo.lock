@@ -509,6 +509,7 @@ dependencies = [
  "cap-std",
  "chaoscontrol-fault",
  "chaoscontrol-protocol",
+ "chaoscontrol-replay",
  "chaoscontrol-replay-evidence-core",
  "chaoscontrol-sim-core",
  "chaoscontrol-smr",

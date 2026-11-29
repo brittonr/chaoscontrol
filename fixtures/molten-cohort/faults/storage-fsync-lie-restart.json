@@ -2,8 +2,8 @@
   "schema": "chaoscontrol.guest-cohort-fault-schedule.v1",
   "faults": [
     {
-      "at_tick": 30,
-      "label": "fsync-lie-b",
+      "at_tick": 0,
+      "label": "volatile-cache-b",
       "fault": {
         "DiskFsyncLie": {
           "target": 1
@@ -11,8 +11,17 @@
       }
     },
     {
-      "at_tick": 60,
+      "at_tick": 100,
       "label": "power-loss-b",
+      "fault": {
+        "ProcessKill": {
+          "target": 1
+        }
+      }
+    },
+    {
+      "at_tick": 100,
+      "label": "reboot-b",
       "fault": {
         "ProcessRestart": {
           "target": 1

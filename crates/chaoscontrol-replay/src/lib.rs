@@ -49,7 +49,7 @@
 //! // Caller-supplied on_tick snapshots and recording JSON are diagnostic only.
 //!
 //! let session = Arc::new(load_session(Path::new("retained-session"), SessionLimits::default())?);
-//! let engine = ReplayEngine::from_session(session);
+//! let engine: ReplayEngine = ReplayEngine::from_session(session);
 //! let result = engine.replay_from(None, 500)?;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
@@ -58,11 +58,12 @@
 //!
 //! ```no_run
 //! use chaoscontrol_replay::debugger::{Debugger, EventFilter};
+//! use chaoscontrol_replay::replay::RealSimulationRunner;
 //! use chaoscontrol_replay::session::{load_session, SessionLimits};
 //! use std::{path::Path, sync::Arc};
 //!
 //! let session = Arc::new(load_session(Path::new("retained-session"), SessionLimits::default())?);
-//! let mut debugger = Debugger::from_session(session);
+//! let mut debugger: Debugger<RealSimulationRunner> = Debugger::from_session(session);
 //!
 //! // Jump to the bug
 //! // debugger.goto_bug(bug_id)?;

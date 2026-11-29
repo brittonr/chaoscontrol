@@ -109,6 +109,46 @@ Admission rejects every other key class, a missing non-claim, a non-ed25519 key 
 
 **Rationale:** Operator decision 3 (2026-11-29) asks for exactly this. The secret never enters a bundle. A bundle can only claim that a disposable key bound these sources and bytes for one campaign.
 
+### Decision: Fault schedules count run ticks on the measured healthy timeline
+
+**Choice:** Every fault time is a run tick counted from the end of setup. The schedules in `fixtures/molten-cohort/faults/` sit on the healthy control's timeline, measured from `timeline.jsonl` at a 10-tick chunk: nodes are ready by run tick 10, apply the two requests between run ticks 50 and 120, and drain between run ticks 150 and 370.
+
+- **Partition.** Isolate follower `node-c` (guest 2) at run tick 20, before any commit. The positive control heals at run tick 150; the incomplete control never heals. The client `node-a` is not the isolated side: Aspen's client proposes only while it is the observed leader, so isolating it tests that client rule, not peer repair.
+- **Process.** Kill or restart `node-b`'s process (guest 1) at run tick 100, after it has durable Raft state and usually one applied command.
+- **Storage.** The model's power loss is a volatile write cache, a crash that discards it, and a reboot from the boot snapshot that keeps durable blocks. Both storage schedules enable `DiskFsyncLie` on guest 1 at run tick 0 and crash (`ProcessKill`) and reboot (`ProcessRestart`) it at run tick 100. The positive control flushes (`DiskFsyncFlush`) in the same tick, before the crash; the negative control does not.
+- `guest-cohort-run` gives a scheduled whole-VM restart the setup budget in exits (`bootstrap_budget`), not the controller's 10,000-exit default, which is far below one guest boot.
+
+**Rationale:** The earlier ticks were chosen before any healthy run existed. Faults placed after the earliest healthy drain test nothing. Faults in the wrong class, such as a partition that removes the only proposer, would not separate recovery from the workload's own rules.
+
+### Decision: The run phase starts from a restored setup checkpoint
+
+**Choice:** With `--setup-snapshot`, `guest-cohort-run` captures one `SimulationSnapshot` after the setup barrier and before the fault schedule is installed, restores it at once, and runs the run phase from the restored state. After the run it encodes the checkpoint with the replay store's CBOR/zstd codec under named cohort ceilings (2 GiB compressed, 8 GiB decoded), writes it as `snapshots/<sha256>.snapshot.bin`, and declares it as artifact role `setup-snapshot`. `run-config.json` binds its reference.
+
+**Rationale:**
+
+- Three 1 GiB guests decode to about 5.2 GB, above the exploration store's 2 GiB ceiling. The exploration ceilings stay unchanged; only the cohort codec entry points raise them.
+- Runs that continued from a capture without restoring it failed (`control7`, `control8`, `ctl10s`: host watchdog timeout in the first run chunk; `control9b`: no commit). Runs that restored their own capture passed (`ctl11s`, `ctl11t`). The original run and every replay therefore share one restore path.
+- Encoding takes tens of seconds, so it happens after the run, outside guest execution.
+
+### Decision: Replay restores a verified bundle's checkpoint in a fresh process
+
+**Choice:** `scripts/molten-cohort-replay` runs four fresh processes after the producer has exited:
+
+1. `guest-execution-bundle verify` re-measures the retained bundle.
+2. `guest-cohort-run --replay-bundle` re-measures the bundle's kernel, initrd, data image, run configuration, fault schedule and setup checkpoint, rejects any difference, restores the checkpoint and runs the same bounded run phase. It takes no other run input.
+3. The replay run is exported under a fresh disposable campaign key with the bundle's own profile, workload, sources and boundary.
+4. `guest-execution-bundle replay-verdict` compares the two.
+
+The replay reproduces the bundle when it re-derives every envelope field except the VMM-bound `scheduler_ref`, the same producer drains and the same outcome. A reproduced safety failure is `snapshot_backed_reproduced`; a reproduced pass is `no_bug_found`; anything else is `snapshot_backed_not_reproduced`, with the first divergence. `candidate-verdict` judges a newly bound candidate run, under the same profile, workload and fault schedule digests, as `still-broken`, `repaired` or `inconclusive`.
+
+**Rationale:** Replay previously existed only on the explorer's snapshot path, inside the producing process. The guest reads a host-advancing TSC while it runs, so instruction-level equality is not claimed. The replay claim is semantic: the same observations, drains and verdict from the same retained checkpoint.
+
+### Decision: The single-vCPU host watchdog repeats while armed
+
+**Choice:** The single-vCPU watchdog timer repeats at its interval while armed and is disarmed after `KVM_RUN` returns.
+
+**Rationale:** A one-shot signal that lands after arming but before `KVM_RUN` enters the guest is consumed in user space. A guest that then halts inside KVM, with every timer interrupt virtual, blocks forever. `control9a` stopped in `kvm_vcpu_block` for eight minutes during boot with no CPU time, and an external SIGTERM released it. Regression test: `armed_single_vcpu_watchdog_repeats_until_disarmed`.
+
 ## Guest contract
 
 The full contract is in [`docs/molten-cohort-guest-contract.md`](../../../docs/molten-cohort-guest-contract.md) (`chaoscontrol.molten-cohort-guest.v1`). Its main terms:
@@ -125,6 +165,6 @@ Aspen's counterpart is `docs/chaoscontrol-guest-node.md` in brittonr/aspen.
 
 - **Envelope size.** Inline projections are JSON byte arrays, so roughly 800 projection bytes fit one hypercall page. A `ChainObservation` fits. Larger projections count as dropped, never truncated.
 - **VM restarts.** A whole-VM restart under profile v1 assembles as conflicting. Generation-aware VM restarts need a profile change.
-- **Fault schedules.** The runner has no fault schedule. Partition, crash and storage campaigns need a serialized schedule or an explorer export of drained observations before restore. That is the campaign slice.
+- **Timing.** The guest reads a host-advancing TSC inside `KVM_RUN`, so how far a node has got at a given run tick varies between runs. A fault tick fixes the scheduler position, not the node's protocol phase; each run's `timeline.jsonl` records which phase it hit.
 - **Disk image identity.** `mkfs.ext4` embeds a UUID and timestamps, so each image build has its own digest. Runs bind the measured image, not a reproducible one.
 - **Probe scope.** The probe proves kernel TCP and the data device for its own traffic. It does not prove Iroh, Molten or Raft behaviour.

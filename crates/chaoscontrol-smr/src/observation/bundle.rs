@@ -35,8 +35,15 @@ pub const MAX_ARTIFACTS: usize = 4096;
 pub const MAX_PUBLIC_KEY_BYTES: usize = 256;
 /// Required artifact roles for a guest-execution run.
 pub const REQUIRED_ROLES: [&str; 5] = ["kernel", "initrd", "run-config", "observations", "drains"];
-/// Every other admitted artifact role.
-pub const OPTIONAL_ROLES: [&str; 4] = ["disk-image", "serial", "fault-schedule", "fault-outcomes"];
+/// Every other admitted artifact role. `setup-snapshot` is the cohort
+/// checkpoint at the end of setup that a later replay restores.
+pub const OPTIONAL_ROLES: [&str; 5] = [
+    "disk-image",
+    "serial",
+    "fault-schedule",
+    "fault-outcomes",
+    "setup-snapshot",
+];
 /// Trust non-claims every experimental trust record must state.
 pub const TRUST_NON_CLAIMS: [&str; 4] = [
     "production-trust",

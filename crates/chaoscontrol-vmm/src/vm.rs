@@ -4237,18 +4237,24 @@ impl DeterministicVm {
         Self::set_preemption_timer(self.thread_timer.as_ref(), us);
     }
 
+    /// Arm (`us > 0`) or disarm (`us == 0`) the single-vCPU watchdog.
+    ///
+    /// While armed the timer repeats every `us`. A one-shot timer whose only
+    /// signal lands after arming but before `KVM_RUN` enters the guest is
+    /// consumed by the no-op handler in user space; a guest that then halts
+    /// inside KVM, with every timer interrupt virtual and owned by the VMM,
+    /// blocks in `KVM_RUN` forever. The next period interrupts it instead.
     fn set_preemption_timer(thread_timer: Option<&SendTimerId>, us: i64) {
+        let us = us.max(0);
         // Try thread-targeted timer first (works in parallel workers).
         if let Some(tid) = thread_timer {
+            let period = libc::timespec {
+                tv_sec: us / 1_000_000,
+                tv_nsec: (us % 1_000_000) * 1000,
+            };
             let ts = libc::itimerspec {
-                it_interval: libc::timespec {
-                    tv_sec: 0,
-                    tv_nsec: 0,
-                },
-                it_value: libc::timespec {
-                    tv_sec: 0,
-                    tv_nsec: if us > 0 { us * 1000 } else { 0 },
-                },
+                it_interval: period,
+                it_value: period,
             };
             // SAFETY: the explicit owner holds a valid timer_create result.
             unsafe {
@@ -4258,15 +4264,13 @@ impl DeterministicVm {
         }
 
         // Fallback: process-wide ITIMER_REAL (only safe for single-worker).
+        let period = libc::timeval {
+            tv_sec: us / 1_000_000,
+            tv_usec: us % 1_000_000,
+        };
         let timer_spec = libc::itimerval {
-            it_interval: libc::timeval {
-                tv_sec: 0,
-                tv_usec: 0,
-            },
-            it_value: libc::timeval {
-                tv_sec: 0,
-                tv_usec: us,
-            },
+            it_interval: period,
+            it_value: period,
         };
         // SAFETY: setitimer is safe with valid pointer; ITIMER_REAL sends SIGALRM.
         unsafe {
@@ -5846,6 +5850,36 @@ mod tests {
         assert_eq!(runnable_watchdog_retry_limit(10_000_000), 1);
         assert_eq!(runnable_watchdog_retry_limit(0), 5_000_000);
         assert_eq!(runnable_watchdog_retry_limit(-5), 5_000_000);
+    }
+
+    /// A one-shot watchdog signal that lands before `KVM_RUN` enters the
+    /// guest is lost, and a guest halted in KVM then blocks forever. While
+    /// armed, the watchdog must therefore repeat; disarming clears both the
+    /// value and the period. The interval is long so no signal fires here.
+    #[test]
+    fn armed_single_vcpu_watchdog_repeats_until_disarmed() {
+        DeterministicVm::install_sigalrm_handler().expect("no-op SIGALRM handler");
+        let read = || {
+            let mut current = std::mem::MaybeUninit::<libc::itimerval>::uninit();
+            // SAFETY: getitimer initializes the output on success.
+            assert_eq!(
+                unsafe { libc::getitimer(libc::ITIMER_REAL, current.as_mut_ptr()) },
+                0
+            );
+            // SAFETY: initialized by the successful call above.
+            let current = unsafe { current.assume_init() };
+            (
+                (current.it_value.tv_sec, current.it_value.tv_usec),
+                (current.it_interval.tv_sec, current.it_interval.tv_usec),
+            )
+        };
+        let armed_us = 30_000_500;
+        DeterministicVm::set_preemption_timer(None, armed_us);
+        let (value, interval) = read();
+        DeterministicVm::set_preemption_timer(None, 0);
+        assert_eq!(interval, (30, 500));
+        assert!(value > (0, 0) && value <= (30, 500), "{value:?}");
+        assert_eq!(read(), ((0, 0), (0, 0)));
     }
 
     /// A kernel virtio-net driver posts RX buffers once and then waits for an

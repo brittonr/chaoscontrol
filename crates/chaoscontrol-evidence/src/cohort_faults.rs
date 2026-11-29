@@ -237,4 +237,32 @@ mod tests {
             .push(copy);
         assert!(admit(&duplicate).unwrap_err().contains("duplicate"));
     }
+
+    /// Every committed campaign schedule admits for the three-guest cohort,
+    /// and its faults fall inside the measured healthy run window.
+    #[test]
+    fn committed_campaign_schedules_admit() {
+        // A healthy run drains within a few hundred run ticks; every fault
+        // must land before the earliest healthy drain was observed.
+        const EARLIEST_HEALTHY_DRAIN: u64 = 150;
+        let fixtures = [
+            include_str!("../../../fixtures/molten-cohort/faults/partition-heal.json"),
+            include_str!("../../../fixtures/molten-cohort/faults/partition-no-heal.json"),
+            include_str!("../../../fixtures/molten-cohort/faults/process-kill.json"),
+            include_str!("../../../fixtures/molten-cohort/faults/process-restart.json"),
+            include_str!("../../../fixtures/molten-cohort/faults/storage-fsync-flush-restart.json"),
+            include_str!("../../../fixtures/molten-cohort/faults/storage-fsync-lie-restart.json"),
+        ];
+        for fixture in fixtures {
+            let schedule = admit_schedule(fixture.as_bytes(), VMS, TICKS).unwrap();
+            let ticks = schedule
+                .faults
+                .iter()
+                .map(|fault| fault.at_tick)
+                .chain(schedule.process_faults.iter().map(|fault| fault.at_tick));
+            for tick in ticks {
+                assert!(tick <= EARLIEST_HEALTHY_DRAIN, "{fixture}");
+            }
+        }
+    }
 }

@@ -6,7 +6,9 @@
 
 #[cfg(feature = "full-abi-wasmtime")]
 mod case;
+pub mod differential;
 pub mod host;
+pub mod publication;
 #[cfg(feature = "full-abi-wasmtime")]
 pub mod wasmtime;
 #[cfg(feature = "full-abi-wasmtime")]
@@ -319,7 +321,7 @@ pub fn admit_full_abi_module(
     if surface.tables != 0 {
         return Err(rejection(DenialReason::Tables, "the ABI admits no table"));
     }
-    let memory = admit_memory(profile, &surface.memories)?;
+    let memory = admit_memory(&surface.memories)?;
     if surface.start {
         return Err(rejection(
             DenialReason::StartFunction,
@@ -333,6 +335,16 @@ pub fn admit_full_abi_module(
         ));
     }
     let run_function_index = admit_exports(profile, &surface.exports, signature)?;
+    // Last, so this denial means the module is otherwise an exact ABI module.
+    if memory
+        .maximum
+        .is_none_or(|maximum| maximum > profile.abi.maximum_memory_pages)
+    {
+        return Err(rejection(
+            DenialReason::MemoryBudget,
+            "memory maximum exceeds the profile memory budget",
+        ));
+    }
     Ok(FullAbiAdmission {
         module_blake3: blake3::hash(bytes).to_hex().to_string(),
         module_bytes: bytes.len() as u64,
@@ -481,25 +493,20 @@ fn admit_imports(
 }
 
 /// Exactly one non-shared 32-bit memory with a bounded maximum.
-fn admit_memory(
-    profile: &FullAbiProfile,
-    memories: &[MemoryType],
-) -> Result<MemoryType, AdmissionDenial> {
+fn admit_memory(memories: &[MemoryType]) -> Result<MemoryType, AdmissionDenial> {
     let [memory] = memories else {
         return Err(rejection(
             DenialReason::Memories,
             "the ABI requires exactly one memory",
         ));
     };
-    let bounded = memory.maximum.is_some_and(|maximum| {
-        memory.initial >= 1
-            && memory.initial <= maximum
-            && maximum <= profile.abi.maximum_memory_pages
-    });
+    let bounded = memory
+        .maximum
+        .is_some_and(|maximum| memory.initial >= 1 && memory.initial <= maximum);
     if !bounded || memory.memory64 || memory.shared || memory.page_size_log2.is_some() {
         return Err(rejection(
             DenialReason::Memories,
-            "memory must be non-shared, 32-bit and bounded within the profile",
+            "memory must be non-shared, 32-bit and bounded",
         ));
     }
     Ok(*memory)
@@ -898,7 +905,12 @@ mod tests {
             memories: vec![(2, Some(2))],
             ..roundtrip()
         };
-        denied(&two_pages, DenialReason::Memories);
+        denied(&two_pages, DenialReason::MemoryBudget);
+        let two_pages_and_start = Shape {
+            start: true,
+            ..two_pages
+        };
+        denied(&two_pages_and_start, DenialReason::StartFunction);
         let unbounded = Shape {
             memories: vec![(1, None)],
             ..roundtrip()

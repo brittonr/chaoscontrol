@@ -1,5 +1,7 @@
-//! Deterministic hostcalls for an exact differential scenario. Guest bytes are
-//! compared with the canonical encoding of the declared request, not decoded.
+//! Deterministic hostcalls for an exact differential scenario. Declared
+//! scenarios compare guest bytes with the canonical encoding of the declared
+//! request; the fixed reply model admits any canonical request and answers it
+//! with one reply. Neither decodes guest bytes into effects.
 
 use super::{
     validate_full_abi_profile, FullAbiProfile, ABI_REPLY_OFFSET, HOSTCALL_NAMES, WASM_PAGE_BYTES,
@@ -30,12 +32,16 @@ pub enum ScriptIssue {
 pub enum RequestTrap {
     #[error("unexpected hostcall")]
     UnexpectedCall,
+    #[error("hostcall exceeds the fixed reply model's call bound")]
+    CallBound,
     #[error("guest memory is outside the admitted bound")]
     Memory,
     #[error("hostcall request pointer or length is outside its bound")]
     RequestRange,
     #[error("hostcall request is not the declared canonical packet")]
     RequestBytes,
+    #[error("hostcall request is not canonical Preserves")]
+    NonCanonicalRequest,
     #[error("hostcall reply does not fit guest memory")]
     ReplyRange,
 }
@@ -66,9 +72,28 @@ pub struct Script {
 }
 
 struct ScriptData {
-    calls: Vec<Call>,
+    replies: Replies,
     maximum_call_bytes: usize,
     maximum_memory_bytes: usize,
+}
+
+enum Replies {
+    /// Exact declared request and reply packets, in call order.
+    Declared(Vec<Call>),
+    /// One reply for every canonical request, up to a call bound.
+    Fixed {
+        reply: Vec<u8>,
+        reply_blake3: blake3::Hash,
+        maximum_calls: usize,
+    },
+}
+
+/// Bounds of a fixed reply model; the reply always lands at the ABI offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FixedBounds {
+    pub maximum_calls: usize,
+    pub maximum_request_bytes: usize,
+    pub maximum_memory_bytes: usize,
 }
 
 impl Script {
@@ -102,18 +127,57 @@ impl Script {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             data: Arc::new(ScriptData {
-                calls,
+                replies: Replies::Declared(calls),
                 maximum_call_bytes,
                 maximum_memory_bytes,
             }),
         })
     }
 
+    /// Answer every canonical request to a declared hostcall with `reply`,
+    /// for consumers that supply no scenario. The reply must fit after the
+    /// ABI offset in the admitted memory.
+    // r[impl chaoscontrol.spacewasm_full_abi.functional_core]
+    pub fn fixed(reply: &preserves::IOValue, bounds: FixedBounds) -> Result<Self, ScriptIssue> {
+        let FixedBounds {
+            maximum_calls,
+            maximum_request_bytes,
+            maximum_memory_bytes,
+        } = bounds;
+        let reply_room = maximum_memory_bytes
+            .checked_sub(ABI_REPLY_OFFSET as usize)
+            .ok_or(ScriptIssue::Bounds)?;
+        if maximum_calls == 0 || maximum_request_bytes == 0 {
+            return Err(ScriptIssue::Bounds);
+        }
+        let mut remaining = reply_room;
+        let reply = packet(reply, reply_room, &mut remaining)?;
+        Ok(Self {
+            data: Arc::new(ScriptData {
+                replies: Replies::Fixed {
+                    reply_blake3: blake3::hash(&reply),
+                    reply,
+                    maximum_calls,
+                },
+                maximum_call_bytes: maximum_request_bytes,
+                maximum_memory_bytes,
+            }),
+        })
+    }
+
+    /// The fixed reply packet, if this is a fixed reply model.
+    pub fn fixed_reply(&self) -> Option<&[u8]> {
+        match &self.data.replies {
+            Replies::Fixed { reply, .. } => Some(reply),
+            Replies::Declared(_) => None,
+        }
+    }
+
     /// Each engine gets independent progress over the same admitted packets.
     pub fn start(&self) -> Run {
         Run {
             script: Arc::clone(&self.data),
-            completed: 0,
+            transcript: Vec::new(),
             trap: None,
         }
     }
@@ -141,6 +205,14 @@ fn compile(
         reply,
         exchange,
     })
+}
+
+/// Canonical bytes decode to one value whose packed re-encoding is identical.
+pub fn is_canonical(bytes: &[u8]) -> bool {
+    preserves::read_iovalue_packed(bytes, false)
+        .ok()
+        .and_then(|value| preserves::write_iovalue_packed(&value, false).ok())
+        .is_some_and(|encoded| encoded == bytes)
 }
 
 pub(super) fn packet(
@@ -184,7 +256,7 @@ impl std::io::Write for PacketSink {
 
 pub struct Run {
     script: Arc<ScriptData>,
-    completed: usize,
+    transcript: Vec<Exchange>,
     trap: Option<RequestTrap>,
 }
 
@@ -200,9 +272,57 @@ impl Run {
         if let Some(trap) = self.trap {
             return Err(trap);
         }
-        match self.place_reply(name, pointer, length, memory) {
-            Ok(reply) => {
-                self.completed += 1;
+        let placed = self.place_reply(name, pointer, length, memory);
+        self.record(placed)
+    }
+
+    /// Apply the model to request bytes another engine already read from its
+    /// own memory, and return the reply that engine had to place.
+    // r[impl chaoscontrol.spacewasm_full_abi.host]
+    pub fn answer(&mut self, name: &str, request: &[u8]) -> Result<&[u8], RequestTrap> {
+        if let Some(trap) = self.trap {
+            return Err(trap);
+        }
+        let answered = self
+            .admit_call(name)
+            .and_then(|()| self.exchange(name, request))
+            .map(|(exchange, reply)| (exchange, reply.len()));
+        let length = match answered {
+            Ok((exchange, length)) => {
+                self.transcript.push(exchange);
+                length
+            }
+            Err(trap) => {
+                self.trap = Some(trap);
+                return Err(trap);
+            }
+        };
+        Ok(&self.reply_packet()[..length])
+    }
+
+    pub fn transcript(&self) -> impl ExactSizeIterator<Item = &Exchange> {
+        self.transcript.iter()
+    }
+
+    pub const fn trap(&self) -> Option<RequestTrap> {
+        self.trap
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.trap.is_none()
+            && match &self.script.replies {
+                Replies::Declared(calls) => self.transcript.len() == calls.len(),
+                Replies::Fixed { .. } => true,
+            }
+    }
+
+    fn record(
+        &mut self,
+        placed: Result<(Exchange, Reply), RequestTrap>,
+    ) -> Result<Reply, RequestTrap> {
+        match placed {
+            Ok((exchange, reply)) => {
+                self.transcript.push(exchange);
                 Ok(reply)
             }
             Err(trap) => {
@@ -212,18 +332,61 @@ impl Run {
         }
     }
 
-    pub fn transcript(&self) -> impl ExactSizeIterator<Item = &Exchange> {
-        self.script.calls[..self.completed]
-            .iter()
-            .map(|call| &call.exchange)
+    /// The reply of the most recently recorded exchange.
+    fn reply_packet(&self) -> &[u8] {
+        match &self.script.replies {
+            Replies::Declared(calls) => &calls[self.transcript.len() - 1].reply,
+            Replies::Fixed { reply, .. } => reply,
+        }
     }
 
-    pub const fn trap(&self) -> Option<RequestTrap> {
-        self.trap
+    /// Reject an out-of-order or excess call before reading guest memory.
+    fn admit_call(&self, name: &str) -> Result<(), RequestTrap> {
+        match &self.script.replies {
+            Replies::Declared(calls) => calls
+                .get(self.transcript.len())
+                .filter(|call| call.exchange.name == name)
+                .map(|_| ())
+                .ok_or(RequestTrap::UnexpectedCall),
+            Replies::Fixed { maximum_calls, .. } => {
+                if self.transcript.len() >= *maximum_calls {
+                    return Err(RequestTrap::CallBound);
+                }
+                fixed_name(name).map(|_| ())
+            }
+        }
     }
 
-    pub fn is_complete(&self) -> bool {
-        self.trap.is_none() && self.completed == self.script.calls.len()
+    /// Request bytes of an admitted call; no memory is touched.
+    fn exchange(&self, name: &str, request: &[u8]) -> Result<(Exchange, &[u8]), RequestTrap> {
+        if request.len() > self.script.maximum_call_bytes {
+            return Err(RequestTrap::RequestRange);
+        }
+        match &self.script.replies {
+            Replies::Declared(calls) => {
+                let call = &calls[self.transcript.len()];
+                if request != call.request {
+                    return Err(RequestTrap::RequestBytes);
+                }
+                Ok((call.exchange, &call.reply))
+            }
+            Replies::Fixed {
+                reply,
+                reply_blake3,
+                ..
+            } => {
+                if !is_canonical(request) {
+                    return Err(RequestTrap::NonCanonicalRequest);
+                }
+                let exchange = Exchange {
+                    name: fixed_name(name)?,
+                    request_blake3: blake3::hash(request),
+                    reply_blake3: *reply_blake3,
+                    is_pause_requested: false,
+                };
+                Ok((exchange, reply))
+            }
+        }
     }
 
     fn place_reply(
@@ -232,13 +395,8 @@ impl Run {
         pointer: i32,
         length: i32,
         memory: &mut [u8],
-    ) -> Result<Reply, RequestTrap> {
-        let call = self
-            .script
-            .calls
-            .get(self.completed)
-            .filter(|call| call.exchange.name == name)
-            .ok_or(RequestTrap::UnexpectedCall)?;
+    ) -> Result<(Exchange, Reply), RequestTrap> {
+        self.admit_call(name)?;
         if memory.len() > self.script.maximum_memory_bytes {
             return Err(RequestTrap::Memory);
         }
@@ -252,24 +410,32 @@ impl Run {
             length,
         )
         .ok_or(RequestTrap::RequestRange)?;
-        if request != call.request {
-            return Err(RequestTrap::RequestBytes);
-        }
+        let (exchange, packet) = self.exchange(name, request)?;
         let reply_offset = ABI_REPLY_OFFSET as usize;
         let reply_end = reply_offset
-            .checked_add(call.reply.len())
+            .checked_add(packet.len())
             .ok_or(RequestTrap::ReplyRange)?;
         let reply = memory
             .get_mut(reply_offset..reply_end)
             .ok_or(RequestTrap::ReplyRange)?;
-        reply.copy_from_slice(&call.reply);
+        reply.copy_from_slice(packet);
         // Both fields fit in u32 by profile admission; offset 4096 keeps the signed result positive.
-        let descriptor = ((ABI_REPLY_OFFSET as i64) << 32) | call.reply.len() as i64;
-        Ok(Reply {
-            descriptor,
-            is_pause_requested: call.exchange.is_pause_requested,
-        })
+        let descriptor = ((ABI_REPLY_OFFSET as i64) << 32) | packet.len() as i64;
+        Ok((
+            exchange,
+            Reply {
+                descriptor,
+                is_pause_requested: exchange.is_pause_requested,
+            },
+        ))
     }
+}
+
+fn fixed_name(name: &str) -> Result<&'static str, RequestTrap> {
+    HOSTCALL_NAMES
+        .into_iter()
+        .find(|declared| *declared == name)
+        .ok_or(RequestTrap::UnexpectedCall)
 }
 
 fn view(memory: &[u8], offset: usize, length: usize) -> Option<&[u8]> {

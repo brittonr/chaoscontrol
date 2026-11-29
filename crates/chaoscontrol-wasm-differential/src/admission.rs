@@ -48,6 +48,8 @@ pub enum DenialReason {
     DuplicateHostcall,
     AbiExports,
     AbiExportSignature,
+    /// An otherwise exact ABI module whose memory exceeds the profile budget.
+    MemoryBudget,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

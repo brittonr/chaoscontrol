@@ -1,6 +1,7 @@
 # Full-ABI differential profile for Mantle's materialize-molten-spacewasm-abi
-# fixtures. The bundle identity is the one verified on 2026-10-30; evidence use
-# still requires a release-authority publication receipt for it.
+# fixtures. The bundle is the one published on 2026-11-29 (tag
+# spacewasm-molten-abi-bundle-7121cbbbc2d7); evidence use still requires the
+# matching release-authority publication receipt in ../receipts/.
 let Profile = import "../spacewasm-full-abi-differential-profile.ncl" in
 let Hostcall = fun hostcall_name => {
   module = "molten:hostcall",
@@ -38,8 +39,8 @@ let Hostcall = fun hostcall_name => {
   },
   bundle = {
     mantle_change = "materialize-molten-spacewasm-abi",
-    mantle_revision = "67fe04fe88edce20cc1bdf3faa7e51fcd8bfbeef",
-    bundle_identity_blake3 = "774331f6c2defe75e30c354b2b3080838cf56438bbd99268779fe4590f8c9f39",
+    mantle_revision = "9dd3f5fc10bd2777df7b6ff7b5036f35e4a7d490",
+    bundle_identity_blake3 = "7121cbbbc2d77b0fea6300cfe2583e5bada46e0d1eef87f55516c016b4a63d84",
     publication = "release-authority-receipt-required",
   },
   scenario_classes = ["abi", "cumulative-fuel", "hostcall", "memory", "stack", "trap"],

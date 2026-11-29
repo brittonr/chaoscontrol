@@ -8,6 +8,11 @@ license = "AGPL-3.0-or-later"
 [features]
 full-abi-wasmtime = ["dep:wasmtime"]
 
+[[bin]]
+name = "spacewasm-molten-abi-differential"
+path = "src/bin/spacewasm-molten-abi-differential.rs"
+required-features = ["full-abi-wasmtime"]
+
 [dependencies]
 blake3 = "1"
 libc = "0.2"

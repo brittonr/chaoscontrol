@@ -174,3 +174,88 @@ fn bounds_and_call_order_deny_before_reply() {
         Some(ScriptIssue::Name)
     );
 }
+
+fn fixed(maximum_calls: usize) -> Script {
+    Script::fixed(
+        &value("#t"),
+        FixedBounds {
+            maximum_calls,
+            maximum_request_bytes: 64,
+            maximum_memory_bytes: PAGE_BYTES,
+        },
+    )
+    .unwrap()
+}
+
+// r[verify chaoscontrol.spacewasm_full_abi.host]
+#[test]
+fn fixed_model_answers_every_canonical_request_and_replays_identically() {
+    let script = fixed(2);
+    assert_eq!(script.fixed_reply(), Some(&[0x81][..]));
+    let mut engine = script.start();
+    let mut memory = vec![0; PAGE_BYTES];
+    for (name, request_value) in [("assert", value("<sample 1>")), ("send", value("[1 2]"))] {
+        let length = request(&mut memory, &request_value);
+        let reply = engine
+            .invoke(name, REQUEST_OFFSET as i32, length, &mut memory)
+            .unwrap();
+        assert_eq!(reply.descriptor, (4096 << 32) | 1);
+        assert!(!reply.is_pause_requested);
+        assert_eq!(memory[REPLY_OFFSET], 0x81);
+    }
+    assert!(engine.is_complete());
+    // A second engine that read the same requests from its own memory.
+    let mut replay = script.start();
+    for (name, request_value) in [("assert", value("<sample 1>")), ("send", value("[1 2]"))] {
+        let bytes = preserves::write_iovalue_packed(&request_value, false).unwrap();
+        assert_eq!(replay.answer(name, &bytes).unwrap(), [0x81]);
+    }
+    assert!(engine.transcript().eq(replay.transcript()));
+    assert_eq!(
+        engine.transcript().next().unwrap().request_blake3,
+        blake3::hash(&preserves::write_iovalue_packed(&value("<sample 1>"), false).unwrap())
+    );
+}
+
+// r[verify chaoscontrol.spacewasm_full_abi.host]
+#[test]
+fn fixed_model_traps_on_noncanonical_unbounded_or_undeclared_calls() {
+    assert!(is_canonical(&[0x81]));
+    assert!(!is_canonical(&[0x81, 0x81]));
+    assert!(!is_canonical(&[0xff]));
+    assert!(!is_canonical(&[]));
+    for (name, bytes, trap) in [
+        ("assert", vec![0x81, 0x80], RequestTrap::NonCanonicalRequest),
+        ("clock", vec![0x81], RequestTrap::UnexpectedCall),
+        ("assert", vec![0x81; 65], RequestTrap::RequestRange),
+    ] {
+        let mut run = fixed(4).start();
+        let mut memory = vec![0; PAGE_BYTES];
+        memory[REQUEST_OFFSET..REQUEST_OFFSET + bytes.len()].copy_from_slice(&bytes);
+        let before = memory.clone();
+        let length = i32::try_from(bytes.len()).unwrap();
+        assert_eq!(
+            run.invoke(name, REQUEST_OFFSET as i32, length, &mut memory),
+            Err(trap)
+        );
+        assert_eq!(memory, before);
+        assert_eq!(fixed(4).start().answer(name, &bytes), Err(trap));
+    }
+    let mut bounded = fixed(1).start();
+    assert!(bounded.answer("assert", &[0x81]).is_ok());
+    assert_eq!(
+        bounded.answer("assert", &[0x81]),
+        Err(RequestTrap::CallBound)
+    );
+    assert_eq!(bounded.trap(), Some(RequestTrap::CallBound));
+    assert_eq!(bounded.transcript().len(), 1);
+    let overflow = Script::fixed(
+        &value("#t"),
+        FixedBounds {
+            maximum_calls: 1,
+            maximum_request_bytes: 1,
+            maximum_memory_bytes: REPLY_OFFSET,
+        },
+    );
+    assert_eq!(overflow.err(), Some(ScriptIssue::Encoding));
+}

@@ -57,39 +57,25 @@ impl<'a> AdmittedCase<'a> {
         })
     }
 
-    /// Borrow the bounded output; comparison never parses or copies guest bytes.
-    pub(super) fn match_output(&self, memory: &[u8], descriptor: i64) -> Result<Output, Terminal> {
-        let bits = descriptor as u64;
-        let pointer = i32::try_from(bits >> 32).map_err(|_| Terminal::OutputRange)?;
-        let length = (bits as u32) as usize;
-        if length > MAXIMUM_OUTPUT_PACKET_BYTES
-            || length as u64 > self.profile.bounds.maximum_input_bytes
+    /// Compare the engine's bounded output copy with the declared packet,
+    /// without parsing guest bytes.
+    pub(super) fn match_output(&self, output: &[u8]) -> Result<(), Terminal> {
+        if output.len() > MAXIMUM_OUTPUT_PACKET_BYTES
+            || output.len() as u64 > self.profile.bounds.maximum_input_bytes
         {
             return Err(Terminal::OutputRange);
         }
-        let bytes = span(pointer, length)
-            .and_then(|range| memory.get(range))
-            .ok_or(Terminal::OutputRange)?;
-        if bytes != self.expected_output {
+        if output != self.expected_output {
             return Err(Terminal::OutputMismatch);
         }
-        Ok(Output {
-            pointer,
-            length: length as i32,
-            blake3: blake3::hash(bytes),
-        })
+        Ok(())
     }
 }
 
-pub(super) fn span(pointer: i32, length: usize) -> Option<std::ops::Range<usize>> {
+/// The guest address range of an unsigned pointer and a length.
+pub(super) fn span(pointer: u32, length: usize) -> Option<std::ops::Range<usize>> {
     let offset = usize::try_from(pointer).ok()?;
     Some(offset..offset.checked_add(length)?)
-}
-
-pub(super) struct Output {
-    pub pointer: i32,
-    pub length: i32,
-    pub blake3: blake3::Hash,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

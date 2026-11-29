@@ -8,6 +8,7 @@ The SpaceWasm MVP differential rail compares only hostless WebAssembly 1.0 modul
 - Add pure full-ABI module admission: exact hostcall imports and signatures, exactly one bounded memory, no table, no start function or `memory.grow`, and the exact four-export ABI set.
 - Add a Rust-owned Wasmtime 49.0.5 embedding harness and a consumer-owned SpaceWasm host. Both serve the same deterministic hostcall implementation. Compare normalized results, traps, canonical output, ordered hostcall transcripts and cumulative fuel.
 - Run the positive and negative ABI, hostcall, memory, trap, stack and cumulative-fuel scenarios against the exact bundle member bytes, and record ChaosControl-owned receipts.
+- Add the per-case consumer tool `spacewasm-molten-abi-differential PROBE MODULE INPUT REPORT` with a fixed hostcall reply model and the `chaoscontrol.spacewasm-molten-abi-differential.v1` report contract that Aspen's SpaceWasm pilot verifies.
 
 ## Impact
 

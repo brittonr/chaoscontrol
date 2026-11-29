@@ -20,9 +20,9 @@ What is missing is the path from a real per-guest node to an admitted guest hist
 
 ### Decision: Carry protocol evidence across a whole-VM restart
 
-**Choice:** `restart_vm` takes the VM's records, drains and rejection counts before restoring the boot snapshot and re-admits them afterwards. Snapshot restore for exploration branches still clears them.
+**Choice:** `restart_vm` takes the VM's records, drains, rejection counts and highest source sequence before restoring the boot snapshot and re-admits them afterwards. The collector's highest sequence outlives records the runner already took. A rebooted wrapper reads it through `CMD_PROTOCOL_RESUME_SEQUENCE` (`vmm_resume_sequence`) and continues its producer after it under the same generation, and it starts the node with `recover` when the node's `molten-guest` state survived on the data device, `fresh` when the restart lost it. Snapshot restore for exploration branches still clears the stream and the mark.
 
-**Rationale:** A rebooted wrapper restarts its source sequence under the same generation. Keeping the earlier stream visible turns that into a conflicting cohort. Without it, the reboot would silently replace history that could hide the earlier execution.
+**Rationale:** Before the resume command, a rebooted wrapper restarted its source sequence under the same generation, and profile v1 assembled every whole-VM restart as conflicting, so no storage campaign could pass or fail. The mark comes from the VMM because a guest-persisted sequence would itself be lost under a lying write cache. Keeping the earlier stream visible still turns a repeated sequence into a conflicting cohort instead of silently replacing history.
 
 ### Decision: The production intake is a pure bundle core plus a thin shell
 
@@ -128,6 +128,7 @@ Admission rejects every other key class, a missing non-claim, a non-ed25519 key 
 
 - Three 1 GiB guests decode to about 5.2 GB, above the exploration store's 2 GiB ceiling. The exploration ceilings stay unchanged; only the cohort codec entry points raise them.
 - Runs that continued from a capture without restoring it failed (`control7`, `control8`, `ctl10s`: host watchdog timeout in the first run chunk; `control9b`: no commit). Runs that restored their own capture passed (`ctl11s`, `ctl11t`). The original run and every replay therefore share one restore path.
+- The watchdog timeouts at the end of setup in batches `g1`, `g2` and `w1` share one signature. In `w1`, which logged the guest state, the cause was the VMM's per-entry guest TSC write. KVM ignores a host `IA32_TSC` write within one second of the TSC it expects, so the guest TSC normally advances with the host and runs seconds ahead of the virtual counter. After a host gap of more than a second (here a VM held at the setup barrier) KVM applied the write and rewound the guest TSC by all of that drift. The guest's TSC clocksource then stood still, and the node spun in user space polling its clock until the runnable watchdog fired (`w1-n4`, `w1-n6`: a released guest spinning in `__vdso_clock_gettime` or in the QUIC driver for 5 s, its TSC at the virtual counter plus the spin's wall time). Load and concurrency only lengthen the drift and the gaps. A single-vCPU entry now writes the virtual counter only when it is ahead of the guest TSC (`single_vcpu_entry_sync_never_rewinds_the_guest_tsc`). The capture-gap timeouts above fit the same mechanism but were not re-run to confirm it.
 - Encoding takes tens of seconds, so it happens after the run, outside guest execution.
 
 ### Decision: Replay restores a verified bundle's checkpoint in a fresh process

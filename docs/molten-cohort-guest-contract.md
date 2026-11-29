@@ -113,9 +113,9 @@ Environment set by the wrapper:
 | --- | --- |
 | `MOLTEN_GUEST_INPUT` | `node.input` |
 | `MOLTEN_GUEST_ID` | `vm_id` |
-| `MOLTEN_GUEST_MODE` | `fresh` on first start, `recover` after a restart |
+| `MOLTEN_GUEST_MODE` | `recover` after a process restart, or at boot when `<MOLTEN_GUEST_DATA>/molten-guest` survived a whole-VM restart; `fresh` otherwise |
 | `MOLTEN_GUEST_DATA` | `<data.mount>/node` |
-| `MOLTEN_GUEST_FIRST_SEQUENCE` | the next unused source sequence (decimal, starts at 1) |
+| `MOLTEN_GUEST_FIRST_SEQUENCE` | the next unused source sequence (decimal, starts at 1; after a whole-VM restart, the VMM's `CMD_PROTOCOL_RESUME_SEQUENCE`) |
 | `HOME`, `USER`, `LOGNAME` | `/root`, `root`, `root` |
 
 Working directory: `MOLTEN_GUEST_DATA`. stderr goes to the guest console as a
@@ -202,9 +202,16 @@ The wrapper polls `chaoscontrol_sdk::process::poll_fault`. The target is
   drain becomes non-final.
 
 A whole-VM restart by the controller is a different fault. It reboots the
-wrapper from the boot snapshot and restarts the source sequence under the same
-generation, so profile v1 assembles such a run as conflicting instead of
-merging it.
+wrapper from the boot snapshot over the data device's durable blocks; volatile
+cache pages are lost. The VMM carries the earlier protocol stream and its
+highest source sequence across the restart, and the rebooted wrapper reads
+`CMD_PROTOCOL_RESUME_SEQUENCE` (`chaoscontrol_sdk::protocol_observation::vmm_resume_sequence`)
+so its producer continues that stream under the same generation. The wrapper
+starts the node with `recover` when `molten-guest` survived on the data device
+and with `fresh` when the restart lost it. A node that lost state and applies
+an exported command again repeats an older command index, which the chain
+oracle reports as rollback. A producer that still repeats a source sequence
+assembles as conflicting.
 
 ## Evidence produced
 

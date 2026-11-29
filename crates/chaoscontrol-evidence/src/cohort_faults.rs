@@ -242,9 +242,10 @@ mod tests {
     /// and its faults fall inside the measured healthy run window.
     #[test]
     fn committed_campaign_schedules_admit() {
-        // A healthy run drains within a few hundred run ticks; every fault
-        // must land before the earliest healthy drain was observed.
-        const EARLIEST_HEALTHY_DRAIN: u64 = 150;
+        // Healthy nodes apply both requests by about run tick 120 and stop at
+        // their 60 s deadline, well after run tick 1,000 (`g2s-partition-heal`
+        // drained at 1,180); every fault must land before the nodes stop.
+        const EARLIEST_HEALTHY_DRAIN: u64 = 1_000;
         let fixtures = [
             include_str!("../../../fixtures/molten-cohort/faults/partition-heal.json"),
             include_str!("../../../fixtures/molten-cohort/faults/partition-no-heal.json"),

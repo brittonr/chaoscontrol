@@ -9,15 +9,15 @@
 mod net;
 
 use chaoscontrol_molten_cohort_guest::launch::{
-    admit, node_environment, parse_launch, vm_id_from_cmdline, GuestPlan, Launch, Mode, NodeStart,
-    LAUNCH_PATH, NODE_TARGET, SUBNET_PREFIX_LENGTH,
+    admit, boot_start, node_environment, parse_launch, vm_id_from_cmdline, GuestPlan, Launch, Mode,
+    NodeStart, LAUNCH_PATH, NODE_TARGET, SUBNET_PREFIX_LENGTH,
 };
 use chaoscontrol_molten_cohort_guest::relay::{
     envelope_parts, final_drain, Line, LineBuffer, Record, StreamEnd,
 };
 use chaoscontrol_protocol::process::ProcessFaultAction;
 use chaoscontrol_sdk::prelude::*;
-use chaoscontrol_sdk::protocol_observation::ProtocolObservationProducer;
+use chaoscontrol_sdk::protocol_observation::{vmm_resume_sequence, ProtocolObservationProducer};
 use serde_json::{json, Value};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddrV4, TcpListener, TcpStream};
@@ -225,16 +225,33 @@ impl NodeRelay<'_> {
                 }
             }
             Line::Record(Record::Observation { envelope }) => self.relay(&envelope),
-            Line::Record(Record::Terminal { exported, dropped }) => {
+            Line::Record(Record::Terminal {
+                exported,
+                dropped,
+                value,
+            }) => {
                 self.terminal = Some((exported, dropped));
+                self.retain_record("terminal", &value);
             }
-            Line::Record(Record::Other { kind, .. }) => {
+            Line::Record(Record::Other { kind, value }) => {
                 send_event(
                     NODE_RECORD_EVENT,
                     &json!({"guest_id": self.plan.guest_id, "record": kind}),
                 );
+                self.retain_record(&kind, &value);
             }
         }
+    }
+
+    /// Retain a node's non-observation record (`leader`, `transport-loss`,
+    /// `reopen`, `horizon`, `read`, `terminal`) on the serial console, so a
+    /// campaign can attribute an incomplete run to the node's own view of its
+    /// role, term and commit progress. The line is bounded by `MAX_LINE_BYTES`.
+    fn retain_record(&self, kind: &str, value: &Value) {
+        eprintln!(
+            "molten-cohort: guest={} record={kind} {value}",
+            self.plan.guest_id
+        );
     }
 
     fn relay(&mut self, envelope: &Value) {
@@ -307,8 +324,19 @@ fn run_node(launch: &Launch, plan: &GuestPlan, in_guest: bool) {
         terminal: None,
         disturbed: false,
     };
+    // A whole-VM restart reboots this wrapper from the boot snapshot: the VMM
+    // carried the earlier stream, so the producer continues after it, and the
+    // node recovers whatever state the data device kept.
+    if in_guest {
+        if let Some(next_sequence) = vmm_resume_sequence() {
+            relay.producer.resume_at(next_sequence);
+        }
+    }
+    // An unreadable data directory falls back to a fresh start, which the
+    // node's own admission rejects if state is in fact retained.
+    let start = boot_start(std::path::Path::new(&plan.data_dir)).unwrap_or(NodeStart::Fresh);
     let mut restarts = 0u32;
-    let mut child = match relay.spawn(NodeStart::Fresh) {
+    let mut child = match relay.spawn(start) {
         Ok(child) => child,
         Err(error) => {
             cc_assert_unreachable!(

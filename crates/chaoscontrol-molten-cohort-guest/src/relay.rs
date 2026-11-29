@@ -22,10 +22,23 @@ pub enum Line {
 /// Node records the wrapper acts on.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Record {
-    Ready { profile: Value },
-    Observation { envelope: Value },
-    Terminal { exported: u64, dropped: u64 },
-    Other { kind: String, value: Value },
+    Ready {
+        profile: Value,
+    },
+    Observation {
+        envelope: Value,
+    },
+    /// The drain counts plus the whole record, which the wrapper retains on
+    /// the console with the other non-observation records.
+    Terminal {
+        exported: u64,
+        dropped: u64,
+        value: Value,
+    },
+    Other {
+        kind: String,
+        value: Value,
+    },
 }
 
 /// Pieces of a node envelope the SDK producer needs to rebuild it.
@@ -64,7 +77,11 @@ pub fn classify(line: &[u8]) -> Line {
             value.get("exported").and_then(Value::as_u64),
             value.get("dropped").and_then(Value::as_u64),
         ) {
-            (Some(exported), Some(dropped)) => Record::Terminal { exported, dropped },
+            (Some(exported), Some(dropped)) => Record::Terminal {
+                exported,
+                dropped,
+                value,
+            },
             _ => return Line::Malformed("terminal record without counts"),
         },
         other => Record::Other {
@@ -193,25 +210,28 @@ mod tests {
             classify(b"leader elected"),
             Line::Console(b"leader elected".to_vec())
         );
+        let terminal = json!({"record": "terminal", "exported": 3, "dropped": 0});
         assert_eq!(
-            classify(&record_line(
-                json!({"record": "terminal", "exported": 3, "dropped": 0})
-            )),
+            classify(&record_line(terminal.clone())),
             Line::Record(Record::Terminal {
                 exported: 3,
-                dropped: 0
+                dropped: 0,
+                value: terminal
             })
         );
         // Aspen `f1d091968` adds `abandoned_sessions` next to
-        // `listener_cleanup`; the drain decision reads neither.
+        // `listener_cleanup`; the drain decision reads neither, and the whole
+        // record is kept for the console.
+        let terminal = json!({
+            "record": "terminal", "status": "complete", "exported": 2, "dropped": 0,
+            "listener_cleanup": "clean", "abandoned_sessions": 0
+        });
         assert_eq!(
-            classify(&record_line(json!({
-                "record": "terminal", "status": "complete", "exported": 2, "dropped": 0,
-                "listener_cleanup": "clean", "abandoned_sessions": 0
-            }))),
+            classify(&record_line(terminal.clone())),
             Line::Record(Record::Terminal {
                 exported: 2,
-                dropped: 0
+                dropped: 0,
+                value: terminal
             })
         );
         assert!(matches!(

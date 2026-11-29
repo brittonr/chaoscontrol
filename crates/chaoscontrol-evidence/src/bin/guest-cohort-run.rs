@@ -448,7 +448,10 @@ fn all_setup_complete(controller: &SimulationController) -> bool {
 /// with its exits. Without the hold, a guest that finished booting spends its
 /// guest-time retry or election budget before a slower peer has configured
 /// its network. A held VM is paused by the runner, not the guest: it executes
-/// nothing, and its virtual clock stands still until release.
+/// nothing, and its virtual clock stands still until release. Without
+/// `--hide-tsc` the guest reads the host TSC, so a held guest's clock keeps
+/// advancing and its timers are already due at release; the Molten node keeps
+/// its election timeout above its send bound so such a burst still elects.
 struct SetupBarrier {
     held: Vec<bool>,
 }

@@ -186,6 +186,15 @@ pub const CMD_LIFECYCLE_SEND_EVENT: u8 = 0x11;
 /// peer turns advance only on VM exits, so an exit-free wait cannot progress.
 pub const CMD_LIFECYCLE_PROGRESS: u8 = 0x12;
 
+/// Protocol observation: return the next source sequence after this VM's
+/// retained protocol stream (1 when nothing was retained).
+///
+/// A whole-VM restart restores the boot snapshot, which resets the guest's
+/// producer, while the VMM carries the earlier stream across the restart. A
+/// restarted producer reads this value to continue its source sequence under
+/// the same generation instead of repeating earlier sequences.
+pub const CMD_PROTOCOL_RESUME_SEQUENCE: u8 = 0x13;
+
 /// Random: request a guided random u64 from the VMM.
 pub const CMD_RANDOM_GET: u8 = 0x20;
 

@@ -2493,10 +2493,12 @@ impl SimulationController {
         // so the guest can verify crash-persistent data.
         let block_snapshot = slot.vm.snapshot_block_dirty();
         // Keep the pre-restart protocol stream: the restarted guest reuses its
-        // generation, so repeated source sequences must stay visible.
+        // generation, so repeated source sequences must stay visible, and its
+        // producer resumes after the highest sequence used before the restart.
         let protocol_records = slot.vm.take_protocol_observations();
         let protocol_drains = slot.vm.take_protocol_drains();
         let protocol_rejections = slot.vm.protocol_observation_state().rejections;
+        let protocol_highest = slot.vm.protocol_highest_sequence();
 
         if let Some(snapshot) = &slot.initial_snapshot {
             info!(
@@ -2510,8 +2512,12 @@ impl SimulationController {
             if let Some(blk) = block_snapshot {
                 slot.vm.restore_block_dirty(blk);
             }
-            slot.vm
-                .carry_protocol_evidence(protocol_records, protocol_drains, protocol_rejections);
+            slot.vm.carry_protocol_evidence(
+                protocol_records,
+                protocol_drains,
+                protocol_rejections,
+                protocol_highest,
+            );
 
             slot.status = VmStatus::Running;
             slot.inbox.clear();

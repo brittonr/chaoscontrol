@@ -11,7 +11,7 @@
       }
     },
     {
-      "at_tick": 100,
+      "at_tick": 200,
       "label": "flush-b",
       "fault": {
         "DiskFsyncFlush": {
@@ -20,7 +20,7 @@
       }
     },
     {
-      "at_tick": 100,
+      "at_tick": 200,
       "label": "power-loss-b",
       "fault": {
         "ProcessKill": {
@@ -29,7 +29,7 @@
       }
     },
     {
-      "at_tick": 100,
+      "at_tick": 200,
       "label": "reboot-b",
       "fault": {
         "ProcessRestart": {

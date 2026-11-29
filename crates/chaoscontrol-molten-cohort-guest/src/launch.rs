@@ -93,6 +93,22 @@ pub enum NodeStart {
     Recover,
 }
 
+/// Subdirectory of `MOLTEN_GUEST_DATA` that holds the node's durable state;
+/// the node requires it absent for `fresh` and present for `recover`.
+pub const NODE_STATE_SUBDIRECTORY: &str = "molten-guest";
+
+/// How a booting wrapper starts its node. A whole-VM restart reboots the
+/// wrapper from the boot snapshot over the data device's durable blocks:
+/// retained node state means the node recovers it, and state the restart lost
+/// (or a first boot) means a fresh start.
+pub fn boot_start(data_dir: &std::path::Path) -> std::io::Result<NodeStart> {
+    match std::fs::symlink_metadata(data_dir.join(NODE_STATE_SUBDIRECTORY)) {
+        Ok(_) => Ok(NodeStart::Recover),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(NodeStart::Fresh),
+        Err(error) => Err(error),
+    }
+}
+
 /// Launch rejection with a stable class.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchError {
@@ -439,5 +455,21 @@ mod tests {
             projection_ref(b"command-index:1"),
             "blake3:0c71b4e13c08837deebd5ee6f57d7510543f4b8fff3c18e88d1b3e5ced5d401f"
         );
+    }
+
+    #[test]
+    fn boot_recovers_only_retained_node_state() {
+        let data = std::env::temp_dir().join(format!("molten-cohort-boot-{}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        assert_eq!(boot_start(&data).unwrap(), NodeStart::Fresh);
+        std::fs::create_dir(data.join(NODE_STATE_SUBDIRECTORY)).unwrap();
+        assert_eq!(boot_start(&data).unwrap(), NodeStart::Recover);
+        std::fs::remove_dir_all(&data).unwrap();
+        // A data directory that cannot be read is an error, not a fresh start.
+        let file =
+            std::env::temp_dir().join(format!("molten-cohort-boot-file-{}", std::process::id()));
+        std::fs::write(&file, b"not a directory").unwrap();
+        assert!(boot_start(&file).is_err());
+        std::fs::remove_file(&file).unwrap();
     }
 }

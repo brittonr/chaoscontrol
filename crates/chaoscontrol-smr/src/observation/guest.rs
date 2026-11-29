@@ -1,9 +1,12 @@
 //! Intake for externally executed multi-node guests. This module never launches
 //! an in-process consensus model and never manufactures execution receipts.
-use super::{assemble_cohort, error, Completeness, Drain, ProtocolObservation, ProtocolProfile};
+use super::{
+    assemble_cohort, error, Completeness, Drain, ProtocolObservation, ProtocolProfile,
+    CONFLICTING_BOUNDARY_PROJECTIONS,
+};
 use crate::{
     canonical_value_ref, validate_digest_ref, validate_history, ChainObservation, HistoryReport,
-    SmrResult, SmrWorkloadPlan,
+    SafetyVerdict, SmrResult, SmrWorkloadPlan,
 };
 use serde::{Deserialize, Serialize};
 
@@ -87,7 +90,16 @@ pub fn validate_guest_history(
         intake.observations(),
         intake.drains(),
     )?;
-    if cohort.completeness != Completeness::Complete {
+    // A participant that reported more than one projection at the boundary
+    // either changed an observation or repeated an older command index; the
+    // chain oracle names both. Such a cohort fails when the oracle proves a
+    // violation and stays conflicting otherwise; it never passes.
+    let is_repeated_boundary = cohort.completeness == Completeness::Conflicting
+        && cohort
+            .blockers
+            .iter()
+            .all(|blocker| blocker == CONFLICTING_BOUNDARY_PROJECTIONS);
+    if cohort.completeness != Completeness::Complete && !is_repeated_boundary {
         return Err(error(
             "incomplete",
             "consumer oracle requires a complete cohort",
@@ -115,6 +127,12 @@ pub fn validate_guest_history(
         observations.push(observation);
     }
     let history = validate_history(plan, &observations)?;
+    if is_repeated_boundary && history.verdict != SafetyVerdict::Fail {
+        return Err(error(
+            "conflicting",
+            "a participant repeated the boundary without a proven safety violation",
+        ));
+    }
     Ok(GuestHistory {
         execution_ref: intake.execution_ref().into(),
         sources_ref,

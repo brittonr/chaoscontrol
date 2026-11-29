@@ -20,9 +20,9 @@ What is missing is the path from a real per-guest node to an admitted guest hist
 
 ### Decision: Carry protocol evidence across a whole-VM restart
 
-**Choice:** `restart_vm` takes the VM's records, drains and rejection counts before restoring the boot snapshot and re-admits them afterwards. Snapshot restore for exploration branches still clears them.
+**Choice:** `restart_vm` takes the VM's records, drains, rejection counts and highest source sequence before restoring the boot snapshot and re-admits them afterwards. The collector's highest sequence outlives records the runner already took. A rebooted wrapper reads it through `CMD_PROTOCOL_RESUME_SEQUENCE` (`vmm_resume_sequence`) and continues its producer after it under the same generation, and it starts the node with `recover` when the node's `molten-guest` state survived on the data device, `fresh` when the restart lost it. Snapshot restore for exploration branches still clears the stream and the mark.
 
-**Rationale:** A rebooted wrapper restarts its source sequence under the same generation. Keeping the earlier stream visible turns that into a conflicting cohort. Without it, the reboot would silently replace history that could hide the earlier execution.
+**Rationale:** Before the resume command, a rebooted wrapper restarted its source sequence under the same generation, and profile v1 assembled every whole-VM restart as conflicting, so no storage campaign could pass or fail. The mark comes from the VMM because a guest-persisted sequence would itself be lost under a lying write cache. Keeping the earlier stream visible still turns a repeated sequence into a conflicting cohort instead of silently replacing history.
 
 ### Decision: The production intake is a pure bundle core plus a thin shell
 

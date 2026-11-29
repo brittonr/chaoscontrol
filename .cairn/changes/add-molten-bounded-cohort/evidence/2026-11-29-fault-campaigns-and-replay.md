@@ -17,6 +17,8 @@ Aspen guest images. R and the two earlier commits were built from a shallow git 
 | `/nix/store/61s0sl6l3zbm2pacymr4g3ql4zglpksx-molten-chaoscontrol-guest` | `6171c5932` | `6171c5932f3d4c11bcbd760e43a6c189e8650c0e` |
 | `/nix/store/1y1d29hfh85yzfckj4x7ygsdbmk1d5nq-molten-chaoscontrol-guest` (R) | `6ee37bbf5`, post-review | `6ee37bbf50f7a669eb3cfaef84cfc86c829c4c50` |
 | `/nix/store/h32zj0az0mqksr3i5arjfxrh9yb85hh7-molten-chaoscontrol-guest` (M) | `git archive 6ee37bbf5` plus the mutant patch below, path flake | `unavailable` (no git metadata); executable `blake3:d8b940c1769b1c7e6cec0bc61bc759b0ea4201d12513f6610418ca1a8e0b2087` |
+| `/nix/store/r11mmgxj8g14glj46bmrwsfv18bv0n2y-molten-chaoscontrol-guest` (P) | `git archive 6ee37bbf5` plus mutant patch P below, path flake | `unavailable`; executable `blake3:68c2f606e65d67ffdc8a2ddd6ae20441bbaf9faa29b208a2a276c741428625fc` |
+| `/nix/store/5m1xgn30qiigbsvdk1fd86d24qdnrr6v-molten-chaoscontrol-guest` (Q) | `git archive 6ee37bbf5` plus mutant patch Q below, path flake | `unavailable`; executable `blake3:02d1a09bb3f9ec24648e5c7cc72f9ced0bbdd6e01cf9f038c1683e8f97290985` |
 
 M is a mutant that reintroduces the real bug the `g2` runs found: a recovered node re-exports the commands it replays from disk, as before `d882c6625`. It is never committed. Patch (sha256 `77be8ecfc46802ae68df756cbc266f280fc1c614f470cdadb084312a0713098a`), applied with `patch -p1`:
 
@@ -32,6 +34,42 @@ M is a mutant that reintroduces the real bug the `g2` runs found: a recovered no
              exporter.resume_after_recovery(node.service.ports().application.handler().applied_request_refs.len());
          }
          Ok(Self {
+```
+
+P is the partition-class negative-control mutant: Raft's quorum is one, so a candidate wins on any vote response, granted or not, and a leader commits on any successful append response. A node elected without a majority can then lead from a stale log. It is never committed. Patch (sha256 `18108f95f05baf56144afec6b7490841453e98624b1f7622009e9a6326a9daa1`), applied with `patch -p1`:
+
+```diff
+--- a/crates/molten-raft-core/src/model.rs
++++ b/crates/molten-raft-core/src/model.rs
+@@ -11,7 +11,7 @@
+ pub use status::*;
+ 
+ pub const STATIC_VOTER_COUNT: usize = 3;
+-pub const STATIC_QUORUM_COUNT: usize = 2;
++pub const STATIC_QUORUM_COUNT: usize = 1;
+ pub const MAX_REPLICA_LOG_ENTRIES: usize = 4_096;
+ pub const MAX_REPLICA_MESSAGE_ENTRIES: usize = 128;
+ pub const MAX_REPLICA_EFFECTS: usize = 256;
+```
+
+Q is the process-class negative-control mutant: every Redb write transaction commits with `Durability::None`, so the node acknowledges appends, hard state and commits that are not persisted. Redb keeps a non-durable commit's header only in memory, so a process kill returns the store to its last durable commit (the empty tables). It is never committed. Patch (sha256 `0f76fa5e7e213e1692a77de014492752bc15bcb0f9b6c7bd881fbfbfb62c7e0b`), applied with `patch -p1`:
+
+```diff
+--- a/src/fabric_durability/parts/adapters/p005/body.rs
++++ b/src/fabric_durability/parts/adapters/p005/body.rs
+@@ -110,10 +110,11 @@
+     database: &redb::Database,
+     fill: impl FnOnce(&redb::WriteTransaction) -> crate::error::Result<()>,
+ ) -> PersistenceAttempt {
+-    let write = match database.begin_write() {
++    let mut write = match database.begin_write() {
+         Ok(write) => write,
+         Err(error) => return PersistenceAttempt::not_applied(adapter_error(error)),
+     };
++    let _ = write.set_durability(redb::Durability::None);
+     if let Err(error) = fill(&write) {
+         drop(write);
+         return PersistenceAttempt::not_applied(error);
 ```
 
 ## Host watchdog at the end of setup (fixed in `4e5421ea`)
@@ -124,11 +162,58 @@ Post-fault leaderless gaps were 130–600 run ticks (about 9–42 s of guest tim
 ## Retained finding, replay and candidates (mutant M, 120 s run)
 
 - **Finding:** `xm-flush-a-070555`, M on fsync-flush-restart. The recovered node-b re-exports both replayed commands, and the chain oracle reports `rollback` at command index 1: `fail`.
-- **Replay:** `scripts/molten-cohort-replay --campaign xm-flush-a-070555 --out replay-xm-flush-a --chunk-ticks 10`, in fresh processes after the producer exited: **`snapshot_backed_not_reproduced`**. All 8 observations matched with equal scheduler refs. The first divergence was "producer drains differ": the rebooted node-b's drain was final in the original run (at run tick 1810) and not final in the replay, so the replay export stopped at "consumer oracle requires a complete cohort". This is not attributed yet. The rebooted guest reads a host-advancing TSC, which is the standing repeatability non-claim.
+- **Replay:** `scripts/molten-cohort-replay --campaign xm-flush-a-070555 --out <out> --chunk-ticks 10`, each time in fresh processes after the producer exited, three times from the same bundle and setup checkpoint:
+
+  | Execution | Verdict | Next leader after the crash (run tick) | node-b `horizon` | Stopped at |
+  | --- | --- | --- | --- | --- |
+  | original run `xm-flush-a-070555` | `fail` (the finding) | 740 (term 5) | 880 (term 7) | 1810 |
+  | `replay-xm-flush-a` | **`snapshot_backed_not_reproduced`**, first divergence "producer drains differ" | 750 (term 4) | 880 (term 6) | 1870 |
+  | `replay-xm-flush-a-2` | `snapshot_backed_reproduced`, 8 observations, scheduler refs equal | 700 (term 4) | 830 (term 6) | 1700 |
+  | `replay-xm-flush-a-3` | `snapshot_backed_reproduced`, 8 observations, scheduler refs equal | 690 (term 4) | 800 (term 6) | 1690 |
+
+  Attribution of the first replay: run-to-run execution nondeterminism (the standing TSC non-claim), not the replay's whole-VM restart path. The earlier note that the rebooted node-b's drain was missing was wrong: the non-final drain is participant index 2, node-c (guest 2), which never restarted.
+  - The restart path replayed identically in all four executions. Node-b rebooted at run tick 220, reopened at term 1 with `last_applied` 3, resumed at `first_sequence` 3, reached `horizon` and drained finally at `last_sequence` 4. Its 4 observations match.
+  - The executions diverge before any fault. At run tick 100 the original had observations `[2, 0, 1]` and the first replay `[2, 1, 0]`. The fsync-lie replay that reproduced (`replay-f1-lie` against `f1-lie-062145`) also has different per-tick observation counts from run tick 100 on. Leader terms and times after the crash differ in every execution (table above).
+  - In the first replay node-c saw more election churn (50 `transport-loss` records against 30 in the original) and exited 4 at about run tick 1530: `guest effect arm-election-timer failed: … consume production entropy: TotalLimitExceeded { actual: 1032, maximum: 1024 }`. Each election-timer arm draws from the node's 1024-byte entropy budget, which a long churning run can exhaust. This is an Aspen node limit, reported to GuestElectionFix; no other retained run hit it.
+  - No ChaosControl code changed for this. Replay compares semantic outcomes, and two of three replays reproduced the finding.
 - **Still-broken candidate:** `guest-execution-bundle candidate-verdict --finding xm-flush-a-070555 --candidate xm-flush-b-070612`: `still-broken` ("the candidate fails with every violation of the finding").
 - **Repaired candidate:** `candidate-verdict --finding xm-flush-a-070555 --candidate x1-flush-070638` (R, same profile, workload and fault schedule): `repaired` ("the candidate passes after every scheduled fault was reached").
 
 The pair is recorded on the R that still has the partition-heal append bug. It is rerun on the next post-review R.
+
+## Recovery-class controls (R and mutants P and Q, 120 s run)
+
+Same inputs and flags as the 120 s diagnostic, with the runner and bundle tools built from the working tree after `ee44472e` (runner code unchanged since `4e5421ea`). Two new fixtures, each covered by `committed_campaign_schedules_admit` and `recovery_class_control_schedules_keep_their_shapes`:
+
+- `process-restart-after-apply.json` restarts node-b's process at run tick 200, after a healthy node-b has exported both requests (by run tick 150), so a node that lost acknowledged state re-exports below its highest command index.
+- `storage-fsync-flush-crash-no-reboot.json` is `storage-fsync-flush-restart.json` without its reboot: node-b's VM crashes at run tick 200 and stays down.
+
+| Run | Image | Schedule | Expected | Observed | Fault (run tick) | Next leader (run tick, term) | Recovered node |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `y1-restart-after-apply-073147` | R | process-restart-after-apply | pass | pass | restart 200 | 810 (4) | node-b reopened at term 1, `last_applied` 3; `horizon` 920 (term 6) |
+| `q1-restart-after-apply-a-073905` | Q | process-restart-after-apply | fail | **fail**: `rollback` at command index 1, 2 exact duplicates | restart 200 | 870 (6) | node-b reopened at term 0, `last_applied` 0; `horizon` 870 (term 6) |
+| `q1-restart-after-apply-b-073913` | Q | process-restart-after-apply | fail | **fail**: `rollback` at command index 1, 2 exact duplicates | restart 200 | 830 (5) | node-b reopened at term 0, `last_applied` 0; `horizon` 980 (term 7) |
+| `y1-crash-no-reboot-a-073147` | R | storage-fsync-flush-crash-no-reboot | incomplete | incomplete ("consumer oracle requires a complete cohort"; 2 of 3 drains; ran all 6000 ticks) | crash 200 | no election: node-a stays leader (term 1) | none; node-b never returns |
+| `y1-crash-no-reboot-b-073147` | R | storage-fsync-flush-crash-no-reboot | incomplete | incomplete (same) | crash 200 | no election: node-a stays leader (term 2) | none |
+| `p1-partition-heal-a-073905` | P | partition-heal | fail | **incomplete** (mismatch) | isolate c 20, heal 150 | node-c 200 (4); node-a 260 (5) | node-c exits 4 at about 340 |
+| `p1-partition-heal-b-073905` | P | partition-heal | fail | **incomplete** (mismatch) | isolate c 20, heal 150 | node-a 740 (10) and node-c 780 (10), two leaders of one term; node-b 840 (11) | node-c exits 4 at about 930 |
+
+Process negative: under Q the process kill loses every acknowledged entry and vote. Node-b recovers at term 0 with nothing applied, rejoins, applies both requests again and re-exports command 1 below its highest index, which the chain oracle reports as rollback. The same fixture passes on R.
+
+Storage incomplete: the surviving majority keeps its leader and drains, but node-b never drains, so intake stops before the oracle, as expected.
+
+Partition negative (a mismatch; the expectation is not relaxed). P's unsafe election shows in both runs: node-c, isolated until the heal, led term 4 at run tick 200 (`p1-a`), and node-a and node-c both led term 10 (`p1-b`). Neither run reached the oracle:
+
+- Node-c then exited 4 with the Aspen catch-up bug that also ends R's partition-heal: `durable adapter append denied: [ByteLimitExceeded { actual: 1257, maximum: 1024 }]`. In `p1-a`, node-a and node-b also refused 4 and 5 events (`terminal.denied`). Molten's Raft core refuses an append that would overwrite a committed entry and an append from a second leader of the same term; which refusal fired is not logged.
+- [INFERENCE from Aspen's workload and Raft core] Even without that bug, this workload cannot turn a commit without a majority into a chain-oracle `fail`. Only node-a proposes, in a fixed order, and the core deduplicates committed request refs, so every replica that completes applies the same command sequence. A divergent minority is either refused or never applies the requests, and a cohort with a non-final participant stops at intake as `incomplete`. A partition negative control that fails needs a second proposer or another oracle input, which is a workload change, not a schedule.
+
+Recovery-class coverage on R after these runs:
+
+| Class | Positive | Negative | Incomplete |
+| --- | --- | --- | --- |
+| Partition | partition-heal: **mismatch** (Aspen `ByteLimitExceeded`) | P on partition-heal: **mismatch** (`incomplete`, above) | partition-no-heal: matches |
+| Process | process-restart and process-restart-after-apply: match | Q on process-restart-after-apply: matches (2 of 2) | process-kill: matches |
+| Storage | fsync-flush-restart: matches | fsync-lie-restart: matches | fsync-flush-crash-no-reboot: matches (2 of 2) |
 
 ## Validation (task 10)
 
@@ -148,6 +233,8 @@ On the tree committed as `4e5421ea` (`0692b932` plus the TSC fix), on leviathan 
 | `cargo test --locked -p chaoscontrol-protocol` | 15 passed |
 | `anix build .#checks.x86_64-linux.molten-cohort-kernel-tcp` | `/nix/store/rqxawm9znzb97rb62g0485h3ydjjwm8m-molten-cohort-kernel-tcp-check`; three guests `tcp=ok storage=ok` |
 
+For the two new fixtures and `recovery_class_control_schedules_keep_their_shapes`, on the working tree after `ee44472e`: `cargo test --locked -p chaoscontrol-evidence --lib` 319 passed; `cargo clippy --locked -p chaoscontrol-evidence --all-targets -- -D warnings` exit 0; `cargo fmt --all -- --check` (local) exit 0; `cairn validate --root . --strict` (local) `valid: true`, 0 issues.
+
 ## Non-claims
 
-Repeatability across boots (the guest reads a host-advancing TSC inside `KVM_RUN`), production trust, physical power-loss durability and protocol correctness beyond the tested prefix property.
+Repeatability across boots and across replays: the guest reads a host-advancing TSC inside `KVM_RUN`, so executions from one setup checkpoint diverge in timing (two of three `xm-flush-a` replays reproduced). Also production trust, physical power-loss durability and protocol correctness beyond the tested prefix property.

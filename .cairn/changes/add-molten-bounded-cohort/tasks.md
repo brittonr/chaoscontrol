@@ -22,7 +22,8 @@ Issue: [#19](https://github.com/brittonr/chaoscontrol/issues/19). Client side: [
 
 ## Campaigns
 
-- [ ] [depends:aspen-molten-chaoscontrol-guest] Build the node initrd from Aspen's measured `molten-chaoscontrol-guest` image and run the healthy three-guest control with a verified bundle. r[chaoscontrol.molten_cohort.campaigns]
+- [x] [depends:aspen-molten-chaoscontrol-guest] Build the node initrd from Aspen's measured `molten-chaoscontrol-guest` image and run the healthy three-guest control with a verified bundle. r[chaoscontrol.molten_cohort.campaigns]
+  - Evidence: campaign `molten-cohort-healthy-6` on leviathan (2026-11-29), run directory `/home/brittonr/aspen-swarm/chaos-cohort-runs/healthy6-040342`. Aspen guest `/nix/store/jwfxk78bgfqlhyqagz4dh5ry7qxvbx35-molten-chaoscontrol-guest` (Aspen `6cb88b1e4`), seed 42, `--memory-mb 1024`, `--host-watchdog-us 1000`, TSC not hidden. Three nodes exited 0 with final lossless drains, 6 observations, bundle verdict `pass` (`execution_ref` `blake3:fe5ac8261319d28e2315a9fe8b7f4761d00a66b5a4dcd4cf2b419ccf2da045d2`), verified under a disposable campaign key. Non-claim: repeatability, because the guest reads the host-advancing TSC.
 - [ ] [depends:molten-cohort-healthy-control] Add a bound fault schedule to the runner and run partition, process crash/restart, storage flush/cache/reboot, recovery-class and mutant campaigns with fault-off recovery horizons. r[chaoscontrol.molten_cohort.campaigns]
 - [ ] [depends:chaoscontrol-14] Reproduce a retained finding from the original build after producer exit (`snapshot_backed_reproduced`); fail a still-broken candidate and validate a repaired candidate in a newly bound run. r[chaoscontrol.molten_cohort.campaigns]
 

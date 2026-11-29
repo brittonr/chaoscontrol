@@ -117,6 +117,7 @@ Admission rejects every other key class, a missing non-claim, a non-ed25519 key 
 - **Process.** Kill or restart `node-b`'s process (guest 1) at run tick 100, after it has durable Raft state and usually one applied command.
 - **Storage.** The model's power loss is a volatile write cache, a crash that discards it, and a reboot from the boot snapshot that keeps durable blocks. Both storage schedules enable `DiskFsyncLie` on guest 1 at run tick 0 and crash (`ProcessKill`) and reboot (`ProcessRestart`) it at run tick 100. The positive control flushes (`DiskFsyncFlush`) in the same tick, before the crash; the negative control does not.
 - `guest-cohort-run` gives a scheduled whole-VM restart the setup budget in exits (`bootstrap_budget`), not the controller's 10,000-exit default, which is far below one guest boot.
+- Each node runs for 120 s (`run_millis` in `fixtures/molten-cohort/cohort-input-template.json`). The faulted runs on Aspen `6ee37bbf5` had no leader for about 9 to 42 s after every fault, so a 60 s run left no reliable room for a post-fault election. Every run records its measured recovery horizon, and the leaderless gap stays a recorded Aspen non-claim (`docs/chaoscontrol-guest-node.md`), not a property the longer run hides.
 
 **Rationale:** The earlier ticks were chosen before any healthy run existed. Faults placed after the earliest healthy drain test nothing. Faults in the wrong class, such as a partition that removes the only proposer, would not separate recovery from the workload's own rules.
 
@@ -165,7 +166,8 @@ Aspen's counterpart is `docs/chaoscontrol-guest-node.md` in brittonr/aspen.
 ## Risks / Trade-offs
 
 - **Envelope size.** Inline projections are JSON byte arrays, so roughly 800 projection bytes fit one hypercall page. A `ChainObservation` fits. Larger projections count as dropped, never truncated.
-- **VM restarts.** A whole-VM restart under profile v1 assembles as conflicting. Generation-aware VM restarts need a profile change.
+- **VM restarts.** A whole-VM restart assembles under profile v1 only because the VMM carries the highest producer sequence across the restart and the rebooted wrapper resumes after it. A producer that restarts its sequence under the same generation still assembles as conflicting.
+- **Partition negative control.** Only `node-a` proposes, and the node drops duplicate requests, so a leader that commits without a majority cannot show up as `fail` in a complete cohort. The partition class therefore has positive and incomplete controls only. The quorum-of-one mutant came back `incomplete`. A partition negative control would need a second proposer, which is an Aspen workload change.
 - **Timing.** The guest reads a host-advancing TSC inside `KVM_RUN`, so how far a node has got at a given run tick varies between runs. A fault tick fixes the scheduler position, not the node's protocol phase; each run's `timeline.jsonl` records which phase it hit.
 - **Disk image identity.** `mkfs.ext4` embeds a UUID and timestamps, so each image build has its own digest. Runs bind the measured image, not a reproducible one.
 - **Probe scope.** The probe proves kernel TCP and the data device for its own traffic. It does not prove Iroh, Molten or Raft behaviour.

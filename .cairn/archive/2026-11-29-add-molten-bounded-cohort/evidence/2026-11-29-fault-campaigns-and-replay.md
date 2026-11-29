@@ -1,4 +1,4 @@
-# Fault campaigns and cohort replay, 2026-11-29 (in progress)
+# Fault campaigns and cohort replay, 2026-11-29
 
 Host: leviathan. Run directories: `/home/brittonr/aspen-swarm/chaos-cohort-runs/`. Unless a row says otherwise, every run used seed 42, `--memory-mb 1024`, `--host-watchdog-us 1000`, TSC not hidden, `--setup-ticks 60000 --ticks 6000 --chunk-ticks 10`, `--setup-snapshot` (captured and restored), outer `timeout 2400`, and these ChaosControl inputs built from `0692b932` with a git flake reference:
 
@@ -19,6 +19,8 @@ Aspen guest images. R and the two earlier commits were built from a shallow git 
 | `/nix/store/h32zj0az0mqksr3i5arjfxrh9yb85hh7-molten-chaoscontrol-guest` (M) | `git archive 6ee37bbf5` plus the mutant patch below, path flake | `unavailable` (no git metadata); executable `blake3:d8b940c1769b1c7e6cec0bc61bc759b0ea4201d12513f6610418ca1a8e0b2087` |
 | `/nix/store/r11mmgxj8g14glj46bmrwsfv18bv0n2y-molten-chaoscontrol-guest` (P) | `git archive 6ee37bbf5` plus mutant patch P below, path flake | `unavailable`; executable `blake3:68c2f606e65d67ffdc8a2ddd6ae20441bbaf9faa29b208a2a276c741428625fc` |
 | `/nix/store/5m1xgn30qiigbsvdk1fd86d24qdnrr6v-molten-chaoscontrol-guest` (Q) | `git archive 6ee37bbf5` plus mutant patch Q below, path flake | `unavailable`; executable `blake3:02d1a09bb3f9ec24648e5c7cc72f9ced0bbdd6e01cf9f038c1683e8f97290985` |
+| `/nix/store/3kpmv9768lvq04g4ypwgb1xsiv2rh873-molten-chaoscontrol-guest` (R2) | `c7648afb3`, final reviewed build, git flake from a shallow clone | `c7648afb3b22da4b1a401a36e545e4a9e2c64346`; executable `blake3:f0ee134721ec34ec71237ea6cf640f1f42a06069fffe6897e87b9f877ebcdd65` |
+| `/nix/store/n6q4v1n5zch7ppdmgf7yx9jhhd3fg0mp-molten-chaoscontrol-guest` (Q2) | `git archive c7648afb3` plus mutant patch Q below (same sha256), path flake | `unavailable`; executable `blake3:28626f13374f12ff1857cbee488ff345a4a333d8d6152654b8be3abd2d9a5ab0` |
 
 M is a mutant that reintroduces the real bug the `g2` runs found: a recovered node re-exports the commands it replays from disk, as before `d882c6625`. It is never committed. Patch (sha256 `77be8ecfc46802ae68df756cbc266f280fc1c614f470cdadb084312a0713098a`), applied with `patch -p1`:
 
@@ -179,7 +181,7 @@ Post-fault leaderless gaps were 130–600 run ticks (about 9–42 s of guest tim
 - **Still-broken candidate:** `guest-execution-bundle candidate-verdict --finding xm-flush-a-070555 --candidate xm-flush-b-070612`: `still-broken` ("the candidate fails with every violation of the finding").
 - **Repaired candidate:** `candidate-verdict --finding xm-flush-a-070555 --candidate x1-flush-070638` (R, same profile, workload and fault schedule): `repaired` ("the candidate passes after every scheduled fault was reached").
 
-The pair is recorded on the R that still has the partition-heal append bug. It is rerun on the next post-review R.
+The pair is recorded on the R that still has the partition-heal append bug. On R2 the repaired side was judged again (below).
 
 ## Recovery-class controls (R and mutants P and Q, 120 s run)
 
@@ -214,6 +216,42 @@ Recovery-class coverage on R after these runs:
 | Partition | partition-heal: **mismatch** (Aspen `ByteLimitExceeded`) | P on partition-heal: **mismatch** (`incomplete`, above) | partition-no-heal: matches |
 | Process | process-restart and process-restart-after-apply: match | Q on process-restart-after-apply: matches (2 of 2) | process-kill: matches |
 | Storage | fsync-flush-restart: matches | fsync-lie-restart: matches | fsync-flush-crash-no-reboot: matches (2 of 2) |
+
+## Final reviewed image R2 (120 s run)
+
+R2 is Aspen `c7648afb3`: R plus `4b89f7433` (pages oversized Raft log writes within the durable append bound, the partition-heal catch-up fix) and `c7648afb3` (draws a new election delay only after a fired timer, a term change or a role change, the entropy `TotalLimitExceeded` fix). Same flags and wrapper artifacts as above: ChaosControl `0692b932..1a5629b3` changes no kernel, initrd, wrapper or disk source, only the runner (`vm.rs`, the TSC fix), fixtures, the 120 s cohort input template and Cairn files. Runner and bundle tools built from `1a5629b3`. Batch `z1`: 13 campaigns at once, 20 s stagger, host load average about 300–355 on 256 cores. Every run used `scripts/molten-cohort-campaign --expect`, and every one exited 0 (verdict equals expectation).
+
+| Run | Image | Schedule | Expected | Observed | Fault (run tick) | Next leader (run tick, term) | Recovered node |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `z1-ctl-n-085624` | R2 | none, no checkpoint | pass | pass (6 observations, 3 drains) | — | node-a 30 (1), never deposed | — |
+| `z1-ctl-s-085646` | R2 | none, checkpoint captured and restored | pass | pass (6 observations, 3 drains) | — | node-a 30 (1), never deposed | — |
+| `z1-partition-heal-a-085645` | R2 | partition-heal | pass | pass (6 observations, 3 drains) | isolate c 20, heal 150 | node-b 760 (11) | node-c follows term 11 at 780, applies 4 and drains finally |
+| `z1-partition-heal-b-085658` | R2 | partition-heal | pass | pass (6 observations, 3 drains) | isolate c 20, heal 150 | node-a 690 (9) | node-c at term 9 by 640, applies 4 and drains finally |
+| `z1-partition-no-heal-085719` | R2 | partition-no-heal | incomplete | incomplete ("consumer oracle requires a complete cohort"; 4 observations) | isolate c 20 | no election: node-a stays leader (1) | none: node-c is a candidate up to term 24, applies nothing, terminal `incomplete` |
+| `z1-process-restart-085740` | R2 | process-restart | pass | pass | restart 100 | node-a 750 (3), again 850 (5) | node-b reopened at term 1, `last_applied` 2 (120); `horizon` 840 (5) |
+| `z1-restart-after-apply-085757` | R2 | process-restart-after-apply | pass | pass | restart 200 | node-a 910 (5) | node-b reopened at term 1, `last_applied` 3 (220); `horizon` 1060 (6), then leader 1090 (6) |
+| `z1-process-kill-085817` | R2 | process-kill | incomplete | incomplete (same intake error; 4 observations) | kill 100 | no election: node-a stays leader (1) | none: node-b exits at 110 and never returns |
+| `z1-flush-085836` | R2 | storage-fsync-flush-restart | pass | pass | crash and reboot 200 | node-a 770 (4), again 890 (6) | node-b reopened at term 1, `last_applied` 3 (220); `horizon` 810 (5) |
+| `z1-crash-no-reboot-085855` | R2 | storage-fsync-flush-crash-no-reboot | incomplete | incomplete (same intake error; 2 of 3 drains; ran all 6000 ticks) | crash 200 | no election: node-a stays leader (1) | none: node-b never returns |
+| `z1-lie-085915` | R2 | storage-fsync-lie-restart | fail | fail: `rollback` at command index 1, 2 exact duplicates (8 observations) | crash and reboot 200 | no election: node-a stays leader (1) | node-b restarts fresh at 220 and re-exports both commands |
+| `z1-q-restart-after-apply-a-085935` | Q2 | process-restart-after-apply | fail | fail: `rollback` at command index 1, 2 exact duplicates (8 observations) | restart 200 | node-a 880 (5) | node-b reopened at term 0, `last_applied` 0 (220); `horizon` 1050 (6), then leader 1070 (6) |
+| `z1-q-restart-after-apply-b-090136` | Q2 | process-restart-after-apply | fail | fail: `rollback` at command index 1, 2 exact duplicates (8 observations) | restart 200 | node-a 850 (5) | node-b reopened at term 0, `last_applied` 0 (220); `horizon` 910 (6) |
+
+Every row matches its expectation, including both partition-heal runs, the mismatch on R. No serial log of the 13 runs contains `ByteLimitExceeded`, `TotalLimitExceeded` or a `guest effect … failed` exit, and every node its schedule did not leave down wrote a terminal record. The rollback in all three `fail` runs is by participant `649c7ee0…`, guest 1 (node-b). Process negative pair on R2: Q2 loses node-b's acknowledged state (reopen at term 0 with nothing applied) and fails, and the same fixture passes on R2.
+
+Post-fault leaderless gaps are 540–710 run ticks (about 38–50 s of guest time at about 70 ms per run tick): heal 150 to 690 and 760, restart 100 to 750, restart 200 to 910, crash 200 to 770, Q2 restart 200 to 850 and 880. They still fit the 120 s node run: every recovered node reached `horizon` by run tick 1060 and every complete cohort drained by run tick 1880. Faults that leave the leader's majority intact (partition-no-heal, process-kill, crash-no-reboot, fsync-lie) cause no election.
+
+Repaired candidate on R2: `guest-execution-bundle candidate-verdict --finding xm-flush-a-070555 --candidate z1-flush-085836` gives `repaired` ("the candidate passes after every scheduled fault was reached"), with equal profile and fault-schedule refs (`candidate-z1-flush-085836.json`). The still-broken side is M (`xm-flush-b-070612`) and is unchanged.
+
+Recovery-class coverage on R2:
+
+| Class | Positive | Negative | Incomplete |
+| --- | --- | --- | --- |
+| Partition | partition-heal: matches (2 of 2) | none: recorded design risk below | partition-no-heal: matches |
+| Process | process-restart and process-restart-after-apply: match | Q2 on process-restart-after-apply: matches (2 of 2) | process-kill: matches |
+| Storage | fsync-flush-restart: matches | fsync-lie-restart: matches | fsync-flush-crash-no-reboot: matches |
+
+Partition has no negative control. This is a recorded design risk, not a match: with a single proposer, a commit without a majority cannot surface as a chain-oracle `fail` (mutant P, above). A partition `fail` control needs a second proposer or another oracle input, which is a workload change.
 
 ## Validation (task 10)
 

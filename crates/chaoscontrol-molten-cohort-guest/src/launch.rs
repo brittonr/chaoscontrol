@@ -271,6 +271,7 @@ pub fn node_environment(
 #[cfg(test)]
 // r[verify chaoscontrol.molten_cohort.wrapper]
 // r[verify chaoscontrol.molten_cohort.data_device]
+// r[verify chaoscontrol.molten_cohort.validation]
 mod tests {
     use super::*;
     use chaoscontrol_smr::observation::{

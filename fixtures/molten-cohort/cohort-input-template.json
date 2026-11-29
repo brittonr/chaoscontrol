@@ -10,7 +10,7 @@
   "client": "node-a",
   "requests": ["cohort-request-1", "cohort-request-2"],
   "tick_millis": 200,
-  "run_millis": 60000,
+  "run_millis": 120000,
   "protocol": null,
   "workload": {
     "schema": "chaoscontrol.smr-workload-profile.v1",

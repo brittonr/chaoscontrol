@@ -243,8 +243,10 @@ mod tests {
     #[test]
     fn committed_campaign_schedules_admit() {
         // Healthy nodes apply both requests by about run tick 120 and stop at
-        // their 60 s deadline, well after run tick 1,000 (`g2s-partition-heal`
-        // drained at 1,180); every fault must land before the nodes stop.
+        // their run deadline (120 s since the 60 s runs left no room for a
+        // post-fault election), well after run tick 1,000 (`g2s-partition-heal`
+        // drained at 1,180 under a 60 s deadline); every fault must land
+        // before the nodes stop.
         const EARLIEST_HEALTHY_DRAIN: u64 = 1_000;
         let fixtures = [
             include_str!("../../../fixtures/molten-cohort/faults/partition-heal.json"),

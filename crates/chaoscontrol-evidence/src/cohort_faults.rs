@@ -251,7 +251,11 @@ mod tests {
             include_str!("../../../fixtures/molten-cohort/faults/partition-no-heal.json"),
             include_str!("../../../fixtures/molten-cohort/faults/process-kill.json"),
             include_str!("../../../fixtures/molten-cohort/faults/process-restart.json"),
+            include_str!("../../../fixtures/molten-cohort/faults/process-restart-after-apply.json"),
             include_str!("../../../fixtures/molten-cohort/faults/storage-fsync-flush-restart.json"),
+            include_str!(
+                "../../../fixtures/molten-cohort/faults/storage-fsync-flush-crash-no-reboot.json"
+            ),
             include_str!("../../../fixtures/molten-cohort/faults/storage-fsync-lie-restart.json"),
         ];
         for fixture in fixtures {
@@ -265,5 +269,48 @@ mod tests {
                 assert!(tick <= EARLIEST_HEALTHY_DRAIN, "{fixture}");
             }
         }
+    }
+
+    /// The process negative control restarts node-b only after a healthy
+    /// node-b has applied both requests, so a node that lost acknowledged
+    /// state re-exports below its highest command index. The storage
+    /// incomplete control is the storage positive control without its reboot.
+    #[test]
+    fn recovery_class_control_schedules_keep_their_shapes() {
+        // Healthy node-b exported both requests by run tick 150
+        // (`xm-flush-a-070555` and `replay-xm-flush-a-2` timelines).
+        const HEALTHY_FOLLOWER_APPLIED_BOTH: u64 = 150;
+        let fixture = |bytes: &str| admit_schedule(bytes.as_bytes(), VMS, TICKS).unwrap();
+        let process = fixture(include_str!(
+            "../../../fixtures/molten-cohort/faults/process-restart-after-apply.json"
+        ));
+        assert!(process.faults.is_empty());
+        let [restart] = process.process_faults.as_slice() else {
+            panic!("one process fault");
+        };
+        assert_eq!(restart.action, ProcessFaultAction::Restart);
+        assert_eq!(restart.vm, 1);
+        assert!(restart.at_tick >= HEALTHY_FOLLOWER_APPLIED_BOTH);
+
+        let is_reboot = |fault: &TimedFault| matches!(fault.fault, Fault::ProcessRestart { .. });
+        let crash = fixture(include_str!(
+            "../../../fixtures/molten-cohort/faults/storage-fsync-flush-crash-no-reboot.json"
+        ));
+        let positive = fixture(include_str!(
+            "../../../fixtures/molten-cohort/faults/storage-fsync-flush-restart.json"
+        ));
+        assert!(positive.faults.iter().any(is_reboot));
+        assert!(!crash.faults.iter().any(is_reboot));
+        assert!(crash
+            .faults
+            .iter()
+            .any(|fault| fault.fault == Fault::ProcessKill { target: 1 }));
+        let positive_without_reboot: Vec<_> = positive
+            .faults
+            .into_iter()
+            .filter(|fault| !is_reboot(fault))
+            .collect();
+        assert_eq!(crash.faults, positive_without_reboot);
+        assert_eq!(crash.process_faults, positive.process_faults);
     }
 }

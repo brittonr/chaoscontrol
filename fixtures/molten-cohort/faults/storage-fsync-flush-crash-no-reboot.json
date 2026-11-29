@@ -1,0 +1,33 @@
+{
+  "schema": "chaoscontrol.guest-cohort-fault-schedule.v1",
+  "faults": [
+    {
+      "at_tick": 0,
+      "label": "volatile-cache-b",
+      "fault": {
+        "DiskFsyncLie": {
+          "target": 1
+        }
+      }
+    },
+    {
+      "at_tick": 200,
+      "label": "flush-b",
+      "fault": {
+        "DiskFsyncFlush": {
+          "target": 1
+        }
+      }
+    },
+    {
+      "at_tick": 200,
+      "label": "power-loss-b",
+      "fault": {
+        "ProcessKill": {
+          "target": 1
+        }
+      }
+    }
+  ],
+  "process_faults": []
+}

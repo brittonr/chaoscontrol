@@ -1,8 +1,8 @@
-# SpaceWasm Full-ABI Differential Specification
+# Spacewasm Full Abi Differential Specification
 
 ## Purpose
 
-Compare SpaceWasm and the patched Wasmtime 49.0.5 cohort on Molten's `molten.wasm.abi.v1` actor surface with one deterministic hostcall model, without widening the MVP rail or its evidence claims.
+Defines the `spacewasm-full-abi-differential` capability.
 
 ## Requirements
 
@@ -50,7 +50,7 @@ r[chaoscontrol.spacewasm_full_abi.abi] ChaosControl MUST execute only modules wh
 
 ### Requirement: Both engines share one deterministic host
 
-r[chaoscontrol.spacewasm_full_abi.host] Both engines MUST call the same pure hostcall model, which validates canonical request bytes, answers from declared scenario replies, writes the reply at the ABI reply offset and records an ordered transcript. No engine MAY receive WASI, filesystem, network, environment, clock, randomness or an undeclared import.
+r[chaoscontrol.spacewasm_full_abi.host] Both engines MUST call the same pure hostcall model, which validates canonical request bytes, answers from declared scenario replies or, when a consumer supplies no scenario, from the one fixed reply model, writes the reply at the ABI reply offset and records an ordered transcript. No engine MAY receive WASI, filesystem, network, environment, clock, randomness or an undeclared import.
 
 #### Scenario: Hostcall transcripts agree
 - GIVEN an admitted scenario and identical declared replies
@@ -61,6 +61,25 @@ r[chaoscontrol.spacewasm_full_abi.host] Both engines MUST call the same pure hos
 - GIVEN a guest request whose bytes are not canonical Preserves
 - WHEN the hostcall model receives it
 - THEN it MUST record a request trap for that engine without dispatching a reply.
+
+#### Scenario: Consumer supplies no scenario
+- GIVEN a per-case run with no scenario file
+- WHEN either engine makes a canonical `assert` or `send` request within the call and byte bounds
+- THEN the fixed model MUST place canonical `#t` at the ABI reply offset, and ChaosControl MUST replay the SpaceWasm requests through the same model before comparing transcripts.
+
+### Requirement: One case has a fixed consumer contract
+
+r[chaoscontrol.spacewasm_full_abi.consumer_report] ChaosControl MUST provide a tool invoked as `<tool> PROBE MODULE INPUT REPORT` that accepts procfs paths and needs no environment. It MUST write a `chaoscontrol.spacewasm-molten-abi-differential.v1` report with evidence class `full-molten-abi-runtime-agreement`, profile `spacewasm-molten-abi-pilot` and the exact pilot `bounds`, binding module, input and probe BLAKE3. It MUST exit successfully only when the Wasmtime 49.0.5 reference row equals the uninterrupted, segmented (one-unit segments) and streamed SpaceWasm rows and cumulative fuel agrees.
+
+#### Scenario: All modes agree
+- GIVEN an admitted member, a canonical input and the bundle-built probe
+- WHEN the tool runs
+- THEN the report MUST carry `verdict` `match`, and every interpreter row MUST equal the reference row.
+
+#### Scenario: Input or module is outside the contract
+- GIVEN a non-canonical input, a module outside `molten.wasm.abi.v1`, or a probe that does not speak the probe schema
+- WHEN the tool runs
+- THEN it MUST fail without claiming agreement.
 
 ### Requirement: Scenarios cover the ABI boundary classes
 

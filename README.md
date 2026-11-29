@@ -1000,6 +1000,16 @@ nix build .#checks.x86_64-linux.spacewasm-mvp-differential -L
 
 See [the SpaceWasm MVP differential guide](docs/spacewasm-mvp-differential.md) for the profile, command, evidence fields, and non-claims.
 
+### SpaceWasm full Molten ABI differential
+
+`spacewasm-molten-abi-differential PROBE MODULE INPUT REPORT` runs one `molten.wasm.abi.v1` module and one canonical Preserves input. The Wasmtime 49.0.5 reference runs once, and SpaceWasm runs uninterrupted, in one-instruction segments, and streamed one byte at a time. Every hostcall receives canonical `#t` from one fixed reply model. The tool writes a closed `chaoscontrol.spacewasm-molten-abi-differential.v1` report and exits 0 only when all four normalized rows and the cumulative fuel agree. PROBE is the SpaceWasm host built offline from the published Mantle bundle (`.#spacewasm-molten-abi-probe`).
+
+```bash
+nix build .#checks.x86_64-linux.spacewasm-full-abi-differential -L
+```
+
+The check admits the bundle only through its release-authority receipt (`contracts/evidence/receipts/`). It then runs every Molten ABI member through the tool and applies the report contract `contracts/evidence/spacewasm-molten-abi-differential-report.ncl`. A match does not prove SpaceWasm correctness, engine equivalence, sandbox effectiveness or release eligibility.
+
 `semantic-history-contract` exposes deterministic import/readback, register
 checking and proof validation with distinct valid/invalid/unknown reports; see
 [semantic history v2](docs/semantic-history-v2.md). Source-bound protocol-cohort
@@ -1313,6 +1323,7 @@ Earlier Apache-2.0 grants remain valid for revisions published before this polic
 - [VM Cohort](rad:z2QJLUqyAZnnHPiZQ1BFjLsX9ush3) at `ab123e3673b6dd616b3df5d044026b5e85755149` — product-neutral retained-base, private-overlay, KVM clone, lifecycle, cleanup, and conformance mechanics.
 - [NASA SpaceWasm](https://github.com/nasa/spacewasm) at `e24cf09355a90497148eb5029fdb8e3400bd63e3` — exact experimental core-MVP interpreter used by the bounded diagnostic rail.
 - [Mantle](https://github.com/OnixResearch/mantle/tree/57fa0f5c2f8fb1edeed6d6113b57d32357612e34) at `57fa0f5c2f8fb1edeed6d6113b57d32357612e34` — producer of the remeasured SpaceWasm source, runner, fixture, toolchain, report, and non-claim bundle.
+- [Mantle](https://github.com/OnixResearch/mantle/tree/spacewasm-molten-abi-bundle-7121cbbbc2d7) at `9dd3f5fc10bd2777df7b6ff7b5036f35e4a7d490` (tag `spacewasm-molten-abi-bundle-7121cbbbc2d7`) — release-authority-published Molten ABI bundle `7121cbbbc2d77b0fea6300cfe2583e5bada46e0d1eef87f55516c016b4a63d84` for the full-ABI differential.
 - [Wasmtime](https://github.com/bytecodealliance/wasmtime) — independent reference engine for normalized bounded observations; a match does not prove engine equivalence.
 - [Antithesis documentation index](docs/references/antithesis-documentation.md) — design reference for deterministic simulation, fault injection, assertions, exploration, replay, and debugging.
 - [WalTier](https://github.com/danthegoodman1/waltier/tree/d5dda89fb176d590d03c7812d047ced2712bba94) — bounded object-store DST reference for seeded faults, crash cycles, and oracle invariants.

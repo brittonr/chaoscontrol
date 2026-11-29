@@ -84,9 +84,9 @@
     "wasmtime_fuel": 10000000
   },
   "bundle": {
-    "bundle_identity_blake3": "774331f6c2defe75e30c354b2b3080838cf56438bbd99268779fe4590f8c9f39",
+    "bundle_identity_blake3": "7121cbbbc2d77b0fea6300cfe2583e5bada46e0d1eef87f55516c016b4a63d84",
     "mantle_change": "materialize-molten-spacewasm-abi",
-    "mantle_revision": "67fe04fe88edce20cc1bdf3faa7e51fcd8bfbeef",
+    "mantle_revision": "9dd3f5fc10bd2777df7b6ff7b5036f35e4a7d490",
     "publication": "release-authority-receipt-required"
   },
   "cohort": {

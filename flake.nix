@@ -41,6 +41,10 @@
       inputs.cairn.inputs.artifact.url =
         "github:OnixResearch/onix-artifact/e41340bec587b6d049b5cc518ec7db925dde84be";
     };
+    # The release-authority-published Molten ABI bundle (Mantle tag
+    # spacewasm-molten-abi-bundle-7121cbbbc2d7, operator decision 2 of
+    # 2026-11-29). No input is overridden, so its bytes are the published ones.
+    mantle-molten-abi.url = "github:OnixResearch/mantle/9dd3f5fc10bd2777df7b6ff7b5036f35e4a7d490";
     advisory-db = {
       url = "github:RustSec/advisory-db";
       flake = false;
@@ -60,6 +64,7 @@
       campaign-src,
       choregraph-history-src,
       mantle,
+      mantle-molten-abi,
       advisory-db,
     }:
     let
@@ -150,6 +155,8 @@
                   > "$TMPDIR/spacewasm-full-abi-differential-profile.json"
                 cmp "$TMPDIR/spacewasm-full-abi-differential-profile.json" \
                   contracts/evidence/examples/spacewasm-full-abi-differential-profile.json
+                nickel export --format json \
+                  contracts/evidence/receipts/mantle-spacewasm-molten-abi-7121cbbbc2d7.ncl >/dev/null
                 for invalid in \
                   contracts/guest-determinism/fixtures/invalid/accepted-drift.invalid.ncl \
                   contracts/nickel-toolchain/fixtures/invalid/malformed.ncl \
@@ -159,7 +166,8 @@
                   contracts/evidence/fixtures/invalid/fault-schedule.unknown-action.invalid.ncl \
                   contracts/evidence/fixtures/invalid/spacewasm-full-abi-differential-profile.widened-hostcalls.invalid.ncl \
                   contracts/evidence/fixtures/invalid/spacewasm-full-abi-differential-profile.table.invalid.ncl \
-                  contracts/evidence/fixtures/invalid/spacewasm-full-abi-differential-profile.reply-overflow.invalid.ncl; do
+                  contracts/evidence/fixtures/invalid/spacewasm-full-abi-differential-profile.reply-overflow.invalid.ncl \
+                  contracts/evidence/fixtures/invalid/mantle-publication-receipt.unpinned-repository.invalid.ncl; do
                   if nickel export --format json "$invalid" >/dev/null 2>&1; then
                     echo "invalid Nickel fixture unexpectedly passed: $invalid" >&2
                     exit 1
@@ -254,6 +262,9 @@
               isDogfoodCheckpointFixture = pkgs.lib.hasPrefix "dogfood-results/raft-20260506-095025/" relPath;
               isDogfoodAssertionHarnessFixture = relPath == "dogfood-results/local-assertion-harnesses.json";
               isMoltenCohortFixture = pkgs.lib.hasPrefix "fixtures/molten-cohort/" relPath;
+              # Compiled into the full-ABI differential's admission ruleset.
+              isFullAbiProfile =
+                relPath == "contracts/evidence/examples/spacewasm-full-abi-differential-profile.json";
             in
             (craneLib.filterCargoSources path type)
             || isEvidenceFixture
@@ -265,6 +276,7 @@
             || isCampaignCutover
             || isFlakeInput
             || isDocs
+            || isFullAbiProfile
             || isAssertionReadinessFixture
             || isFrontierParityFixture
             || isDogfoodCheckpointFixture
@@ -366,6 +378,13 @@
               cargoExtraArgs = "-p chaoscontrol-evidence --bin guest-determinism-gate";
             }
           );
+          spacewasmMoltenAbiDifferentialArtifacts = craneLib.buildDepsOnly (
+            commonArgs
+            // {
+              pname = "chaoscontrol-spacewasm-molten-abi-differential-deps";
+              cargoExtraArgs = "-p chaoscontrol-wasm-differential --features full-abi-wasmtime --bin spacewasm-molten-abi-differential";
+            }
+          );
 
           # Build the full workspace
           # doCheck = false — tests run via checks.tests instead.
@@ -407,13 +426,38 @@
             }
           );
 
-          mantleSpacewasmBundle = mantle.packages.${system}.spacewasm-reference-bundle;
-          mantleSpacewasmToolchain = mantle.packages.${system}.spacewasm-reference-rust-toolchain;
-          spacewasmResumeProbe =
-            pkgs.runCommand "chaoscontrol-spacewasm-resume-probe"
+          # The per-case full Molten ABI differential (`PROBE MODULE INPUT REPORT`).
+          spacewasmMoltenAbiDifferential = craneLib.buildPackage (
+            commonArgs
+            // {
+              pname = "chaoscontrol-spacewasm-molten-abi-differential";
+              cargoArtifacts = spacewasmMoltenAbiDifferentialArtifacts;
+              cargoExtraArgs = "-p chaoscontrol-wasm-differential --features full-abi-wasmtime --bin spacewasm-molten-abi-differential";
+              doCheck = false;
+              doNotPostBuildInstallCargoBinaries = true;
+              installPhaseCommand = ''
+                mkdir -p $out/bin
+                cp target/release/spacewasm-molten-abi-differential $out/bin/
+              '';
+            }
+          );
+
+          # Build one ChaosControl-owned SpaceWasm example offline from a Mantle
+          # bundle's exact source archive and vendor closure.
+          mkSpacewasmProbe =
+            {
+              pname,
+              bundle,
+              toolchain,
+              source,
+              example,
+              binary,
+            }:
+            pkgs.runCommand pname
               {
                 nativeBuildInputs = [
-                  mantleSpacewasmToolchain
+                  toolchain
+                  pkgs.b3sum
                   pkgs.gnutar
                   pkgs.gzip
                 ];
@@ -425,10 +469,12 @@
                 export CARGO_TARGET_DIR="$TMPDIR/target"
                 sourceRoot="$TMPDIR/spacewasm-source"
                 vendorRoot="$TMPDIR/vendor"
+                archive=${bundle}/source/spacewasm-e24cf09355a90497148eb5029fdb8e3400bd63e3.tar.gz
+                test "$(b3sum --no-names "$archive")" = \
+                  0db57636fb83a8c47f0c55601236cab648dd5edfdd2567cae0619aa74b8c4da3
                 mkdir -p "$CARGO_HOME" "$sourceRoot" "$vendorRoot"
-                tar -xzf ${mantleSpacewasmBundle}/source/spacewasm-e24cf09355a90497148eb5029fdb8e3400bd63e3.tar.gz \
-                  --strip-components=1 -C "$sourceRoot"
-                tar -xf ${mantleSpacewasmBundle}/dependencies/vendor.tar -C "$vendorRoot"
+                tar -xzf "$archive" --strip-components=1 -C "$sourceRoot"
+                tar -xf ${bundle}/dependencies/vendor.tar -C "$vendorRoot"
                 mkdir -p "$sourceRoot/.cargo" "$sourceRoot/examples"
                 cat > "$sourceRoot/.cargo/config.toml" <<EOF
                 [source.crates-io]
@@ -440,15 +486,36 @@
                 [net]
                 offline = true
                 EOF
-                cp ${./tools/spacewasm-resume-probe.rs} \
-                  "$sourceRoot/examples/chaoscontrol_spacewasm_resume_probe.rs"
+                cp ${./tools/spacewasm-probe-allocator.rs} "$sourceRoot/examples/spacewasm-probe-allocator.rs"
+                cp ${source} "$sourceRoot/examples/${example}.rs"
                 cd "$sourceRoot"
-                cargo build --locked --offline --release --no-default-features \
-                  --example chaoscontrol_spacewasm_resume_probe
+                cargo build --locked --offline --release --no-default-features --example ${example}
                 mkdir -p "$out/bin"
-                cp "$CARGO_TARGET_DIR/release/examples/chaoscontrol_spacewasm_resume_probe" \
-                  "$out/bin/spacewasm-resume-probe"
+                cp "$CARGO_TARGET_DIR/release/examples/${example}" "$out/bin/${binary}"
               '';
+
+          mantleSpacewasmBundle = mantle.packages.${system}.spacewasm-reference-bundle;
+          mantleSpacewasmToolchain = mantle.packages.${system}.spacewasm-reference-rust-toolchain;
+          spacewasmResumeProbe = mkSpacewasmProbe {
+            pname = "chaoscontrol-spacewasm-resume-probe";
+            bundle = mantleSpacewasmBundle;
+            toolchain = mantleSpacewasmToolchain;
+            source = ./tools/spacewasm-resume-probe.rs;
+            example = "chaoscontrol_spacewasm_resume_probe";
+            binary = "spacewasm-resume-probe";
+          };
+
+          moltenAbiBundle = mantle-molten-abi.packages.${system}.spacewasm-reference-bundle;
+          moltenAbiBundler = mantle-molten-abi.packages.${system}.spacewasm-reference-bundler;
+          # The consumer-owned SpaceWasm full-ABI host, from the published bundle.
+          spacewasmMoltenAbiProbe = mkSpacewasmProbe {
+            pname = "chaoscontrol-spacewasm-molten-abi-probe";
+            bundle = moltenAbiBundle;
+            toolchain = mantle-molten-abi.packages.${system}.spacewasm-reference-rust-toolchain;
+            source = ./tools/spacewasm-molten-abi-probe.rs;
+            example = "chaoscontrol_spacewasm_molten_abi_probe";
+            binary = "spacewasm-molten-abi-probe";
+          };
 
           # --- Guest binary builds (musl static) ---
 
@@ -1765,6 +1832,8 @@
             default = chaoscontrol;
             chaoscontrol-vmm = chaoscontrol;
             oci-intake = ociIntake;
+            spacewasm-molten-abi-differential = spacewasmMoltenAbiDifferential;
+            spacewasm-molten-abi-probe = spacewasmMoltenAbiProbe;
             guest-determinism-gate = guestDeterminismGate;
 
             inherit
@@ -2315,6 +2384,159 @@
                   check-dogfood-artifact-sizes
                   check-accepted-dogfood-config --config ${acceptedVerdictDogfoodConfig} --expectations ${./dogfood-results/accepted-dogfood-expectations.json}
                   touch $out
+                '';
+
+            # Full Molten ABI differential on every published Aspen-admitted member.
+            # r[verify chaoscontrol.spacewasm_full_abi.validation]
+            spacewasm-full-abi-differential =
+              pkgs.runCommand "spacewasm-full-abi-differential-check"
+                {
+                  nativeBuildInputs = [
+                    spacewasmMoltenAbiDifferential
+                    pkgs.b3sum
+                    pkgs.jq
+                    pkgs.nickel
+                  ];
+                }
+                ''
+                  set -euo pipefail
+                  mkdir -p "$out"
+                  bundle=${moltenAbiBundle}
+                  probe=${spacewasmMoltenAbiProbe}/bin/spacewasm-molten-abi-probe
+                  tool=spacewasm-molten-abi-differential
+                  contract=${self}/contracts/evidence/spacewasm-molten-abi-differential-report.ncl
+                  expectFailure() {
+                    label="$1"
+                    shift
+                    if "$@" > "$TMPDIR/$label.stdout" 2> "$TMPDIR/$label.stderr"; then
+                      echo "$label control unexpectedly passed" >&2
+                      exit 1
+                    fi
+                  }
+                  checkContract() {
+                    printf '(import "%s") | (import "%s")\n' "$1" "$contract" > "$TMPDIR/apply.ncl"
+                    nickel export --format json "$TMPDIR/apply.ncl" > /dev/null
+                  }
+
+                  # Remeasure the published bundle and admit it only through its receipt.
+                  ${moltenAbiBundler}/bin/mantle-spacewasm-reference verify "$bundle" > "$out/mantle-verify.json"
+                  jq -e '.valid == true and .diagnostics == []' "$out/mantle-verify.json" > /dev/null
+                  nickel export --format json \
+                    ${self}/contracts/evidence/receipts/mantle-spacewasm-molten-abi-7121cbbbc2d7.ncl \
+                    > "$out/publication-receipt.json"
+                  "$tool" --classify-bundle "$bundle/manifest.json" "$out/publication-receipt.json" \
+                    > "$out/bundle-admission.json"
+                  jq -e '.bundle_admission.class == "evidence-bearing"' "$out/bundle-admission.json" > /dev/null
+                  "$tool" --classify-bundle "$bundle/manifest.json" > "$TMPDIR/unreceipted.json"
+                  jq -e '.bundle_admission == {"class":"diagnostic-only","reason":"no-receipt"}' \
+                    "$TMPDIR/unreceipted.json" > /dev/null
+                  jq '.mantle_revision = "67fe04fe88edce20cc1bdf3faa7e51fcd8bfbeef"' \
+                    "$out/publication-receipt.json" > "$TMPDIR/stale-receipt.json"
+                  "$tool" --classify-bundle "$bundle/manifest.json" "$TMPDIR/stale-receipt.json" \
+                    > "$TMPDIR/stale.json"
+                  jq -e '.bundle_admission.reason == "profile-unbound"' "$TMPDIR/stale.json" > /dev/null
+                  jq '.cohort_identity_blake3 = "${pkgs.lib.fixedWidthString 64 "0" ""}"' \
+                    "$out/publication-receipt.json" > "$TMPDIR/local-receipt.json"
+                  "$tool" --classify-bundle "$bundle/manifest.json" "$TMPDIR/local-receipt.json" \
+                    > "$TMPDIR/local.json"
+                  jq -e '.bundle_admission.reason == "manifest-mismatch"' "$TMPDIR/local.json" > /dev/null
+
+                  # The consumer's canonical input: Preserves `#t`.
+                  printf '\201' > "$out/input.preserves"
+                  inputDigest="$(b3sum --no-names "$out/input.preserves")"
+                  probeDigest="$(b3sum --no-names "$probe")"
+                  for entry in \
+                    roundtrip:completed \
+                    hostcall:completed \
+                    invalid-pointer:invalid-output-pointer \
+                    invalid-output:invalid-output \
+                    memory-limit:memory-limit \
+                    stack-limit:stack-limit \
+                    trap:trap \
+                    out-of-fuel:fuel-exhausted \
+                    post-dealloc-state:completed; do
+                    case="''${entry%%:*}"
+                    expected="''${entry#*:}"
+                    member="fixtures/wasm/molten-abi-$case.wasm"
+                    memberDigest="$(jq -r --arg path "$member" \
+                      '.members[] | select(.path == $path) | .digest_blake3' "$bundle/manifest.json")"
+                    test "$(b3sum --no-names "$bundle/$member")" = "$memberDigest"
+                    # As the consumer runs it: procfs paths and no ambient environment
+                    # beyond the sandbox's temporary directory.
+                    exec 3< "$probe" 4< "$bundle/$member" 5< "$out/input.preserves" 6> "$out/$case.json"
+                    env -i TMPDIR="$TMPDIR" "$(command -v "$tool")" \
+                      /proc/$$/fd/3 /proc/$$/fd/4 /proc/$$/fd/5 /proc/$$/fd/6
+                    exec 3<&- 4<&- 5<&- 6>&-
+                    # Every field the consumer checks, with its exact bounds object.
+                    jq -e --arg module "$memberDigest" --arg input "$inputDigest" \
+                      --arg probe "$probeDigest" --arg expected "$expected" '
+                      .schema == "chaoscontrol.spacewasm-molten-abi-differential.v1"
+                      and .evidence_class == "full-molten-abi-runtime-agreement"
+                      and .source_archive_blake3 == "0db57636fb83a8c47f0c55601236cab648dd5edfdd2567cae0619aa74b8c4da3"
+                      and .profile == "spacewasm-molten-abi-pilot"
+                      and .wasm_feature_profile == "wasm1"
+                      and .verdict == "match"
+                      and .spacewasm_revision == "e24cf09355a90497148eb5029fdb8e3400bd63e3"
+                      and .wasmtime_version == "49.0.5"
+                      and .module_blake3 == $module
+                      and .input_blake3 == $input
+                      and .probe_blake3 == $probe
+                      and .bounds == {"module_bytes":65536,"input_bytes":64512,"report_bytes":1048576,
+                        "process_seconds":30,"reference_fuel":100000,"segment_fuel":1,
+                        "uninterrupted_slice_fuel":1000,"memory_bytes":65536,"hostcalls":64,
+                        "reference_stack_bytes":65536,"segments":100008}
+                      and .reference == .interpreter.uninterrupted.row
+                      and .reference == .interpreter.segmented.row
+                      and .reference == .interpreter.streamed.row
+                      and .reference.outcome == $expected
+                      and (.reference.hostcalls | type) == "array"
+                      and (.reference.globals | type) == "array"
+                      and (.reference.memory_blake3 | type) == "string"
+                    ' "$out/$case.json" > /dev/null
+                    "$tool" --validate-report "$out/$case.json"
+                    checkContract "$out/$case.json"
+                  done
+                  # Member-specific observations.
+                  jq -e '.reference.output_hex == "81" and .reference.hostcalls == []' \
+                    "$out/roundtrip.json" > /dev/null
+                  jq -e '.reference.hostcalls | length == 1 and .[0].name == "assert"' \
+                    "$out/hostcall.json" > /dev/null
+                  jq -e '.reference.trap_class == "unreachable"' "$out/trap.json" > /dev/null
+                  jq -e '.reference.output_hex == "ff"' "$out/invalid-output.json" > /dev/null
+                  jq -e '.reference.globals == [{"type":"i32","bits":"00000001"}]' \
+                    "$out/post-dealloc-state.json" > /dev/null
+                  jq -e '.interpreter.segmented.fuel.fuel_granted == 100000
+                    and .interpreter.uninterrupted.fuel.fuel_granted == 100000' \
+                    "$out/out-of-fuel.json" > /dev/null
+                  # The stack bound, not the fuel bound, ends the recursion.
+                  jq -e '.reference_fuel_consumed < 100000
+                    and .interpreter.segmented.fuel.fuel_granted < 100000' \
+                    "$out/stack-limit.json" > /dev/null
+
+                  # Negative controls: inputs, modules and probes outside the contract.
+                  roundtrip="$bundle/fixtures/wasm/molten-abi-roundtrip.wasm"
+                  printf '\201\201' > "$TMPDIR/two-values.preserves"
+                  expectFailure noncanonical-input "$tool" "$probe" "$roundtrip" \
+                    "$TMPDIR/two-values.preserves" "$TMPDIR/noncanonical.json"
+                  grep -F 'input is not canonical Preserves' "$TMPDIR/noncanonical-input.stderr" > /dev/null
+                  expectFailure hostless-module "$tool" "$probe" "$bundle/fixtures/wasm/mvp-positive.wasm" \
+                    "$out/input.preserves" "$TMPDIR/hostless.json"
+                  grep -F 'outside molten.wasm.abi.v1' "$TMPDIR/hostless-module.stderr" > /dev/null
+                  expectFailure wrong-probe "$tool" ${spacewasmResumeProbe}/bin/spacewasm-resume-probe \
+                    "$roundtrip" "$out/input.preserves" "$TMPDIR/wrong-probe.json"
+                  grep -F 'probe failed' "$TMPDIR/wrong-probe.stderr" > /dev/null
+
+                  # Negative controls: reports that overclaim or drift from the contract.
+                  report="$out/roundtrip.json"
+                  jq '.claims = ["spacewasm-correctness"]' "$report" > "$TMPDIR/claims.json"
+                  jq '.bounds.reference_stack_bytes = 524288' "$report" > "$TMPDIR/stack.json"
+                  jq '.non_claims -= ["not-release-eligibility"]' "$report" > "$TMPDIR/release.json"
+                  jq '.interpreter.streamed.row.memory_blake3 = "${pkgs.lib.fixedWidthString 64 "0" ""}"' \
+                    "$report" > "$TMPDIR/forged.json"
+                  for forged in claims stack release forged; do
+                    expectFailure "$forged-report" "$tool" --validate-report "$TMPDIR/$forged.json"
+                    expectFailure "$forged-contract" checkContract "$TMPDIR/$forged.json"
+                  done
                 '';
 
             # Exact, remeasured SpaceWasm MVP differential evidence against Wasmtime.

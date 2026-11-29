@@ -44,7 +44,8 @@ const STOP_SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHU
 const HOST_WATCHDOG_ENV: &str = "CHAOSCONTROL_WATCHDOG_US";
 const USAGE: &str = "usage: guest-cohort-run --kernel PATH --initrd PATH [--disk-image PATH] \
 --vms N --seed S --ticks T [--setup-ticks T] [--chunk-ticks T] [--quantum Q] [--memory-mb M] \
-[--cmdline TEXT] [--fault-schedule PATH] [--host-watchdog-us US] [--stop-when-drained] --out DIR";
+[--cmdline TEXT] [--fault-schedule PATH] [--host-watchdog-us US] [--hide-tsc] [--stop-when-drained] \
+--out DIR";
 
 static STOP_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -93,6 +94,7 @@ struct Options {
     cmdline: String,
     fault_schedule: Option<PathBuf>,
     host_watchdog_us: Option<u64>,
+    hide_tsc: bool,
     stop_when_drained: bool,
     out: PathBuf,
 }
@@ -111,6 +113,7 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Options, String>
     let mut cmdline = String::new();
     let mut fault_schedule = None;
     let mut host_watchdog_us = None;
+    let mut hide_tsc = false;
     let mut stop_when_drained = false;
     let mut out = None;
     while let Some(flag) = arguments.next() {
@@ -130,6 +133,7 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Options, String>
             "--cmdline" => cmdline = value()?,
             "--fault-schedule" => fault_schedule = Some(PathBuf::from(value()?)),
             "--host-watchdog-us" => host_watchdog_us = Some(number(value()?)?),
+            "--hide-tsc" => hide_tsc = true,
             "--stop-when-drained" => stop_when_drained = true,
             "--out" => out = Some(PathBuf::from(value()?)),
             "--help" | "-h" => return Err(USAGE.into()),
@@ -150,6 +154,7 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Options, String>
         cmdline,
         fault_schedule,
         host_watchdog_us,
+        hide_tsc,
         stop_when_drained,
         out: out.ok_or(USAGE)?,
     };
@@ -358,12 +363,13 @@ fn run(options: Options) -> Result<bool, String> {
     if let Some(memory_mb) = options.memory_mb {
         vm_config.memory_size = memory_mb * MIB;
     }
-    // The explorer's guest determinism policy
-    // (`chaoscontrol_explore::explorer::admit_guest_determinism_policy`):
-    // hide the TSC so the guest keeps time with jiffies from the virtual PIT.
-    // A guest using `clocksource=tsc` reads the host-advancing hardware TSC
-    // between exits, so identical runs diverge.
-    vm_config.cpu.hide_tsc = true;
+    // `--hide-tsc` applies the explorer's guest determinism policy
+    // (`chaoscontrol_explore::explorer::admit_guest_determinism_policy`): the
+    // guest keeps time with jiffies from the virtual PIT. Without it the guest
+    // uses `clocksource=tsc` and reads the host-advancing hardware TSC between
+    // exits, so identical runs can diverge. Off by default: Aspen's node does
+    // not commit within its run under the jiffies clocksource.
+    vm_config.cpu.hide_tsc = options.hide_tsc;
     let config = SimulationConfig {
         num_vms: options.vms,
         vm_config,
@@ -517,9 +523,22 @@ fn run(options: Options) -> Result<bool, String> {
     if let Some((path, _)) = &fault_schedule {
         std::fs::copy(path, out.join("fault-schedule.json"))
             .map_err(|e| format!("retain fault schedule: {e}"))?;
+        // The ledger keys attempts by a structured id, which JSON objects
+        // cannot carry; retain them as an ordered list of pairs instead.
+        let outcomes = controller.fault_outcomes();
+        let attempts: Vec<_> = outcomes
+            .attempts
+            .iter()
+            .map(|(id, state)| json!({"attempt": id, "state": state}))
+            .collect();
         write_json_new(
             &out.join("fault-outcomes.json"),
-            controller.fault_outcomes(),
+            &json!({
+                "attempts": attempts,
+                "events": outcomes.events,
+                "counters": outcomes.counters,
+                "control_events": outcomes.control_events,
+            }),
         )
         .map_err(|e| e.to_string())?;
     }
@@ -543,7 +562,7 @@ fn run(options: Options) -> Result<bool, String> {
             "interrupted": interrupted,
             "setup_complete": setup_complete,
             "setup_barrier": true,
-            "hide_tsc": true,
+            "hide_tsc": options.hide_tsc,
             "random_faults": false,
             // Host-operational only: changes wall time, never guest state.
             "host_watchdog_us": host_watchdog_us,

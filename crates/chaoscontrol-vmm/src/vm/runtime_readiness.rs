@@ -782,6 +782,8 @@ fn invalid_kernel_device_identity_and_clock_reject_before_any_restore_effect() {
     pit.channels[1].write_state = 4;
     pit.channels[1].mode = u8::MAX; // Admitted KVM reset/unprogrammed mode.
     pit.channels[1].count = 65_536;
+    // The VMM's consumed-load marker is admitted on channel 0.
+    pit.channels[0].count = crate::vm::PIT_CHANNEL0_CONSUMED_COUNT;
     vm.validate_fault_engine_snapshot(&boundary).unwrap();
     let mut two_pending_nmis = checkpoint.clone();
     two_pending_nmis.vcpu_snapshots[0].events.nmi.pending = 2;
@@ -789,7 +791,7 @@ fn invalid_kernel_device_identity_and_clock_reject_before_any_restore_effect() {
     vm.validate_fault_engine_snapshot(&two_pending_nmis)
         .unwrap();
     drop(unavailable);
-    for corruption in 0..31 {
+    for corruption in 0..32 {
         let mut invalid = checkpoint.clone();
         let crate::snapshot::SnapshotKernelPitState::Present(pit) = &mut invalid.pit else {
             panic!("strict checkpoint must capture the inhibited kernel PIT");
@@ -876,7 +878,7 @@ fn invalid_kernel_device_identity_and_clock_reject_before_any_restore_effect() {
                 "pit.flags"
             }
             17 => {
-                pit.channels[0].count = 65_537;
+                pit.channels[0].count = crate::vm::PIT_CHANNEL0_CONSUMED_COUNT + 1;
                 "pit.channel"
             }
             18 => {
@@ -930,6 +932,11 @@ fn invalid_kernel_device_identity_and_clock_reject_before_any_restore_effect() {
             30 => {
                 invalid.vcpu_snapshots[0].debug_regs.flags = 1;
                 "debug_regs.flags"
+            }
+            31 => {
+                // The marker is a channel 0 convention only.
+                pit.channels[1].count = crate::vm::PIT_CHANNEL0_CONSUMED_COUNT;
+                "pit.channel"
             }
             _ => unreachable!(),
         };

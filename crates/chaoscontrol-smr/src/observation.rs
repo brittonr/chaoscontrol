@@ -3,6 +3,7 @@ use crate::{canonical_value_ref, validate_digest_ref, SmrError, SmrResult};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+pub mod bundle;
 pub mod cohort;
 pub mod guest;
 pub mod marker;
@@ -18,6 +19,8 @@ pub use receipt::{ProtocolReceipt, RECEIPT_SCHEMA};
 pub use status::{protocol_status, CohortStatus, STATUS_SCHEMA};
 
 pub const SCHEMA: &str = "chaoscontrol.protocol-observation.v1";
+/// Lifecycle event name for a producer drain; its details are one [`Drain`].
+pub const DRAIN_SCHEMA: &str = "chaoscontrol.protocol-observation-drain.v1";
 pub const PROFILE_SCHEMA: &str = "chaoscontrol.protocol-observation-profile.v1";
 pub const MAX_PARTICIPANTS: usize = 4096;
 pub const MAX_RECORDS: u64 = 1_000_000;

@@ -460,12 +460,14 @@ dependencies = [
  "bounded-tree-cap",
  "bounded-tree-core",
  "cap-std",
+ "chaoscontrol-fault",
  "chaoscontrol-protocol",
  "chaoscontrol-replay-evidence-core",
  "chaoscontrol-sim-core",
  "chaoscontrol-smr",
  "chaoscontrol-snapshot-descriptor",
  "chaoscontrol-vmm",
+ "env_logger",
  "kvm-ioctls",
  "libc",
  "serde",
@@ -549,6 +551,18 @@ dependencies = [
  "libc",
  "log",
  "smoltcp",
+]
+
+[[package]]
+name = "chaoscontrol-molten-cohort-guest"
+version = "0.1.0"
+dependencies = [
+ "chaoscontrol-protocol",
+ "chaoscontrol-sdk",
+ "chaoscontrol-smr",
+ "libc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

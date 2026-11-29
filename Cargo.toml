@@ -32,6 +32,7 @@ members = [
     "crates/chaoscontrol-redb-guest",
     "crates/chaoscontrol-rust-workload-guest",
     "crates/chaoscontrol-molten-guest",
+    "crates/chaoscontrol-molten-cohort-guest",
     "crates/chaoscontrol-thread-runtime",
 ]
 resolver = "2"

@@ -2659,9 +2659,13 @@ impl VmSnapshot {
         }
         // KVM's PIT read/write cursor has four states (LSB, MSB, WORD0,
         // WORD1), plus the reset/unlatched zero state. WORD1 is not a bool.
+        // Channel 0 may also hold the VMM's consumed-load marker, one above
+        // the largest count a guest can load.
         if let SnapshotKernelPitState::Present(pit) = &self.pit {
-            for channel in &pit.channels {
-                if channel.count > 65_536
+            for (index, channel) in pit.channels.iter().enumerate() {
+                let count_valid = channel.count <= 65_536
+                    || (index == 0 && channel.count == crate::vm::PIT_CHANNEL0_CONSUMED_COUNT);
+                if !count_valid
                     || channel.count_latched > 3
                     || channel.status_latched > 1
                     || channel.read_state > 4

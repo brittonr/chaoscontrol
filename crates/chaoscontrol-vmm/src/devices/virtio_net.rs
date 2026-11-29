@@ -12,7 +12,8 @@ use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
 const VIRTIO_NET_DEVICE_ID: u32 = 1;
 const VIRTIO_NET_F_MAC: u64 = 1 << 5;
-const RX_QUEUE_INDEX: usize = 0;
+/// Virtqueue the driver posts receive buffers on.
+pub const RX_QUEUE_INDEX: usize = 0;
 const TX_QUEUE_INDEX: usize = 1;
 const VIRTIO_NET_QUEUE_COUNT: usize = 2;
 const MAC_BYTES: usize = 6;

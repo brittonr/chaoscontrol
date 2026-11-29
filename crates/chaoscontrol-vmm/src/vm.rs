@@ -191,6 +191,11 @@ const PANIC_PATTERNS: [u64; 4] = [
 /// PIT timer IRQ line number (standard PC, IRQ 0).
 const PIT_IRQ: u32 = 0;
 
+/// Channel 0 count the VMM leaves in KVM's PIT after mirroring a load. Guest
+/// writes are 16-bit, and KVM stores a written 0 as 0x10000, so no guest load
+/// can produce this value; any other count means the guest loaded channel 0.
+pub(crate) const PIT_CHANNEL0_CONSUMED_COUNT: u32 = 0x1_0001;
+
 /// Bootstrap processor index used by legacy PIC delivery.
 const BSP_VCPU_INDEX: usize = 0;
 
@@ -200,15 +205,27 @@ const SINGLE_VCPU_WATCHDOG_MICROSECONDS: i64 = 100_000;
 /// Named coarse per-entry recovery bound. This has abort authority only.
 pub const DEFAULT_SMP_ENTRY_WATCHDOG_MICROSECONDS: u64 = 250_000;
 
-/// Consecutive host-watchdog interrupts without an intervening KVM exit that
-/// still count as a runnable guest making progress.
+/// Wall time a runnable single-vCPU guest may compute across consecutive
+/// host-watchdog interrupts with no intervening KVM exit before it is an
+/// operational timeout.
 ///
 /// A deterministic single-vCPU guest may compute for a long stretch without a
 /// VM exit, and a loaded host can stretch that wall-clock window further. Only
 /// an uninterrupted run of host timer interrupts with no guest exit at all is
-/// treated as an operational timeout: 50 intervals is about five seconds at the
-/// default 100 ms interval.
-const MAX_RUNNABLE_WATCHDOG_RETRIES: u32 = 50;
+/// treated as an operational timeout. The bound is a duration, not an interrupt
+/// count, so a shorter `CHAOSCONTROL_WATCHDOG_US` (which shortens the host wait
+/// to observe an in-KVM halt) does not shorten it: 50 intervals at the default
+/// 100 ms.
+const RUNNABLE_WATCHDOG_TIMEOUT_MICROSECONDS: u64 = 5_000_000;
+
+/// Consecutive runnable host-watchdog interrupts allowed at `interval_us`:
+/// [`RUNNABLE_WATCHDOG_TIMEOUT_MICROSECONDS`] rounded up to whole intervals,
+/// and at least one.
+fn runnable_watchdog_retry_limit(interval_us: i64) -> u32 {
+    let interval = u64::try_from(interval_us).unwrap_or(0).max(1);
+    let intervals = RUNNABLE_WATCHDOG_TIMEOUT_MICROSECONDS.div_ceil(interval);
+    u32::try_from(intervals.max(1)).unwrap_or(u32::MAX)
+}
 
 /// KVM TSS address — must be set before create_irq_chip.
 /// Placed at the top of the 32-bit address space (3 pages needed by KVM).
@@ -2550,21 +2567,35 @@ impl DeterministicVm {
         Vec::new()
     }
 
-    /// Inject a packet into the network device's RX queue.
+    /// Inject a packet into the network device's RX queue and deliver it.
     ///
-    /// The packet will be delivered to the guest on the next virtqueue kick.
+    /// A kernel virtio-net driver posts receive buffers and then waits for an
+    /// interrupt; it kicks the RX queue only to refill. So the packet is
+    /// written into a posted buffer and the queue interrupt raised here, at
+    /// the controller's delivery boundary. Without a posted buffer it stays
+    /// queued until the driver's next RX kick.
     /// The network device is at index 1 in the virtio devices array.
-    pub fn inject_net_rx(&mut self, packet: Vec<u8>) {
+    pub fn inject_net_rx(&mut self, packet: Vec<u8>) -> Result<(), VmError> {
+        use crate::devices::virtio_net::{VirtioNet, RX_QUEUE_INDEX};
         // Device index 1 is virtio-net (0=block, 1=net, 2=rng)
-        if let Some(device) = self.virtio_devices.get_mut(1) {
-            if let Some(virtio_net) = device
-                .backend_mut()
-                .as_any_mut()
-                .downcast_mut::<crate::devices::virtio_net::VirtioNet>()
-            {
-                virtio_net.net_mut().inject_packet(packet);
-            }
+        let Some(device) = self.virtio_devices.get_mut(1) else {
+            return Ok(());
+        };
+        let Some(virtio_net) = device
+            .backend_mut()
+            .as_any_mut()
+            .downcast_mut::<VirtioNet>()
+        else {
+            return Ok(());
+        };
+        virtio_net.net_mut().inject_packet(packet);
+        if device.process_queue(RX_QUEUE_INDEX, self.memory.inner()) {
+            let vm = &self.vm;
+            deliver_virtio_interrupt_with(device, RX_QUEUE_INDEX, |irq, asserted| {
+                vm.set_irq_line(irq, asserted)
+            })?;
         }
+        Ok(())
     }
 
     /// Get the MAC address of the network device.
@@ -3747,19 +3778,27 @@ impl DeterministicVm {
         let mut pit_state = self.vm.get_pit2().context(CreatePitSnafu)?;
 
         // ── Channel 0: mirror config + suppress KVM timer ──────────
+        // KVM handles guest PIT port writes without an exit and records no
+        // load time for channel 0, so a reload with the same count as the
+        // last one is otherwise invisible. Linux's one-shot clockevent often
+        // reloads an identical delta; missing that re-arm leaves the software
+        // PIT disarmed and the next idle HLT is taken as a permanent halt.
+        // After mirroring, channel 0's KVM count is replaced by a value no
+        // guest write can produce, so any later guest load is observed.
         let ch0 = &pit_state.channels[0];
-        let reload = ch0.count as u16;
         let mode = ch0.mode;
-        if mode <= 5
-            && ch0.gate != 0
-            && (reload != self.pit.channel_reload(0) || mode != self.last_kvm_pit_mode)
-        {
-            // Program our DeterministicPit with the same config
+        let loaded = ch0.count != PIT_CHANNEL0_CONSUMED_COUNT;
+        if mode <= 5 && ch0.gate != 0 && (loaded || mode != self.last_kvm_pit_mode) {
             let cmd = 0x30 | ((mode & 0x7) << 1);
             self.pit.write_port(0x43, cmd, current_tsc);
-            self.pit.write_port(0x40, reload as u8, current_tsc);
-            self.pit.write_port(0x40, (reload >> 8) as u8, current_tsc);
+            if loaded {
+                // Program our DeterministicPit with the guest's new count.
+                let reload = ch0.count as u16;
+                self.pit.write_port(0x40, reload as u8, current_tsc);
+                self.pit.write_port(0x40, (reload >> 8) as u8, current_tsc);
+            }
             self.last_kvm_pit_mode = mode;
+            pit_state.channels[0].count = PIT_CHANNEL0_CONSUMED_COUNT;
         }
         // KVM's create_pit_timer() uses ktime_get() + reload period, not
         // channel 0's count_load_time. HPET_LEGACY both cancels an existing
@@ -4135,10 +4174,23 @@ impl DeterministicVm {
             (false, None)
         };
         if halted {
+            let regs = self.vcpus[self.active_vcpu].get_regs().ok();
+            let lapic_word = |lapic: &kvm_bindings::kvm_lapic_state, offset: usize| {
+                u32::from_le_bytes(std::array::from_fn(|i| lapic.regs[offset + i] as u8))
+            };
+            let lapic = self.vcpus[self.active_vcpu].get_lapic().ok();
             info!(
-                "VM halted (exit_count={}, vtsc={})",
+                "VM halted (exit_count={}, vtsc={}; rip={:#x} rflags={:#x} pit_mode={} lapic lvtt={:?} tmict={:?} tmcct={:?} irr={:?} isr={:?})",
                 self.exit_count,
-                self.virtual_tsc.read()
+                self.virtual_tsc.read(),
+                regs.map_or(0, |r| r.rip),
+                regs.map_or(0, |r| r.rflags),
+                self.last_kvm_pit_mode,
+                lapic.as_ref().map(|l| lapic_word(l, 0x320)),
+                lapic.as_ref().map(|l| lapic_word(l, 0x380)),
+                lapic.as_ref().map(|l| lapic_word(l, 0x390)),
+                lapic.as_ref().map(|l| (0..8).map(|i| lapic_word(l, 0x200 + i * 0x10)).collect::<Vec<_>>()),
+                lapic.as_ref().map(|l| (0..8).map(|i| lapic_word(l, 0x100 + i * 0x10)).collect::<Vec<_>>()),
             );
         }
         let record = DlogRecord::new(
@@ -5002,7 +5054,9 @@ impl DeterministicVm {
                         // timeout. Retries change no guest-visible state, exit
                         // count, or virtual time.
                         self.host_watchdog_retries = self.host_watchdog_retries.saturating_add(1);
-                        if self.host_watchdog_retries > MAX_RUNNABLE_WATCHDOG_RETRIES {
+                        if self.host_watchdog_retries
+                            > runnable_watchdog_retry_limit(self.watchdog_microseconds)
+                        {
                             Err(VmError::HostWatchdogTimeout {
                                 vcpu: executed_vcpu,
                             })
@@ -5527,6 +5581,26 @@ impl DeterministicVm {
         self.protocol_observations.take_records()
     }
 
+    /// Drain retained producer drain records in arrival order.
+    ///
+    /// A drain is the producer's own statement about its stream; cohort
+    /// assembly decides whether it closes the source.
+    pub fn take_protocol_drains(&mut self) -> Vec<chaoscontrol_smr::observation::Drain> {
+        self.protocol_observations.take_drains()
+    }
+
+    /// Re-admit protocol records and drains retained before a whole-VM
+    /// restart; see [`crate::protocol_observation::ProtocolObservationCollector::carry`].
+    pub fn carry_protocol_evidence(
+        &mut self,
+        records: Vec<chaoscontrol_smr::observation::ProtocolObservation>,
+        drains: Vec<chaoscontrol_smr::observation::Drain>,
+        rejections: crate::protocol_observation::ProtocolCollectionRejections,
+    ) {
+        self.protocol_observations
+            .carry(records, drains, rejections);
+    }
+
     /// Retained protocol-observation bytes and rejection counts.
     pub fn protocol_observation_state(
         &self,
@@ -5757,6 +5831,148 @@ mod tests {
     use super::*;
 
     #[test]
+    fn runnable_watchdog_bound_is_a_duration_not_an_interrupt_count() {
+        // The default interval keeps its historic 50 retries.
+        assert_eq!(
+            runnable_watchdog_retry_limit(SINGLE_VCPU_WATCHDOG_MICROSECONDS),
+            50
+        );
+        // A short interval, used to observe in-KVM halts quickly, keeps the
+        // same five-second runnable budget instead of shrinking it.
+        assert_eq!(runnable_watchdog_retry_limit(1_000), 5_000);
+        assert_eq!(runnable_watchdog_retry_limit(3_000), 1_667);
+        // An interval longer than the budget still allows one retry; invalid
+        // intervals cannot divide by zero.
+        assert_eq!(runnable_watchdog_retry_limit(10_000_000), 1);
+        assert_eq!(runnable_watchdog_retry_limit(0), 5_000_000);
+        assert_eq!(runnable_watchdog_retry_limit(-5), 5_000_000);
+    }
+
+    /// A kernel virtio-net driver posts RX buffers once and then waits for an
+    /// interrupt; it does not kick the RX queue per packet. A packet injected
+    /// at the controller's delivery boundary must therefore land in a posted
+    /// buffer and raise the used-buffer interrupt without any queue notify.
+    #[test]
+    fn injected_packet_fills_posted_rx_buffer_and_interrupts_without_kick() {
+        use crate::devices::virtio_chain::VIRTQ_DESC_F_WRITE;
+        use crate::devices::virtio_mmio::{
+            VIRTIO_MMIO_DRIVER_FEATURES, VIRTIO_MMIO_DRIVER_FEATURES_SEL,
+            VIRTIO_MMIO_INTERRUPT_STATUS, VIRTIO_MMIO_QUEUE_DESC_HIGH, VIRTIO_MMIO_QUEUE_DESC_LOW,
+            VIRTIO_MMIO_QUEUE_DEVICE_HIGH, VIRTIO_MMIO_QUEUE_DEVICE_LOW,
+            VIRTIO_MMIO_QUEUE_DRIVER_HIGH, VIRTIO_MMIO_QUEUE_DRIVER_LOW, VIRTIO_MMIO_QUEUE_NUM,
+            VIRTIO_MMIO_QUEUE_READY, VIRTIO_MMIO_QUEUE_SEL, VIRTIO_MMIO_STATUS,
+        };
+        use crate::devices::virtio_net::{VirtioNet, RX_QUEUE_INDEX};
+        use crate::devices::virtio_request::NET_HEADER_BYTES;
+        use vm_memory::GuestMemoryMmap;
+
+        const NET_DEVICE_INDEX: usize = 1;
+        const QUEUE_SIZE: u32 = 8;
+        // Driver-owned rings well inside guest RAM and away from boot data.
+        const DESCRIPTORS: u64 = 0x0100_0000;
+        const AVAILABLE: u64 = DESCRIPTORS + 0x1000;
+        const USED: u64 = DESCRIPTORS + 0x2000;
+        const BUFFER: u64 = DESCRIPTORS + 0x3000;
+        const PACKET_BYTES: usize = 64;
+        const PACKET_FILL: u8 = 0x5A;
+        const USED_BUFFER_INTERRUPT: u32 = 1;
+        const VERSION_ONE_HIGH_WORD: u32 = 1;
+        const DRIVER_STATUS_STEPS: [u32; 3] = [1, 3, 11];
+        const DRIVER_OK: u32 = 15;
+
+        let mut vm = DeterministicVm::new(VmConfig::default()).unwrap();
+        let mem = vm.memory.inner().clone();
+        let device = &mut vm.virtio_devices[NET_DEVICE_INDEX];
+        let mut register = |offset: u64, value: u32| {
+            device
+                .write(offset, &value.to_le_bytes(), &mem)
+                .expect("register write");
+        };
+        register(VIRTIO_MMIO_STATUS, DRIVER_STATUS_STEPS[0]);
+        register(VIRTIO_MMIO_STATUS, DRIVER_STATUS_STEPS[1]);
+        register(VIRTIO_MMIO_DRIVER_FEATURES_SEL, VERSION_ONE_HIGH_WORD);
+        register(VIRTIO_MMIO_DRIVER_FEATURES, VERSION_ONE_HIGH_WORD);
+        register(VIRTIO_MMIO_STATUS, DRIVER_STATUS_STEPS[2]);
+        register(VIRTIO_MMIO_QUEUE_SEL, RX_QUEUE_INDEX as u32);
+        register(VIRTIO_MMIO_QUEUE_NUM, QUEUE_SIZE);
+        for (low, high, address) in [
+            (
+                VIRTIO_MMIO_QUEUE_DESC_LOW,
+                VIRTIO_MMIO_QUEUE_DESC_HIGH,
+                DESCRIPTORS,
+            ),
+            (
+                VIRTIO_MMIO_QUEUE_DRIVER_LOW,
+                VIRTIO_MMIO_QUEUE_DRIVER_HIGH,
+                AVAILABLE,
+            ),
+            (
+                VIRTIO_MMIO_QUEUE_DEVICE_LOW,
+                VIRTIO_MMIO_QUEUE_DEVICE_HIGH,
+                USED,
+            ),
+        ] {
+            register(low, address as u32);
+            register(high, (address >> 32) as u32);
+        }
+        register(VIRTIO_MMIO_QUEUE_READY, 1);
+        register(VIRTIO_MMIO_STATUS, DRIVER_OK);
+        let interrupt_status = |vm: &DeterministicVm| {
+            let mut bytes = [0u8; 4];
+            vm.virtio_devices[NET_DEVICE_INDEX].read(VIRTIO_MMIO_INTERRUPT_STATUS, &mut bytes);
+            u32::from_le_bytes(bytes)
+        };
+        let used_index =
+            |mem: &GuestMemoryMmap| -> u16 { mem.read_obj(GuestAddress(USED + 2)).unwrap() };
+        let pending_rx = |vm: &mut DeterministicVm| {
+            vm.virtio_devices[NET_DEVICE_INDEX]
+                .backend_mut()
+                .as_any_mut()
+                .downcast_mut::<VirtioNet>()
+                .expect("net backend")
+                .net()
+                .has_rx_data()
+        };
+
+        // Negative control: no posted buffer, so the packet stays queued and
+        // no interrupt is raised.
+        vm.inject_net_rx(vec![PACKET_FILL; PACKET_BYTES]).unwrap();
+        assert!(pending_rx(&mut vm));
+        assert_eq!(used_index(&mem), 0);
+        assert_eq!(interrupt_status(&vm), 0);
+
+        // The driver posts one writable buffer (descriptor 0, available
+        // index 1) and does not kick. The next delivery fills it.
+        let capacity = NET_HEADER_BYTES as u32 + PACKET_BYTES as u32;
+        mem.write_obj(BUFFER, GuestAddress(DESCRIPTORS)).unwrap();
+        mem.write_obj(capacity, GuestAddress(DESCRIPTORS + 8))
+            .unwrap();
+        mem.write_obj(VIRTQ_DESC_F_WRITE, GuestAddress(DESCRIPTORS + 12))
+            .unwrap();
+        mem.write_obj(0u16, GuestAddress(AVAILABLE + 4)).unwrap();
+        mem.write_obj(1u16, GuestAddress(AVAILABLE + 2)).unwrap();
+        vm.inject_net_rx(vec![PACKET_FILL; PACKET_BYTES]).unwrap();
+
+        assert_eq!(
+            used_index(&mem),
+            1,
+            "first packet consumed the posted buffer"
+        );
+        let mut payload = [0u8; PACKET_BYTES];
+        mem.read_slice(&mut payload, GuestAddress(BUFFER + NET_HEADER_BYTES))
+            .unwrap();
+        assert_eq!(payload, [PACKET_FILL; PACKET_BYTES]);
+        assert!(
+            pending_rx(&mut vm),
+            "second packet waits for the next buffer"
+        );
+        assert_eq!(
+            interrupt_status(&vm) & USED_BUFFER_INTERRUPT,
+            USED_BUFFER_INTERRUPT
+        );
+    }
+
+    #[test]
     fn boot_file_reads_reject_symlinks_fifos_and_oversize() {
         use std::os::unix::ffi::OsStrExt;
 
@@ -5846,6 +6062,46 @@ mod tests {
         // Full checkpoint capture uses the identical immediate-exit boundary.
         vm.snapshot().unwrap();
         assert_eq!(vm.vcpus[0].get_regs().unwrap(), settled);
+    }
+
+    /// Linux's one-shot PIT clockevent often reloads channel 0 with the same
+    /// delta. KVM takes that write without an exit, so the mirror must still
+    /// see it; otherwise the spent one-shot stays disarmed and the next idle
+    /// HLT has no deadline and is taken as a permanent halt.
+    #[test]
+    fn identical_pit_channel0_reload_rearms_one_shot_deadline() {
+        const ONE_SHOT_MODE: u8 = 4;
+        const RELOAD: u32 = 1193;
+        let mut vm = DeterministicVm::new(VmConfig::default()).unwrap();
+        let guest_load = |vm: &mut DeterministicVm| {
+            let mut pit = vm.vm.get_pit2().unwrap();
+            pit.channels[0].count = RELOAD;
+            pit.channels[0].mode = ONE_SHOT_MODE;
+            pit.channels[0].gate = 1;
+            vm.vm.set_pit2(&pit).unwrap();
+        };
+
+        guest_load(&mut vm);
+        vm.sync_and_suppress_pit().unwrap();
+        let first = vm.pit.next_irq_tsc().expect("first load arms");
+        vm.virtual_tsc.set(first);
+        assert!(
+            vm.sync_and_suppress_pit().unwrap(),
+            "deadline delivers IRQ 0"
+        );
+        assert_eq!(vm.pit.next_irq_tsc(), None, "the one-shot is spent");
+
+        // Negative control: with no guest load the spent one-shot stays spent.
+        vm.sync_and_suppress_pit().unwrap();
+        assert_eq!(vm.pit.next_irq_tsc(), None);
+
+        guest_load(&mut vm);
+        vm.sync_and_suppress_pit().unwrap();
+        let second = vm
+            .pit
+            .next_irq_tsc()
+            .expect("an identical reload re-arms the one-shot");
+        assert!(second > first);
     }
 
     #[test]

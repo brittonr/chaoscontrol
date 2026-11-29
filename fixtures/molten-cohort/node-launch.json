@@ -1,0 +1,68 @@
+{
+  "schema": "chaoscontrol.molten-cohort-launch.v1",
+  "mode": "node",
+  "guest_count": 3,
+  "listen_port": 7400,
+  "node": {
+    "executable": "/molten/bin/molten-guest-node",
+    "args": [
+      "--exact",
+      "fabric_consistency::raft::live_process::guest::chaoscontrol_guest_node",
+      "--nocapture",
+      "--test-threads=1"
+    ],
+    "input": "/etc/molten-guest/cohort.json"
+  },
+  "data": {
+    "device": "/dev/vda",
+    "fstype": "ext4",
+    "mount": "/var/lib/molten-cohort"
+  },
+  "restart_limit": 2,
+  "observation_profile": {
+    "schema": "chaoscontrol.protocol-observation-profile.v1",
+    "protocol_ref": "blake3:33996c13cf871061ec42773b3334f0d438e3fceafaf2af2ae3ad5206f1474774",
+    "projection_schema_ref": "blake3:43f484e3490b7b3986bac6db731f901109fc6a601555a3e55233a2f81acb9d3b",
+    "boundary_schema_ref": "blake3:f9313bca328e6f57a3653cbfe9b7e3e3d7f0053b4427fb6be5bb7068fbf376f4",
+    "oracle_adapter_ref": "blake3:15d40333b81a94020aa661ffbc3c76b16947cda7df95b7beaf702c01b683069d",
+    "independent_oracle_ref": "blake3:3f3c40761613a303e1791b3b8d7fd9b89c63078e555a287d39e1ce4280463016",
+    "novelty_selection_ref": "blake3:0e916b793728e955b8fd82fe302bc807da903537a19ab2a901b7438f6eeb38e2",
+    "participants": [
+      {
+        "participant_ref": "blake3:0aadb28ed728c09216c4a6c21ac5d8d47331499787d2e8e1c8d769c5a01c2688",
+        "producer_ref": "blake3:0217f2dcda263b0c16d6b68f4166b40873e0dde44d0caeda52183811a7583099",
+        "guest_id": 0,
+        "generation": 1
+      },
+      {
+        "participant_ref": "blake3:649c7ee0c11f3b5b3f917b2ff14c8008009d794c27b66d6ece8ffc7bded0d037",
+        "producer_ref": "blake3:af5c92ccbe482da39dcd40e61f9c5d0197d4ede6215545f8d9b5fcab6dc2aaf6",
+        "guest_id": 1,
+        "generation": 1
+      },
+      {
+        "participant_ref": "blake3:d7f5df4d3a7f3e96afb407aeabc79f04e00a3d80b4bc39f9a8501e9acf50976b",
+        "producer_ref": "blake3:12f7e143c43843c22e6b4d6d0cc68f237e1f3a09dc1aad281334c7ffdd7b6dd8",
+        "guest_id": 2,
+        "generation": 1
+      }
+    ],
+    "bounds": {
+      "records": 64,
+      "record_bytes": 4096,
+      "total_bytes": 262144,
+      "boundaries": 16,
+      "cohort_backlog": 8,
+      "oracle_work": 64
+    },
+    "marker_policy": "disabled",
+    "non_claims": [
+      "universal-protocol-correctness",
+      "production-readiness",
+      "release-eligibility",
+      "snapshot-backed-replay",
+      "cross-participant-total-order"
+    ]
+  },
+  "probe_workload": null
+}

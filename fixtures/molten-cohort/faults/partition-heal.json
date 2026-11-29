@@ -1,0 +1,26 @@
+{
+  "schema": "chaoscontrol.guest-cohort-fault-schedule.v1",
+  "faults": [
+    {
+      "at_tick": 40,
+      "label": "isolate-a",
+      "fault": {
+        "NetworkPartition": {
+          "side_a": [
+            0
+          ],
+          "side_b": [
+            1,
+            2
+          ]
+        }
+      }
+    },
+    {
+      "at_tick": 200,
+      "label": "heal",
+      "fault": "NetworkHeal"
+    }
+  ],
+  "process_faults": []
+}

@@ -31,8 +31,8 @@ The supervisor prepares memory-backed directories before starting children and
 mounts them as tmpfs only when it is guest PID 1. It measures the filesystem type
 and emits the directory identity and measured type in the retained
 `guest_supervisor_setup.shared_storage` event. A host process cannot request this
-mount operation. Block-backed shared directories remain rejected until there is
-an explicit reviewed guest-device mapping.
+mount operation. Block-backed *shared* directories remain rejected; the one
+reviewed block mapping is the per-VM data device below.
 
 When Linux forwards unrecognized boot parameters to init, supply
 `init=/init /etc/chaoscontrol/process-manifest.json` after the clock parameters.
@@ -43,6 +43,29 @@ policy, execution bounds, or manifest admission checks.
 Restart replaces process-resident state. It does not replace a declared shared
 directory or its admitted device identity. ChaosControl does not model
 filesystem semantics.
+
+## Reviewed per-VM data device
+
+The Molten cohort wrapper (`chaoscontrol-molten-cohort-guest`, Cairn change
+`add-molten-bounded-cohort`) is the only admitted block-backed guest storage.
+
+- **Admitted mapping.** The launch file names an absolute block device, `ext4`,
+  and an absolute mount point other than `/`. Any other filesystem type or path
+  rejects the launch before a node starts.
+- **Per-VM views.** `SimulationController` gives each VM its own copy-on-write
+  `DeterministicBlock` view of one base image (`molten-cohort-disk-image`, an
+  empty ext4 image of `moltenCohortDiskMiB`). No guest sees another guest's
+  writes.
+- **Ownership.** The device belongs to exactly one node in one guest, under
+  `<mount>/node`. It is never a shared directory between processes or guests.
+- **Restart.** Writes, flushes and cache outcomes follow the deterministic block
+  model. A controller VM restart restores the boot snapshot and keeps the
+  guest's block writes. That is a model restart, not physical power loss.
+
+The wrapper's kernel-TCP probe writes, flushes and reads back one file on the
+device in each guest. The KVM check `molten-cohort-kernel-tcp` retains the
+result. The full boundary is in
+[the Molten cohort guest contract](molten-cohort-guest-contract.md).
 
 ## Host-directed process faults
 

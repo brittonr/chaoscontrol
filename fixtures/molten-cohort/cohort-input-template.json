@@ -1,0 +1,38 @@
+{
+  "schema": "molten.chaoscontrol-guest.v1",
+  "profile": "chaoscontrol-three-guest-raft-v1",
+  "key_profile": "disposable-experimental",
+  "members": [
+    { "node_id": "node-a", "guest_id": 0, "address": "10.0.0.1:7400", "secret_key": "" },
+    { "node_id": "node-b", "guest_id": 1, "address": "10.0.0.2:7400", "secret_key": "" },
+    { "node_id": "node-c", "guest_id": 2, "address": "10.0.0.3:7400", "secret_key": "" }
+  ],
+  "client": "node-a",
+  "requests": ["cohort-request-1", "cohort-request-2"],
+  "tick_millis": 200,
+  "run_millis": 12000,
+  "protocol": null,
+  "workload": {
+    "schema": "chaoscontrol.smr-workload-profile.v1",
+    "profile_id": "molten-cohort-raft-v1",
+    "initial_state_ref": "blake3:e366ddf33bf6423ee57e11893397f96519de2f0095c85e39f683f494d7ef31fc",
+    "observation_mode": "lossless",
+    "bounds": {
+      "maximum_commands": 8,
+      "maximum_command_bytes": 2048,
+      "maximum_clients": 3,
+      "maximum_concurrency": 3,
+      "maximum_virtual_progress": 100,
+      "maximum_trace_events": 64,
+      "maximum_fault_actions": 8,
+      "maximum_replay_events": 64,
+      "maximum_evidence_bytes": 1048576,
+      "maximum_reduction_attempts": 8
+    },
+    "liveness": {
+      "profile_id": "molten-cohort-progress",
+      "required_progress": 1,
+      "virtual_progress_horizon": 16
+    }
+  }
+}

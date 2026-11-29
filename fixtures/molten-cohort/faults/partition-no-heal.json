@@ -1,0 +1,21 @@
+{
+  "schema": "chaoscontrol.guest-cohort-fault-schedule.v1",
+  "faults": [
+    {
+      "at_tick": 40,
+      "label": "isolate-a-forever",
+      "fault": {
+        "NetworkPartition": {
+          "side_a": [
+            0
+          ],
+          "side_b": [
+            1,
+            2
+          ]
+        }
+      }
+    }
+  ],
+  "process_faults": []
+}

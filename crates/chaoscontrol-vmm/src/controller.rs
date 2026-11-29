@@ -542,7 +542,7 @@ impl SimulationController {
                         });
                     }
                     mutation_started = true;
-                    self.vms[*to_vm].vm.inject_net_rx(packet.clone());
+                    self.vms[*to_vm].vm.inject_net_rx(packet.clone())?;
                     ExitObservation::NetworkDelivered {
                         sequence,
                         from_vm: *from_vm,
@@ -2492,6 +2492,11 @@ impl SimulationController {
         // Preserve the block device's dirty pages across restart
         // so the guest can verify crash-persistent data.
         let block_snapshot = slot.vm.snapshot_block_dirty();
+        // Keep the pre-restart protocol stream: the restarted guest reuses its
+        // generation, so repeated source sequences must stay visible.
+        let protocol_records = slot.vm.take_protocol_observations();
+        let protocol_drains = slot.vm.take_protocol_drains();
+        let protocol_rejections = slot.vm.protocol_observation_state().rejections;
 
         if let Some(snapshot) = &slot.initial_snapshot {
             info!(
@@ -2505,6 +2510,8 @@ impl SimulationController {
             if let Some(blk) = block_snapshot {
                 slot.vm.restore_block_dirty(blk);
             }
+            slot.vm
+                .carry_protocol_evidence(protocol_records, protocol_drains, protocol_rejections);
 
             slot.status = VmStatus::Running;
             slot.inbox.clear();
@@ -2590,7 +2597,7 @@ impl SimulationController {
         let delivered = self.network.deliver_packets(self.tick);
         for (vm_id, packet) in delivered {
             if let Some(slot) = self.vms.get_mut(vm_id) {
-                slot.vm.inject_net_rx(packet);
+                slot.vm.inject_net_rx(packet)?;
             }
         }
         Ok(())
@@ -6243,11 +6250,11 @@ mod tests {
         let mut vm = DeterministicVm::new(config).unwrap();
 
         // Should not panic when injecting a packet
-        vm.inject_net_rx(vec![0xFF; 64]);
+        vm.inject_net_rx(vec![0xFF; 64]).unwrap();
 
         // Multiple packets should also work
-        vm.inject_net_rx(vec![0xAA; 32]);
-        vm.inject_net_rx(vec![0xBB; 16]);
+        vm.inject_net_rx(vec![0xAA; 32]).unwrap();
+        vm.inject_net_rx(vec![0xBB; 16]).unwrap();
     }
 
     #[test]

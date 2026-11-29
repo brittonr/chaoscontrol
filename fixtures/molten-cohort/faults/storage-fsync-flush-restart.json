@@ -1,0 +1,24 @@
+{
+  "schema": "chaoscontrol.guest-cohort-fault-schedule.v1",
+  "faults": [
+    {
+      "at_tick": 30,
+      "label": "fsync-flush-b",
+      "fault": {
+        "DiskFsyncFlush": {
+          "target": 1
+        }
+      }
+    },
+    {
+      "at_tick": 60,
+      "label": "power-loss-b",
+      "fault": {
+        "ProcessRestart": {
+          "target": 1
+        }
+      }
+    }
+  ],
+  "process_faults": []
+}

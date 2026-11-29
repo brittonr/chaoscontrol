@@ -1,0 +1,81 @@
+{
+  "schema": "chaoscontrol.molten-cohort-launch.v1",
+  "mode": "kernel-tcp-probe",
+  "guest_count": 3,
+  "listen_port": 7401,
+  "node": null,
+  "data": {
+    "device": "/dev/vda",
+    "fstype": "ext4",
+    "mount": "/var/lib/molten-cohort"
+  },
+  "restart_limit": 0,
+  "observation_profile": {
+    "schema": "chaoscontrol.protocol-observation-profile.v1",
+    "protocol_ref": "blake3:b96ce0264bbf878ccc3824bf896ae6aa5bff2d7914ec462c93a775805f4c1c81",
+    "projection_schema_ref": "blake3:23da0bacab76470f491ff827c96e0f13684ae3bf7c55330c6da9ee12a839993f",
+    "boundary_schema_ref": "blake3:0a995b69594f086e839b001368c96b72e4a357992b877f40a739056364b3496e",
+    "oracle_adapter_ref": "blake3:34bfeb73bdc000cbd34b23e59ea78a2be8ec94ff639d61f4c3814de4d4d81485",
+    "independent_oracle_ref": "blake3:f3812c0110ef1b1cba52ab812ea501321dddacdd2f6c0839751b67d73d2e0aef",
+    "novelty_selection_ref": "blake3:c69b9fc4559fd9701675b819d89d98fe112214d275fe9e4f87b335b8059fd5b2",
+    "participants": [
+      {
+        "participant_ref": "blake3:74dca63698409bb618f7d037e261ec79845a69a2ea5d3d59c24390215f114488",
+        "producer_ref": "blake3:a599b4f202b1d9ac401bb9e18bfe91c4dac35625fc1cd9ff91b1523c742093f8",
+        "guest_id": 0,
+        "generation": 1
+      },
+      {
+        "participant_ref": "blake3:ddbf198637e52abd373a04032c919c8f992297ffd929c60a89984a3d0ea8f42a",
+        "producer_ref": "blake3:946cb0918bf5c91d5f309be7e7b39e93453570fd638582e5b130f30830a65dec",
+        "guest_id": 1,
+        "generation": 1
+      },
+      {
+        "participant_ref": "blake3:415cd8fdb77575c5a974147f08d10dc89618ee6ead6e7a3e44361a18dea66e3d",
+        "producer_ref": "blake3:a5ad2487935210522f88a700a454bd96189f0d9a3ad689c88289a680ae64749d",
+        "guest_id": 2,
+        "generation": 1
+      }
+    ],
+    "bounds": {
+      "records": 16,
+      "record_bytes": 4096,
+      "total_bytes": 65536,
+      "boundaries": 4,
+      "cohort_backlog": 4,
+      "oracle_work": 16
+    },
+    "marker_policy": "disabled",
+    "non_claims": [
+      "universal-protocol-correctness",
+      "production-readiness",
+      "release-eligibility",
+      "snapshot-backed-replay",
+      "cross-participant-total-order"
+    ]
+  },
+  "probe_workload": {
+    "schema": "chaoscontrol.smr-workload-profile.v1",
+    "profile_id": "molten-cohort-kernel-tcp-probe",
+    "initial_state_ref": "blake3:ae55e5c46264a9881d8b93975abdb8c051f97582732f77efaedcde1aaedb0f7a",
+    "observation_mode": "lossless",
+    "bounds": {
+      "maximum_commands": 1,
+      "maximum_command_bytes": 64,
+      "maximum_clients": 1,
+      "maximum_concurrency": 1,
+      "maximum_virtual_progress": 100,
+      "maximum_trace_events": 8,
+      "maximum_fault_actions": 1,
+      "maximum_replay_events": 8,
+      "maximum_evidence_bytes": 65536,
+      "maximum_reduction_attempts": 1
+    },
+    "liveness": {
+      "profile_id": "stable",
+      "required_progress": 1,
+      "virtual_progress_horizon": 20
+    }
+  }
+}

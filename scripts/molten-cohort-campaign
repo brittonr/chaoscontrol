@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# Run one bounded three-guest Molten cohort campaign and retain a signed
+# guest-execution bundle (contract docs/molten-cohort-guest-contract.md).
+#
+# Per campaign this script generates the disposable experimental member keys
+# (cohort input `molten.chaoscontrol-guest.v1`) and, through
+# `guest-execution-bundle trust-init`, the disposable campaign signing key.
+# Neither carries operator or production trust.
+#
+# Usage:
+#   scripts/molten-cohort-campaign --guest ASPEN_GUEST_PKG --kernel VMLINUX \
+#     --wrapper-initrd INITRD_MOLTEN_COHORT_NODE --wrapper-bin WRAPPER_EXE \
+#     --disk-image IMG --campaign-id ID --seed S --setup-ticks T --ticks T \
+#     --memory-mb M --boundary BLAKE3_REF --out DIR \
+#     [--fault-schedule FILE] [--expect pass|fail|incomplete] [--host-watchdog-us US]
+#
+# --host-watchdog-us (default 1000) is the VMM's wait to observe a guest halted
+# inside KVM. It changes wall time only, never guest state or verdicts.
+#
+# `guest-cohort-run` and `guest-execution-bundle` must be on PATH. The verdict
+# lands in DIR/campaign.json: `pass` or `fail` from the retained safety
+# verdict, or the intake error class (`incomplete`, `conflicting`, ...). With
+# --expect the script exits 1 when the observed verdict differs, so negative
+# and incomplete controls fail loudly when they stop discriminating.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")/.." && pwd)
+template="$here/fixtures/molten-cohort/cohort-input-template.json"
+launch="$here/fixtures/molten-cohort/node-launch.json"
+schedule=""
+host_watchdog_us=1000
+expect=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --guest) guest=$2 ;;
+        --kernel) kernel=$2 ;;
+        --wrapper-initrd) wrapper_initrd=$2 ;;
+        --wrapper-bin) wrapper_bin=$2 ;;
+        --disk-image) disk=$2 ;;
+        --campaign-id) campaign=$2 ;;
+        --seed) seed=$2 ;;
+        --setup-ticks) setup_ticks=$2 ;;
+        --ticks) ticks=$2 ;;
+        --memory-mb) memory_mb=$2 ;;
+        --host-watchdog-us) host_watchdog_us=$2 ;;
+        --boundary) boundary=$2 ;;
+        --fault-schedule) schedule=$2 ;;
+        --expect) expect=$2 ;;
+        --out) out=$2 ;;
+        *) echo "unknown argument $1" >&2; exit 2 ;;
+    esac
+    shift 2
+done
+for required in guest kernel wrapper_initrd wrapper_bin disk campaign seed setup_ticks ticks memory_mb boundary out; do
+    if [ -z "${!required:-}" ]; then
+        echo "missing --${required//_/-}" >&2
+        exit 2
+    fi
+done
+case "$expect" in "" | pass | fail | incomplete | conflicting) ;; *) echo "bad --expect" >&2; exit 2 ;; esac
+
+mkdir "$out"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+b3() { echo "blake3:$(b3sum --no-names "$1")"; }
+
+# Disposable experimental member keys: 32 random bytes each, distinct, nonzero.
+keys=()
+while [ "${#keys[@]}" -lt 3 ]; do
+    key=$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')
+    if [ "$key" = "$(printf '0%.0s' $(seq 64))" ] || printf '%s\n' "${keys[@]}" | grep -qx "$key"; then
+        continue
+    fi
+    keys+=("$key")
+done
+jq --slurpfile launch "$launch" --arg k0 "${keys[0]}" --arg k1 "${keys[1]}" --arg k2 "${keys[2]}" \
+    '.protocol = $launch[0].observation_profile
+     | .members[0].secret_key = $k0 | .members[1].secret_key = $k1 | .members[2].secret_key = $k2' \
+    "$template" > "$out/cohort-input.json"
+
+# Uncompressed archives first (4-byte aligned, 512-byte padded), then the
+# wrapper's gzip archive; see nix/molten-cohort-initrd.nix.
+mkdir -p "$work/root/etc/molten-guest"
+cp "$out/cohort-input.json" "$work/root/etc/molten-guest/cohort.json"
+(cd "$work/root" && find . -print0 | sort -z | cpio --null -o -H newc --quiet) > "$work/cohort.cpio"
+cat "$work/cohort.cpio" "$guest/image/molten-guest.cpio" "$wrapper_initrd" > "$out/initrd"
+
+schedule_args=()
+if [ -n "$schedule" ]; then
+    cp "$schedule" "$out/fault-schedule.json"
+    schedule_args=(--fault-schedule "$out/fault-schedule.json")
+fi
+# The runner retains a partial run directory and exits 3 when a stop signal
+# (for example from an outer `timeout`, which signals the whole process group)
+# ends it. The trap lets this script outlive that signal, so export still
+# classifies the partial run and campaign.json records it.
+stop_signal=""
+trap 'stop_signal=1' TERM INT HUP
+set +e
+guest-cohort-run --kernel "$kernel" --initrd "$out/initrd" --disk-image "$disk" \
+    --vms 3 --seed "$seed" --setup-ticks "$setup_ticks" --ticks "$ticks" \
+    --memory-mb "$memory_mb" --host-watchdog-us "$host_watchdog_us" \
+    --stop-when-drained "${schedule_args[@]}" --out "$out/run" \
+    > "$out/run.txt"
+runner=$?
+set -e
+case "$runner" in
+    0 | 3) ;;
+    *) echo "guest-cohort-run failed with status $runner" >&2; exit "$runner" ;;
+esac
+
+jq .observation_profile "$launch" > "$work/profile.json"
+jq .workload "$out/cohort-input.json" > "$work/workload.json"
+executable=$(jq -r .binary.blake3 "$guest/manifest.json")
+source_ref=$(jq -r .source_ref "$guest/manifest.json")
+jq -n --arg e "$executable" --arg s "$source_ref" --arg a "$(b3 "$wrapper_bin")" --arg l "$(b3 "$launch")" \
+    '[range(0; 3) | {guest_id: ., executable_ref: $e, source_revision_ref: $s,
+      adapter_ref: $a, launch_contract_ref: $l}]' > "$out/sources.json"
+
+guest-execution-bundle trust-init --campaign-id "$campaign" --sources "$out/sources.json" --out "$work/trust"
+set +e
+guest-execution-bundle export --run "$out/run" --profile "$work/profile.json" \
+    --workload "$work/workload.json" --sources "$out/sources.json" --boundary "$boundary" \
+    --trust "$work/trust" --out "$out/bundle" > "$out/export.txt" 2>&1
+exported=$?
+set -e
+guest-execution-bundle trust-retire --trust "$work/trust"
+if [ "$exported" -eq 0 ]; then
+    guest-execution-bundle verify --bundle "$out/bundle" | tee "$out/verify.txt"
+    verdict=$(jq -r 'if .verdict == "pass" then "pass" else "fail" end' "$out/bundle/bundle.json")
+else
+    # The intake error names its class first: `guest-execution-bundle: <class>: <detail>`.
+    verdict=$(sed -n 's/^guest-execution-bundle: \([a-z-]*\): .*/\1/p' "$out/export.txt" | head -n 1)
+    verdict=${verdict:-export-error}
+fi
+
+jq -n --arg campaign "$campaign" --arg seed "$seed" --arg verdict "$verdict" --arg expect "$expect" \
+    --arg guest "$(b3 "$guest/manifest.json")" --arg input "$(b3 "$out/cohort-input.json")" \
+    --arg initrd "$(b3 "$out/initrd")" --arg schedule "${schedule:+$(b3 "$out/fault-schedule.json")}" \
+    --argjson runner "$runner" --arg stopped "$stop_signal" \
+    '{schema: "chaoscontrol.molten-cohort-campaign.v1", campaign_id: $campaign, seed: ($seed | tonumber),
+      guest_manifest_ref: $guest, cohort_input_ref: $input, initrd_ref: $initrd,
+      fault_schedule_ref: (if $schedule == "" then null else $schedule end),
+      runner_status: $runner, runner_interrupted: ($runner == 3), stop_signal_seen: ($stopped != ""),
+      verdict: $verdict, expected: (if $expect == "" then null else $expect end),
+      key_class: "disposable-experimental",
+      non_claims: ["production-trust", "operator-trust-root", "snapshot-backed-replay",
+                   "physical-power-loss-durability", "universal-protocol-correctness"]}' \
+    > "$out/campaign.json"
+echo "molten-cohort-campaign: campaign=$campaign verdict=$verdict expected=${expect:-any}"
+if [ -n "$expect" ] && [ "$verdict" != "$expect" ]; then
+    exit 1
+fi

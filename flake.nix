@@ -253,6 +253,7 @@
               isFrontierParityFixture = pkgs.lib.hasPrefix "crates/chaoscontrol-explore/tests/fixtures/frontier-parity/" relPath;
               isDogfoodCheckpointFixture = pkgs.lib.hasPrefix "dogfood-results/raft-20260506-095025/" relPath;
               isDogfoodAssertionHarnessFixture = relPath == "dogfood-results/local-assertion-harnesses.json";
+              isMoltenCohortFixture = pkgs.lib.hasPrefix "fixtures/molten-cohort/" relPath;
             in
             (craneLib.filterCargoSources path type)
             || isEvidenceFixture
@@ -268,6 +269,7 @@
             || isFrontierParityFixture
             || isDogfoodCheckpointFixture
             || isDogfoodAssertionHarnessFixture
+            || isMoltenCohortFixture
             || (builtins.match ".*\\.bpf\\.c$" path != null)
             || (builtins.match ".*\\.h$" path != null)
             || (builtins.match ".*\\.html$" path != null)
@@ -482,6 +484,7 @@
                 "-p chaoscontrol-net-guest"
                 "-p chaoscontrol-rust-workload-guest"
                 "-p chaoscontrol-molten-guest"
+                "-p chaoscontrol-molten-cohort-guest"
               ];
             }
           );
@@ -528,6 +531,7 @@
           guest-redb = mkGuestPackage { pname = "chaoscontrol-redb-guest"; };
           guest-rust-workload = mkGuestPackage { pname = "chaoscontrol-rust-workload-guest"; };
           guest-molten = mkGuestPackage { pname = "chaoscontrol-molten-guest"; };
+          guest-molten-cohort = mkGuestPackage { pname = "chaoscontrol-molten-cohort-guest"; };
           guest-supervisor = mkGuestPackage {
             pname = "chaoscontrol-sdk";
             cargoExtraArgs = "-p chaoscontrol-sdk --bin chaoscontrol-guest-supervisor";
@@ -652,6 +656,37 @@
                 dd if=/dev/zero of=$out bs=1M count=64
                 mkfs.ext4 -F -q $out
               '';
+
+          # Reviewed per-VM data device for the Molten cohort. Every VM gets its
+          # own copy-on-write view of this empty ext4 image; the guest wrapper
+          # mounts it at /var/lib/molten-cohort for Redb and endpoint state.
+          moltenCohortDiskMiB = 256;
+          molten-cohort-disk-image =
+            pkgs.runCommand "molten-cohort-disk-image"
+              {
+                nativeBuildInputs = [ pkgs.e2fsprogs ];
+              }
+              ''
+                dd if=/dev/zero of=$out bs=1M count=${toString moltenCohortDiskMiB}
+                mkfs.ext4 -F -q -E root_owner=0:0 $out
+              '';
+
+          # Kernel TCP and data-device probe initrd: same wrapper, no node.
+          initrd-molten-cohort-probe = import ./nix/molten-cohort-initrd.nix {
+            inherit pkgs;
+            wrapper = guest-molten-cohort;
+            launch = ./fixtures/molten-cohort/probe-launch.json;
+            name = "chaoscontrol-initrd-molten-cohort-probe";
+          };
+
+          # Node-mode wrapper archive. `scripts/molten-cohort-campaign` prepends
+          # the per-campaign cohort input and Aspen's guest image to it.
+          initrd-molten-cohort-node = import ./nix/molten-cohort-initrd.nix {
+            inherit pkgs;
+            wrapper = guest-molten-cohort;
+            launch = ./fixtures/molten-cohort/node-launch.json;
+            name = "chaoscontrol-initrd-molten-cohort-node";
+          };
 
           # --- Kernel builder ---
 
@@ -1740,6 +1775,7 @@
               guest-redb
               guest-rust-workload
               guest-molten
+              guest-molten-cohort
               guest-supervisor
               ;
             inherit
@@ -1750,8 +1786,10 @@
               initrd-redb
               initrd-rust-workload
               initrd-multiprocess
+              initrd-molten-cohort-probe
+              initrd-molten-cohort-node
               ;
-            inherit redb-disk-image;
+            inherit redb-disk-image molten-cohort-disk-image;
 
             raft-accepted-verdict-dogfood = acceptedVerdictDogfood.raft;
             redb-accepted-verdict-dogfood = acceptedVerdictDogfood.redb;
@@ -2505,6 +2543,88 @@
                   cp ${./dogfood-results/vm-determinism-drift-latest/receipt.json} "$out/receipt.json"
                   test -s "$out/summary.txt"
                   test -s "$out/receipt.json"
+                '';
+
+            # KVM-required three-guest proof of kernel TCP over the virtio-net
+            # fabric, the per-VM data device, VMM observation collection, the
+            # guest-execution intake and disposable campaign signing. Transport
+            # and storage evidence only: no Molten node runs.
+            molten-cohort-kernel-tcp =
+              let
+                seed = 42;
+                vms = 3;
+                setupTicks = 200000;
+                ticks = 400000;
+                # Host wait to observe an in-KVM guest halt; wall time only.
+                hostWatchdogUs = 1000;
+                # projection_ref("command-index:1"); pinned by a wrapper unit test.
+                boundaryRef = "blake3:0c71b4e13c08837deebd5ee6f57d7510543f4b8fff3c18e88d1b3e5ced5d401f";
+                sourceRevision = self.rev or self.dirtyRev or "unrevisioned-path-flake";
+                launch = ./fixtures/molten-cohort/probe-launch.json;
+              in
+              pkgs.runCommand "molten-cohort-kernel-tcp-check"
+                {
+                  nativeBuildInputs = [
+                    chaoscontrol
+                    pkgs.b3sum
+                    pkgs.jq
+                    pkgs.openssh
+                  ];
+                  requiredSystemFeatures = [ "kvm" ];
+                }
+                ''
+                  set -euo pipefail
+                  mkdir -p "$out"
+                  guest-cohort-run \
+                    --kernel ${mkChaosKernel { virtioNet = true; }}/vmlinux \
+                    --initrd ${initrd-molten-cohort-probe} \
+                    --disk-image ${molten-cohort-disk-image} \
+                    --vms ${toString vms} --seed ${toString seed} \
+                    --setup-ticks ${toString setupTicks} --ticks ${toString ticks} \
+                    --host-watchdog-us ${toString hostWatchdogUs} \
+                    --stop-when-drained --out "$out/run" | tee "$out/run.txt"
+                  for vm in $(seq 0 $((${toString vms} - 1))); do
+                    grep -q "molten-cohort-probe guest=$vm tcp=ok storage=ok" "$out/run/serial/vm-$vm.log"
+                  done
+
+                  jq .observation_profile ${launch} > profile.json
+                  jq .probe_workload ${launch} > workload.json
+                  wrapper="blake3:$(b3sum --no-names ${guest-molten-cohort}/bin/chaoscontrol-molten-cohort-guest)"
+                  launch_ref="blake3:$(b3sum --no-names ${launch})"
+                  revision="blake3:$(printf '%s' '${sourceRevision}' | b3sum --no-names)"
+                  jq -n --arg w "$wrapper" --arg l "$launch_ref" --arg r "$revision" \
+                    '[range(0; ${toString vms}) | {guest_id: ., executable_ref: $w,
+                      source_revision_ref: $r, adapter_ref: $w, launch_contract_ref: $l}]' \
+                    > sources.json
+
+                  guest-execution-bundle trust-init --campaign-id molten-cohort-kernel-tcp-probe \
+                    --sources sources.json --out trust
+                  guest-execution-bundle export --run "$out/run" --profile profile.json \
+                    --workload workload.json --sources sources.json \
+                    --boundary ${boundaryRef} --trust trust --out "$out/bundle" | tee "$out/export.txt"
+                  guest-execution-bundle trust-retire --trust trust
+                  test ! -e trust/campaign-key
+                  guest-execution-bundle verify --bundle "$out/bundle" | tee "$out/verify.txt"
+                  jq -e '.verdict == "pass" and .claim == "bounded-guest-observations"
+                    and .evidence_class == "guest-execution"
+                    and (.non_claims | index("production-trust") != null)' "$out/bundle/bundle.json"
+
+                  # Negative controls: a changed signed bundle and a changed
+                  # retained observation file must both fail verification.
+                  cp -r "$out/bundle" tampered-bundle
+                  chmod -R u+w tampered-bundle
+                  jq '.verdict = "fail"' "$out/bundle/bundle.json" > tampered-bundle/bundle.json
+                  if guest-execution-bundle verify --bundle tampered-bundle; then
+                    echo "tampered bundle verified" >&2; exit 1
+                  fi
+                  cp -r "$out/bundle" tampered-observations
+                  chmod -R u+w tampered-observations
+                  jq '.[0].dropped = 1' "$out/bundle/run/observations.json" \
+                    > tampered-observations/run/observations.json
+                  if guest-execution-bundle verify --bundle tampered-observations; then
+                    echo "tampered observations verified" >&2; exit 1
+                  fi
+                  echo "negative controls rejected" > "$out/negative-controls.txt"
                 '';
 
             # KVM-required smoke gate for the snapshot-backed Raft replay rail.

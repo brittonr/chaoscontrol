@@ -1,0 +1,130 @@
+## Context
+
+The protocol-observation contract (`.cairn/specs/protocol-observation-cohorts`) already defines profiles, envelopes, cohort assembly and the guest-history oracle boundary. The VMM already binds a scheduler position to each lifecycle-event envelope. `SimulationController` gives each VM its own copy-on-write `DeterministicBlock` from one shared image, and its virtio-net fabric already carries partition, loss and delay faults between VMs.
+
+What is missing is the path from a real per-guest node to an admitted guest history. Today that path breaks at five points:
+
+- the SDK never sends projection bytes;
+- no producer drain reaches the VMM;
+- no production intake or bundle exists;
+- no wrapper runs one node per guest over kernel networking;
+- the block device has never been reviewed as node storage.
+
+## Decisions
+
+### Decision: Carry projections inline, bounded by the hypercall page
+
+**Choice:** `ProtocolObservationProducer::envelope` embeds the projection bytes and computes `projection_ref` exactly as `chaoscontrol_smr::observation::projection_ref` does. An envelope whose encoded lifecycle payload exceeds `PAYLOAD_MAX` returns `EnvelopeTooLarge`, and `observe` counts it as dropped. `drain(final)` emits `chaoscontrol.protocol-observation-drain.v1` with the `Drain` fields only. The VMM collector retains drains under their own bound.
+
+**Rationale:** The SDK transport encodes a payload that does not fit as length zero, so an oversized observation would vanish silently. Counting it as dropped makes cohort assembly report incomplete instead. The old plain-BLAKE3 ref never matched the contract's domain-separated ref, so any inline bytes would have assembled as conflicting. A drain must be the producer's own statement; the intake must never infer one from silence.
+
+### Decision: Carry protocol evidence across a whole-VM restart
+
+**Choice:** `restart_vm` takes the VM's records, drains and rejection counts before restoring the boot snapshot and re-admits them afterwards. Snapshot restore for exploration branches still clears them.
+
+**Rationale:** A rebooted wrapper restarts its source sequence under the same generation. Keeping the earlier stream visible turns that into a conflicting cohort. Without it, the reboot would silently replace history that could hide the earlier execution.
+
+### Decision: The production intake is a pure bundle core plus a thin shell
+
+**Choice:**
+
+- `observation::bundle::build_bundle` takes declared artifacts with their measurements, the run's observations and drains, the protocol profile, the workload plan, the guest sources and the campaign trust record.
+- The execution ref covers role, name, digest and size, never location. A relocated bundle therefore keeps its identity, while a changed, missing or undeclared artifact rejects.
+- A failing safety verdict is retained in the bundle, not hidden.
+- `verify_bundle` rebuilds the bundle from re-measured inputs and requires equality.
+- The `guest-execution-bundle` shell measures files, copies run-relative artifacts into the bundle, and leaves absolute guest artifacts at their Nix store paths.
+
+**Rationale:** This keeps the functional core pure, so positive and negative fixtures need no files. Retention of the large kernel, initrd and disk artifacts belongs to Nix GC roots and #14's relocation work, not to copying them into every bundle.
+
+### Decision: A dedicated straight-line runner for fault-free cohort runs
+
+**Choice:** `guest-cohort-run` boots N single-vCPU VMs with `random_faults: false`, runs to setup-complete, then runs bounded chunks. After each chunk it drains observations, drains and serial output. It can stop once every VM has drained. It writes `run.json`, a `RunManifest` of measured artifacts.
+
+**Rationale:** The explorer restores snapshots between branches, and a restore clears VM-held observations. A healthy-control run and the transport probe need one unbranched execution. Fault campaigns need a bound fault schedule (`FaultSchedule` has no serialized form today). They belong to the campaign slice and must not be approximated here.
+
+### Decision: One wrapper, one node, one role per `vm_id`
+
+**Choice:** The `chaoscontrol-molten-cohort-guest` wrapper runs as PID 1 in every guest of a cohort:
+
+1. It admits one launch file, identical in all guests, and selects the profile participant whose `guest_id` is `vm_id`.
+2. It brings `lo` up and gives `eth0` the address `10.0.0.(vm_id+1)/24` through `SIOCSIFADDR` and `SIOCSIFNETMASK`, with no default route.
+3. It mounts the data device and starts exactly one node with the contract environment.
+4. It rebuilds every node envelope through its own SDK producer and relays it only when the rebuilt envelope is equal.
+5. It handles `molten-node` kill and restart process faults.
+6. It drains final only for a lossless, complete, undisturbed stream.
+
+**Rationale:**
+
+- Membership and keys come from Aspen's cohort input, never from a shared directory or host signal file.
+- Faults stay ChaosControl's: the network fabric, process faults and VM restarts.
+- Rebuilding each envelope keeps sequence and loss accounting with the producer while Aspen owns the projection.
+- An unequal envelope is never relayed as if it were admitted.
+
+### Decision: Review `/dev/vda` as a per-VM data device
+
+**Choice:** The launch file names the data device, its filesystem and its mount point.
+
+- Admission accepts only an absolute device, an absolute non-root mount point and `ext4`.
+- Each VM sees its own copy-on-write view of `molten-cohort-disk-image`, an empty 256 MiB ext4 image.
+- The node owns `<mount>/node`.
+- The image is never shared between guests and never mounted as a shared directory.
+- The flake builds the image with `moltenCohortDiskMiB`.
+
+**Rationale:** Per-VM copy-on-write already exists in the controller. The block model already distinguishes write, flush and cache-restart outcomes. Bounding the mapping to one admitted shape is the reviewed mapping `guest-multiprocess-topology.md` required. Shared block-backed directories stay rejected.
+
+### Decision: Prove kernel TCP and the data device with a probe mode under KVM
+
+**Choice:** In `kernel-tcp-probe` mode each guest runs three probes:
+
+1. It writes 4 KiB to its data device, calls `fsync`, and reads the bytes back.
+2. Guest 0 accepts one non-blocking kernel TCP exchange from each peer and checks the peer's source address. Every other guest connects to `10.0.0.1`.
+3. Each guest emits one committed-command `ChainObservation` and a final drain.
+
+The KVM Nix check `molten-cohort-kernel-tcp` then:
+
+1. runs three VMs with `guest-cohort-run`;
+2. requires the three serial probe lines;
+3. exports, verifies and negatively verifies a signed bundle under a fresh campaign key.
+
+**Rationale:** This exercises everything except the node: the same wrapper, network setup, mount, SDK producer, VMM collection, drains, intake and signing. Iroh direct transport needs kernel sockets, and this check proves they cross the fabric. The probe's observations are ChaosControl's own fixture projection, so the probe makes no Molten claim.
+
+### Decision: Disposable experimental trust per campaign
+
+**Choice:** `guest-execution-bundle trust-init` works as follows:
+
+1. It generates a fresh ed25519 key with `ssh-keygen` in a 0700 directory.
+2. It writes `chaoscontrol.campaign-experimental-trust.v1` with:
+   - key class `disposable-experimental`;
+   - namespace `chaoscontrol-guest-execution-v1`;
+   - the guest `sources_ref`;
+   - the non-claims `production-trust`, `operator-identity`, `release-signing` and `long-term-key-custody`.
+3. It signs the trust record.
+
+Two more commands use the same key:
+
+- `export` signs the bundle with the campaign key.
+- `trust-retire` deletes the secret.
+
+Admission rejects every other key class, a missing non-claim, a non-ed25519 key and a trust record bound to different sources.
+
+**Rationale:** Operator decision 3 (2026-11-29) asks for exactly this. The secret never enters a bundle. A bundle can only claim that a disposable key bound these sources and bytes for one campaign.
+
+## Guest contract
+
+The full contract is in [`docs/molten-cohort-guest-contract.md`](../../../docs/molten-cohort-guest-contract.md) (`chaoscontrol.molten-cohort-guest.v1`). Its main terms:
+
+- **Entry:** `/molten/bin/molten-guest-node` plus fixed libtest arguments.
+- **Environment:** `MOLTEN_GUEST_INPUT`, `MOLTEN_GUEST_ID`, `MOLTEN_GUEST_MODE`, `MOLTEN_GUEST_DATA` and `MOLTEN_GUEST_FIRST_SEQUENCE`.
+- **Output:** `molten-guest-v1 <json>` record lines carrying `ready`, `observation`, `terminal` and the other kinds.
+- **Exit codes:** 0, 2, 3, 4 and 101.
+- **Process fault target:** `molten-node`.
+
+Aspen's counterpart is `docs/chaoscontrol-guest-node.md` in brittonr/aspen.
+
+## Risks / Trade-offs
+
+- **Envelope size.** Inline projections are JSON byte arrays, so roughly 800 projection bytes fit one hypercall page. A `ChainObservation` fits. Larger projections count as dropped, never truncated.
+- **VM restarts.** A whole-VM restart under profile v1 assembles as conflicting. Generation-aware VM restarts need a profile change.
+- **Fault schedules.** The runner has no fault schedule. Partition, crash and storage campaigns need a serialized schedule or an explorer export of drained observations before restore. That is the campaign slice.
+- **Disk image identity.** `mkfs.ext4` embeds a UUID and timestamps, so each image build has its own digest. Runs bind the measured image, not a reproducible one.
+- **Probe scope.** The probe proves kernel TCP and the data device for its own traffic. It does not prove Iroh, Molten or Raft behaviour.

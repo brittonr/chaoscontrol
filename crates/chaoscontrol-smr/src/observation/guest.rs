@@ -63,6 +63,11 @@ pub fn validate_sources(
             validate_digest_ref("guest source artifact", value)?;
         }
     }
+    sources_ref(sources)
+}
+
+/// Canonical identity of one guest source list, in the order supplied.
+pub fn sources_ref(sources: &[GuestSource]) -> SmrResult<String> {
     canonical_value_ref(b"chaoscontrol.protocol-guest-sources.v1\0", &sources)
 }
 

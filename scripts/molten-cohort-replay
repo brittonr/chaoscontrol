@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Replay one retained Molten cohort campaign from its setup checkpoint after
+# its producer exited (#14), and classify the replay.
+#
+# Usage:
+#   scripts/molten-cohort-replay --campaign CAMPAIGN_DIR --out DIR [--chunk-ticks T]
+#
+# CAMPAIGN_DIR was written by `scripts/molten-cohort-campaign --setup-snapshot`
+# and its run exported a bundle. Each step runs in its own fresh process:
+#   1. `guest-execution-bundle verify` re-measures the retained bundle.
+#   2. `guest-cohort-run --replay-bundle` re-measures the kernel, initrd, data
+#      image, run configuration, fault schedule and setup checkpoint the bundle
+#      declares, restores the checkpoint, and runs the bundle's run phase again.
+#   3. The replay run is exported under a fresh disposable campaign key with the
+#      bundle's own profile, workload, sources and boundary.
+#   4. `guest-execution-bundle replay-verdict` compares the replay with the
+#      retained campaign and writes DIR/replay-verdict.json.
+#
+# Exit status 0 means `snapshot_backed_reproduced`: the replay re-derived the
+# retained observations, drains and failing outcome. Any other replay class
+# exits 1. `guest-cohort-run` and `guest-execution-bundle` must be on PATH.
+set -euo pipefail
+
+chunk=()
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --campaign) campaign=$2 ;;
+        --out) out=$2 ;;
+        --chunk-ticks) chunk=(--chunk-ticks "$2") ;;
+        *) echo "unknown argument $1" >&2; exit 2 ;;
+    esac
+    shift 2
+done
+for required in campaign out; do
+    if [ -z "${!required:-}" ]; then
+        echo "missing --$required" >&2
+        exit 2
+    fi
+done
+bundle="$campaign/bundle"
+
+mkdir "$out"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+guest-execution-bundle verify --bundle "$bundle" | tee "$out/original-verify.txt"
+
+# As in molten-cohort-campaign: a stop signal ends the runner with a retained
+# partial run (status 3), which export then classifies.
+trap 'true' TERM INT HUP
+set +e
+guest-cohort-run --replay-bundle "$bundle" "${chunk[@]}" --out "$out/run" > "$out/run.txt"
+runner=$?
+set -e
+case "$runner" in
+    0 | 3) ;;
+    *) echo "guest-cohort-run replay failed with status $runner" >&2; exit "$runner" ;;
+esac
+
+campaign_id="$(jq -r .campaign_id "$campaign/campaign.json")-replay"
+guest-execution-bundle trust-init --campaign-id "$campaign_id" \
+    --sources "$bundle/inputs/sources.json" --out "$work/trust"
+set +e
+guest-execution-bundle export --run "$out/run" --profile "$bundle/inputs/profile.json" \
+    --workload "$bundle/inputs/workload.json" --sources "$bundle/inputs/sources.json" \
+    --boundary "$(jq -r .boundary_ref "$bundle/bundle.json")" --trust "$work/trust" \
+    --out "$out/bundle" > "$out/export.txt" 2>&1
+exported=$?
+set -e
+guest-execution-bundle trust-retire --trust "$work/trust"
+if [ "$exported" -eq 0 ]; then
+    guest-execution-bundle verify --bundle "$out/bundle" | tee "$out/verify.txt"
+fi
+guest-execution-bundle replay-verdict --original "$campaign" --replay "$out" \
+    --out "$out/replay-verdict.json"

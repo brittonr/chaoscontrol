@@ -16,17 +16,35 @@
 //!
 //! Setup ends with a barrier: a guest that has signalled `setup_complete` is
 //! held until every guest has, so the cohort workload starts together.
+//!
+//! With `--setup-snapshot` the runner retains one cohort checkpoint taken
+//! right after the barrier, before any fault is installed. `--replay-bundle`
+//! restores that checkpoint from a retained, verified bundle in a fresh
+//! process and runs the same bounded run phase again under the bundle's run
+//! configuration and fault schedule; it never boots or runs setup.
+//!
+//! Every chunk boundary also appends one line to `timeline.jsonl` (debug aid,
+//! not a measured artifact) with each guest's cumulative serial bytes,
+//! observations and drains, so phase lines map to a run tick within a chunk.
 // r[impl chaoscontrol.molten_cohort.intake]
 
 use chaoscontrol_evidence::cohort_faults::{
     admit_schedule, command, due_process_faults, engine_schedule, CohortFaultSchedule,
 };
-use chaoscontrol_evidence::guest_execution::{artifact, write_json_new};
-use chaoscontrol_smr::observation::bundle::{RunManifest, RUN_SCHEMA};
+use chaoscontrol_evidence::guest_execution::{
+    artifact, read_json, resolve, retained_input, write_json_new,
+};
+use chaoscontrol_replay::snapshot_store::{
+    decode_cohort_snapshot_artifact, encode_cohort_snapshot_artifact, ReplayParentSnapshotRef,
+};
+use chaoscontrol_smr::observation::bundle::{GuestExecutionBundle, RunManifest, RUN_SCHEMA};
 use chaoscontrol_smr::observation::{Drain, ProtocolObservation};
-use chaoscontrol_vmm::controller::{SimulationConfig, SimulationController, VmStatus};
+use chaoscontrol_vmm::controller::{
+    SimulationConfig, SimulationController, SimulationSnapshot, VmStatus,
+};
 use chaoscontrol_vmm::vm::VmConfig;
-use serde_json::json;
+use serde_json::{json, Value};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const RUN_CONFIG_SCHEMA: &str = "chaoscontrol.guest-cohort-run-config.v1";
@@ -45,7 +63,10 @@ const HOST_WATCHDOG_ENV: &str = "CHAOSCONTROL_WATCHDOG_US";
 const USAGE: &str = "usage: guest-cohort-run --kernel PATH --initrd PATH [--disk-image PATH] \
 --vms N --seed S --ticks T [--setup-ticks T] [--chunk-ticks T] [--quantum Q] [--memory-mb M] \
 [--cmdline TEXT] [--fault-schedule PATH] [--host-watchdog-us US] [--hide-tsc] [--stop-when-drained] \
---out DIR";
+[--setup-snapshot] --out DIR
+       guest-cohort-run --replay-bundle BUNDLE_DIR [--chunk-ticks T] --out DIR";
+const BUNDLE_FILE: &str = "bundle.json";
+const TIMELINE_FILE: &str = "timeline.jsonl";
 
 static STOP_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -96,7 +117,17 @@ struct Options {
     host_watchdog_us: Option<u64>,
     hide_tsc: bool,
     stop_when_drained: bool,
+    setup_snapshot: bool,
+    replay: Option<Replay>,
     out: PathBuf,
+}
+
+/// A replay restores a retained bundle's setup checkpoint instead of booting.
+struct Replay {
+    execution_ref: String,
+    snapshot: PathBuf,
+    reference: ReplayParentSnapshotRef,
+    setup_ticks_run: u64,
 }
 
 fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Options, String> {
@@ -115,6 +146,9 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Options, String>
     let mut host_watchdog_us = None;
     let mut hide_tsc = false;
     let mut stop_when_drained = false;
+    let mut setup_snapshot = false;
+    let mut replay_bundle = None;
+    let mut chunk_override = None;
     let mut out = None;
     while let Some(flag) = arguments.next() {
         let mut value = || arguments.next().ok_or(format!("{flag} needs a value"));
@@ -127,7 +161,10 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Options, String>
             "--seed" => seed = Some(number(value()?)?),
             "--ticks" => ticks = Some(number(value()?)?),
             "--setup-ticks" => setup_ticks = number(value()?)?,
-            "--chunk-ticks" => chunk_ticks = number(value()?)?,
+            "--chunk-ticks" => {
+                chunk_ticks = number(value()?)?;
+                chunk_override = Some(chunk_ticks);
+            }
             "--quantum" => quantum = number(value()?)?,
             "--memory-mb" => memory_mb = Some(number(value()?)? as usize),
             "--cmdline" => cmdline = value()?,
@@ -135,10 +172,32 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Options, String>
             "--host-watchdog-us" => host_watchdog_us = Some(number(value()?)?),
             "--hide-tsc" => hide_tsc = true,
             "--stop-when-drained" => stop_when_drained = true,
+            "--setup-snapshot" => setup_snapshot = true,
+            "--replay-bundle" => replay_bundle = Some(PathBuf::from(value()?)),
             "--out" => out = Some(PathBuf::from(value()?)),
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
+    }
+    if let Some(bundle) = replay_bundle {
+        // A replay takes every execution input from the retained bundle.
+        let run_inputs = kernel.is_some()
+            || initrd.is_some()
+            || disk_image.is_some()
+            || vms.is_some()
+            || seed.is_some()
+            || ticks.is_some()
+            || memory_mb.is_some()
+            || fault_schedule.is_some()
+            || host_watchdog_us.is_some()
+            || !cmdline.is_empty()
+            || hide_tsc
+            || stop_when_drained
+            || setup_snapshot;
+        if run_inputs {
+            return Err(format!("--replay-bundle takes no run inputs\n{USAGE}"));
+        }
+        return replay_options(&bundle, out.ok_or(USAGE)?, chunk_override);
     }
     let options = Options {
         kernel: kernel.ok_or(USAGE)?,
@@ -156,6 +215,8 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Options, String>
         host_watchdog_us,
         hide_tsc,
         stop_when_drained,
+        setup_snapshot,
+        replay: None,
         out: out.ok_or(USAGE)?,
     };
     if options.vms == 0 || options.chunk_ticks == 0 || options.ticks == 0 {
@@ -167,24 +228,121 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Options, String>
     Ok(options)
 }
 
+/// Take a replay's whole execution input from one retained bundle: its
+/// kernel, initrd, data image, fault schedule, run configuration and setup
+/// checkpoint. Only the chunk size, which changes where the runner looks and
+/// never what runs, may be overridden.
+fn replay_options(
+    bundle_dir: &Path,
+    out: PathBuf,
+    chunk_override: Option<u64>,
+) -> Result<Options, String> {
+    let bundle: GuestExecutionBundle =
+        read_json(&bundle_dir.join(BUNDLE_FILE)).map_err(|error| format!("bundle: {error}"))?;
+    // Every input the replay executes is re-measured against the bundle's
+    // declaration; a changed, missing or duplicated artifact rejects before
+    // any VM exists.
+    let input = |role: &str| {
+        retained_input(bundle_dir, &bundle.artifacts, role)
+            .map_err(|error| format!("bundle {role}: {error}"))
+    };
+    let required =
+        |role: &str| input(role)?.ok_or_else(|| format!("bundle retains no {role} artifact"));
+    let kernel = required("kernel")?;
+    let initrd = required("initrd")?;
+    let run_config_path = required("run-config")?;
+    let snapshot = required("setup-snapshot")?;
+    let disk_image = input("disk-image")?;
+    let fault_schedule = input("fault-schedule")?;
+    let config: Value =
+        read_json(&run_config_path).map_err(|error| format!("run config: {error}"))?;
+    if config["schema"] != RUN_CONFIG_SCHEMA {
+        return Err("unknown run configuration schema".into());
+    }
+    let number = |field: &str| {
+        config[field]
+            .as_u64()
+            .ok_or_else(|| format!("run config {field} is not a count"))
+    };
+    let flag = |field: &str| {
+        config[field]
+            .as_bool()
+            .ok_or_else(|| format!("run config {field} is not a flag"))
+    };
+    let reference: ReplayParentSnapshotRef =
+        serde_json::from_value(config["setup_snapshot"].clone())
+            .map_err(|error| format!("run config setup_snapshot: {error}"))?;
+    let memory_mb = match &config["memory_mb"] {
+        Value::Null => None,
+        value => Some(
+            value
+                .as_u64()
+                .ok_or("run config memory_mb is not a count")? as usize,
+        ),
+    };
+    let host_watchdog_us = match &config["host_watchdog_us"] {
+        Value::Null => None,
+        value => Some(
+            value
+                .as_str()
+                .and_then(|text| text.parse::<u64>().ok())
+                .ok_or("run config host_watchdog_us is not a count")?,
+        ),
+    };
+    Ok(Options {
+        kernel,
+        initrd,
+        disk_image,
+        vms: number("vms")? as usize,
+        seed: number("seed")?,
+        ticks: number("ticks_requested")?,
+        setup_ticks: number("setup_ticks")?,
+        chunk_ticks: match chunk_override {
+            Some(chunk) => chunk,
+            None => number("chunk_ticks")?,
+        },
+        quantum: number("quantum")?,
+        memory_mb,
+        cmdline: config["cmdline"]
+            .as_str()
+            .ok_or("run config cmdline is not text")?
+            .into(),
+        fault_schedule,
+        host_watchdog_us,
+        hide_tsc: flag("hide_tsc")?,
+        stop_when_drained: flag("stop_when_drained")?,
+        setup_snapshot: false,
+        replay: Some(Replay {
+            execution_ref: bundle.execution_ref,
+            snapshot,
+            reference,
+            setup_ticks_run: number("setup_ticks_run")?,
+        }),
+        out,
+    })
+}
+
 struct Retained {
     observations: Vec<ProtocolObservation>,
     drains: Vec<Drain>,
     /// Serial console, appended after every chunk so a long run is observable.
     serial: std::fs::File,
+    /// Serial bytes written so far, for the timeline.
+    serial_bytes: u64,
 }
 
 fn drain_vms(
     controller: &mut SimulationController,
     retained: &mut [Retained],
 ) -> Result<(), String> {
-    use std::io::Write;
     for (index, slot) in retained.iter_mut().enumerate() {
         let vm = controller.vm_mut(index);
         slot.observations.extend(vm.take_protocol_observations());
         slot.drains.extend(vm.take_protocol_drains());
+        let serial = vm.take_serial_output();
+        slot.serial_bytes += serial.len() as u64;
         slot.serial
-            .write_all(vm.take_serial_output().as_bytes())
+            .write_all(serial.as_bytes())
             .and_then(|()| slot.serial.flush())
             .map_err(|e| format!("serial vm {index}: {e}"))?;
     }
@@ -200,7 +358,8 @@ struct Position<'a> {
 
 /// Replace `progress.json` with the state at the last chunk boundary, so a
 /// run killed without a chance to finalize still names its phase, ticks and
-/// per-VM state. Written to a temporary name first, then renamed.
+/// per-VM state. Written to a temporary name first, then renamed. Also
+/// append the boundary to `timeline.jsonl`.
 fn write_progress(
     out: &Path,
     controller: &SimulationController,
@@ -238,7 +397,26 @@ fn write_progress(
     let bytes = serde_json::to_vec_pretty(&progress).map_err(|e| e.to_string())?;
     std::fs::write(&temporary, bytes)
         .and_then(|()| std::fs::rename(&temporary, out.join("progress.json")))
-        .map_err(|e| format!("progress: {e}"))
+        .map_err(|e| format!("progress: {e}"))?;
+    let boundary = json!({
+        "phase": position.phase,
+        "tick": controller.tick(),
+        "ticks_run": position.ticks_run,
+        "serial_bytes": retained.iter().map(|slot| slot.serial_bytes).collect::<Vec<_>>(),
+        "observations": retained.iter().map(|slot| slot.observations.len()).collect::<Vec<_>>(),
+        "drains": retained.iter().map(|slot| slot.drains.len()).collect::<Vec<_>>(),
+        "status": (0..retained.len())
+            .map(|index| controller.vm_slot(index).map(|slot| format!("{:?}", slot.status)))
+            .collect::<Vec<_>>(),
+    });
+    let mut line = serde_json::to_vec(&boundary).map_err(|e| e.to_string())?;
+    line.push(b'\n');
+    std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(out.join(TIMELINE_FILE))
+        .and_then(|mut timeline| timeline.write_all(&line))
+        .map_err(|e| format!("timeline: {e}"))
 }
 
 /// Queue every due guest process fault to its VM's supervisor once.
@@ -340,6 +518,72 @@ fn absolute(path: &Path) -> Result<String, String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Boot every guest and advance setup in chunks to the barrier. Returns the
+/// setup ticks run and whether a stop signal ended setup.
+fn boot_and_setup(
+    controller: &mut SimulationController,
+    retained: &mut [Retained],
+    options: &Options,
+) -> Result<(u64, bool), String> {
+    let out = options.out.as_path();
+    let setup_start = controller.tick();
+    let mut interrupted = false;
+    let mut barrier = SetupBarrier {
+        held: vec![false; options.vms],
+    };
+    // Setup and the run advance in chunks, with the serial console and
+    // progress retained at every chunk boundary and a stop signal honored
+    // after the current round.
+    loop {
+        let setup_ticks_run = controller.tick() - setup_start;
+        if all_setup_complete(controller) || setup_ticks_run >= options.setup_ticks {
+            break;
+        }
+        let chunk = (options.setup_ticks - setup_ticks_run).min(options.chunk_ticks);
+        interrupted = advance(controller, chunk, Some(&mut barrier))?;
+        drain_vms(controller, retained)?;
+        write_progress(
+            out,
+            controller,
+            retained,
+            &Position {
+                phase: "setup",
+                setup_ticks_run: controller.tick() - setup_start,
+                ticks_run: 0,
+            },
+        )?;
+        if interrupted {
+            break;
+        }
+    }
+    // A guest that never signalled leaves the others held; the run decides.
+    barrier.release(controller);
+    Ok((controller.tick() - setup_start, interrupted))
+}
+
+/// Persist one cohort checkpoint under the reviewed cohort ceilings, in the
+/// snapshot store's content-addressed layout (`snapshots/<sha256>.snapshot.bin`).
+///
+/// The runner captures the checkpoint at the end of setup but encodes it only
+/// after the run: with a host-advancing guest TSC, guests that wait out a
+/// long encode resume after a wall-time gap that a run without a checkpoint
+/// never sees.
+fn persist_setup_snapshot(
+    snapshot: SimulationSnapshot,
+    out: &Path,
+) -> Result<(ReplayParentSnapshotRef, u64), String> {
+    let (reference, bytes, decoded_bytes) =
+        encode_cohort_snapshot_artifact(&snapshot).map_err(|e| format!("setup snapshot: {e}"))?;
+    drop(snapshot);
+    let path = resolve(out, &reference.path).map_err(|e| format!("setup snapshot: {e}"))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("setup snapshot: {e}"))?;
+    }
+    chaoscontrol_evidence::guest_execution::write_new(&path, &bytes)
+        .map_err(|e| format!("setup snapshot {}: {e}", path.display()))?;
+    Ok((reference, decoded_bytes))
+}
+
 /// Run the cohort; `Ok(true)` means a stop signal ended it early.
 fn run(options: Options) -> Result<bool, String> {
     std::fs::create_dir(&options.out)
@@ -381,6 +625,9 @@ fn run(options: Options) -> Result<bool, String> {
         // Faults come only from the admitted schedule, installed at the end
         // of setup so its ticks count from the same point in every run.
         random_faults: false,
+        // A scheduled whole-VM restart reboots the guest inline until it
+        // signals setup_complete again; give it the same exit budget as setup.
+        bootstrap_budget: Some(options.setup_ticks.saturating_mul(options.quantum)),
         ..Default::default()
     };
     // Admit the kernel, initrd and data image as opened file capabilities, the
@@ -412,47 +659,44 @@ fn run(options: Options) -> Result<bool, String> {
                     observations: Vec::new(),
                     drains: Vec::new(),
                     serial,
+                    serial_bytes: 0,
                 })
                 .map_err(|e| e.to_string())
         })
         .collect::<Result<_, _>>()?;
     let out = options.out.as_path();
-    let setup_start = controller.tick();
-    let mut interrupted = false;
-    let mut barrier = SetupBarrier {
-        held: vec![false; options.vms],
+    let (setup_ticks_run, mut interrupted) = match &options.replay {
+        None => boot_and_setup(&mut controller, &mut retained, &options)?,
+        Some(replay) => {
+            let bytes = std::fs::read(&replay.snapshot)
+                .map_err(|e| format!("{}: {e}", replay.snapshot.display()))?;
+            let retained_snapshot = decode_cohort_snapshot_artifact(&replay.reference, &bytes)
+                .map_err(|e| format!("setup snapshot: {e}"))?;
+            drop(bytes);
+            controller
+                .restore_all(&retained_snapshot.snapshot)
+                .map_err(|e| format!("restore setup snapshot: {e}"))?;
+            (replay.setup_ticks_run, stop_requested())
+        }
     };
-    // Setup and the run advance in chunks, with the serial console and
-    // progress retained at every chunk boundary and a stop signal honored
-    // after the current round.
-    loop {
-        let setup_ticks_run = controller.tick() - setup_start;
-        if all_setup_complete(&controller) || setup_ticks_run >= options.setup_ticks {
-            break;
-        }
-        let chunk = (options.setup_ticks - setup_ticks_run).min(options.chunk_ticks);
-        interrupted = advance(&mut controller, chunk, Some(&mut barrier))?;
-        drain_vms(&mut controller, &mut retained)?;
-        write_progress(
-            out,
-            &controller,
-            &retained,
-            &Position {
-                phase: "setup",
-                setup_ticks_run: controller.tick() - setup_start,
-                ticks_run: 0,
-            },
-        )?;
-        if interrupted {
-            break;
-        }
-    }
-    // A guest that never signalled leaves the others held; the run decides.
-    barrier.release(&mut controller);
-    let setup_ticks_run = controller.tick() - setup_start;
     let setup_complete: Vec<bool> = (0..options.vms)
         .map(|index| controller.vm(index).fault_engine().is_setup_complete())
         .collect();
+    // The checkpoint is captured after the barrier and before the fault
+    // schedule is installed, so a replay installs the same schedule at the
+    // same tick. The retaining run then restores its own checkpoint, so the
+    // original run phase and every replay start from the same restore path.
+    let setup_capture = if options.setup_snapshot && !interrupted {
+        let snapshot = controller
+            .snapshot_all()
+            .map_err(|e| format!("setup snapshot: {e}"))?;
+        controller
+            .restore_all(&snapshot)
+            .map_err(|e| format!("restore setup snapshot: {e}"))?;
+        Some(snapshot)
+    } else {
+        None
+    };
     let start_tick = controller.tick();
     if let Some((_, schedule)) = &fault_schedule {
         controller
@@ -542,6 +786,20 @@ fn run(options: Options) -> Result<bool, String> {
         )
         .map_err(|e| e.to_string())?;
     }
+    let setup_snapshot = setup_capture
+        .map(|snapshot| persist_setup_snapshot(snapshot, out))
+        .transpose()?;
+    // The checkpoint a replay can restore: retained by this run, or restored
+    // from the replayed bundle.
+    let checkpoint = match (&setup_snapshot, &options.replay) {
+        (Some((reference, decoded_bytes)), _) => Some((
+            reference.clone(),
+            Some(*decoded_bytes),
+            reference.path.clone(),
+        )),
+        (None, Some(replay)) => Some((replay.reference.clone(), None, absolute(&replay.snapshot)?)),
+        (None, None) => None,
+    };
     write_json_new(
         &out.join("run-config.json"),
         &json!({
@@ -571,6 +829,10 @@ fn run(options: Options) -> Result<bool, String> {
             "protocol_rejections": rejections,
             "observations": observations.len(),
             "drains": drains.len(),
+            "origin": if options.replay.is_some() { "setup-snapshot" } else { "boot" },
+            "replay_of": options.replay.as_ref().map(|replay| &replay.execution_ref),
+            "setup_snapshot": checkpoint.as_ref().map(|(reference, _, _)| reference),
+            "setup_snapshot_decoded_bytes": checkpoint.as_ref().and_then(|(_, bytes, _)| *bytes),
         }),
     )
     .map_err(|e| e.to_string())?;
@@ -606,6 +868,9 @@ fn run(options: Options) -> Result<bool, String> {
             &format!("serial-vm-{index}.log"),
             &format!("serial/vm-{index}.log"),
         )?);
+    }
+    if let Some((_, _, location)) = &checkpoint {
+        artifacts.push(measure("setup-snapshot", "setup-snapshot", location)?);
     }
     write_json_new(
         &out.join("run.json"),

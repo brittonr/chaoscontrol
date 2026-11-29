@@ -202,6 +202,18 @@ mod tests {
                 dropped: 0
             })
         );
+        // Aspen `f1d091968` adds `abandoned_sessions` next to
+        // `listener_cleanup`; the drain decision reads neither.
+        assert_eq!(
+            classify(&record_line(json!({
+                "record": "terminal", "status": "complete", "exported": 2, "dropped": 0,
+                "listener_cleanup": "clean", "abandoned_sessions": 0
+            }))),
+            Line::Record(Record::Terminal {
+                exported: 2,
+                dropped: 0
+            })
+        );
         assert!(matches!(
             classify(&record_line(
                 json!({"record": "ready", "profile": {"schema": "p"}})

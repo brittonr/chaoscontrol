@@ -22,6 +22,8 @@ cap-std = "=4.0.2"
 chaoscontrol-vmm = { path = "../chaoscontrol-vmm" }
 chaoscontrol-fault = { path = "../chaoscontrol-fault" }
 chaoscontrol-protocol = { path = "../chaoscontrol-protocol", features = ["std"] }
+# Cohort setup checkpoints reuse the replay store's CBOR/zstd snapshot codec.
+chaoscontrol-replay = { path = "../chaoscontrol-replay" }
 chaoscontrol-replay-evidence-core = { path = "../chaoscontrol-replay-evidence-core" }
 chaoscontrol-snapshot-descriptor = { path = "../chaoscontrol-snapshot-descriptor" }
 chaoscontrol-sim-core = { path = "../chaoscontrol-sim-core" }

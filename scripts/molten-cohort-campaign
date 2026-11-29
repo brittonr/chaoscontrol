@@ -12,10 +12,15 @@
 #     --wrapper-initrd INITRD_MOLTEN_COHORT_NODE --wrapper-bin WRAPPER_EXE \
 #     --disk-image IMG --campaign-id ID --seed S --setup-ticks T --ticks T \
 #     --memory-mb M --boundary BLAKE3_REF --out DIR \
-#     [--fault-schedule FILE] [--expect pass|fail|incomplete] [--host-watchdog-us US]
+#     [--fault-schedule FILE] [--expect pass|fail|incomplete|conflicting] \
+#     [--host-watchdog-us US] [--chunk-ticks T] [--setup-snapshot]
 #
 # --host-watchdog-us (default 1000) is the VMM's wait to observe a guest halted
 # inside KVM. It changes wall time only, never guest state or verdicts.
+# --chunk-ticks (default 1000) sets how often the runner retains serial output,
+# progress and a timeline line; it changes where the runner looks, never what
+# runs. --setup-snapshot retains the cohort checkpoint at the end of setup in
+# the run and its bundle, so scripts/molten-cohort-replay can restore it.
 #
 # `guest-cohort-run` and `guest-execution-bundle` must be on PATH. The verdict
 # lands in DIR/campaign.json: `pass` or `fail` from the retained safety
@@ -29,9 +34,13 @@ template="$here/fixtures/molten-cohort/cohort-input-template.json"
 launch="$here/fixtures/molten-cohort/node-launch.json"
 schedule=""
 host_watchdog_us=1000
+chunk_ticks=1000
+setup_snapshot=()
 expect=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --setup-snapshot) setup_snapshot=(--setup-snapshot); shift; continue ;;
+        --chunk-ticks) chunk_ticks=$2 ;;
         --guest) guest=$2 ;;
         --kernel) kernel=$2 ;;
         --wrapper-initrd) wrapper_initrd=$2 ;;
@@ -100,6 +109,7 @@ set +e
 guest-cohort-run --kernel "$kernel" --initrd "$out/initrd" --disk-image "$disk" \
     --vms 3 --seed "$seed" --setup-ticks "$setup_ticks" --ticks "$ticks" \
     --memory-mb "$memory_mb" --host-watchdog-us "$host_watchdog_us" \
+    --chunk-ticks "$chunk_ticks" "${setup_snapshot[@]}" \
     --stop-when-drained "${schedule_args[@]}" --out "$out/run" \
     > "$out/run.txt"
 runner=$?

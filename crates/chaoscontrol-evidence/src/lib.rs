@@ -24,6 +24,7 @@ pub mod campaign_evidence_boundary;
 pub mod campaign_policy_readiness;
 pub mod causality_shell;
 pub mod cohort_faults;
+pub mod cohort_replay;
 pub mod consistency_checker;
 pub mod contract_registry;
 pub mod dogfood_guards;

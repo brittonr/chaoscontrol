@@ -103,6 +103,44 @@ pub fn measure_artifacts(
         .collect()
 }
 
+/// Resolve and re-measure the one declared artifact of `role`. `None` when no
+/// artifact has the role; a duplicated role, a missing file or bytes that
+/// differ from the declared digest or size reject.
+pub fn retained_input(
+    base: &Path,
+    artifacts: &[RetainedArtifact],
+    role: &str,
+) -> io::Result<Option<PathBuf>> {
+    let mut matching = artifacts.iter().filter(|artifact| artifact.role == role);
+    let Some(artifact) = matching.next() else {
+        return Ok(None);
+    };
+    if matching.next().is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("more than one {role} artifact is declared"),
+        ));
+    }
+    let path = resolve(base, &artifact.location)?;
+    let (digest, bytes) = measure_file(&path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("artifact {} at {}: {error}", artifact.name, path.display()),
+        )
+    })?;
+    if digest != artifact.digest || bytes != artifact.bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "artifact {} at {} differs from its declaration",
+                artifact.name,
+                path.display()
+            ),
+        ));
+    }
+    Ok(Some(path))
+}
+
 /// Read one bounded JSON document.
 pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
     let file = std::fs::File::open(path)?;
@@ -265,6 +303,37 @@ mod tests {
         );
         std::fs::remove_file(directory.path().join("observations.json")).unwrap();
         assert!(measure_artifacts(directory.path(), &[measured]).is_err());
+    }
+
+    #[test]
+    fn retained_inputs_rematch_their_declaration_or_reject() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path();
+        std::fs::create_dir(base.join("snapshots")).unwrap();
+        std::fs::write(base.join("snapshots/setup.bin"), b"checkpoint").unwrap();
+        let declared = artifact(
+            base,
+            "setup-snapshot",
+            "setup-snapshot",
+            "snapshots/setup.bin",
+        )
+        .unwrap();
+        let artifacts = vec![declared.clone()];
+        assert_eq!(
+            retained_input(base, &artifacts, "setup-snapshot").unwrap(),
+            Some(base.join("snapshots/setup.bin"))
+        );
+        assert_eq!(
+            retained_input(base, &artifacts, "fault-schedule").unwrap(),
+            None
+        );
+
+        let duplicated = vec![declared.clone(), declared];
+        assert!(retained_input(base, &duplicated, "setup-snapshot").is_err());
+        std::fs::write(base.join("snapshots/setup.bin"), b"checkpoinT").unwrap();
+        assert!(retained_input(base, &artifacts, "setup-snapshot").is_err());
+        std::fs::remove_file(base.join("snapshots/setup.bin")).unwrap();
+        assert!(retained_input(base, &artifacts, "setup-snapshot").is_err());
     }
 
     #[test]

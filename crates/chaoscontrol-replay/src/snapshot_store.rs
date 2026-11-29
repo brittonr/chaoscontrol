@@ -32,6 +32,13 @@ const KIB_PER_MIB: u64 = 1024;
 const BYTES_PER_MIB: u64 = BYTES_PER_KIB * KIB_PER_MIB;
 const MAX_COMPRESSED_SNAPSHOT_BYTES: u64 = 256 * BYTES_PER_MIB;
 pub const MAX_DECOMPRESSED_SNAPSHOT_BYTES: u64 = 2048 * BYTES_PER_MIB;
+/// Reviewed ceilings for one multi-guest cohort checkpoint (#14, #19): up to
+/// three single-vCPU guests of 1 GiB each. The codec encodes each guest
+/// memory byte as one or two CBOR bytes, so the decoded ceiling covers two
+/// bytes per guest byte plus device state. Separate from the exploration
+/// store's ceilings, which stay unchanged.
+pub const MAX_COHORT_COMPRESSED_SNAPSHOT_BYTES: u64 = 2048 * BYTES_PER_MIB;
+pub const MAX_COHORT_DECOMPRESSED_SNAPSHOT_BYTES: u64 = 8192 * BYTES_PER_MIB;
 const MAX_SNAPSHOT_DIRECTORY_ENTRIES: usize = 4_096;
 const READ_LIMIT_SENTINEL_BYTES: u64 = 1;
 const SNAPSHOT_COMPRESSION_LEVEL: i32 = 3;
@@ -584,16 +591,62 @@ pub fn encode_snapshot_artifact_with_limits(
     maximum_bytes: u64,
     maximum_decoded_bytes: u64,
 ) -> Result<(ReplayParentSnapshotRef, Vec<u8>, u64), SnapshotStoreError> {
+    encode_within(
+        snapshot,
+        replay_parent_depth,
+        maximum_bytes,
+        maximum_decoded_bytes,
+        EXPLORATION_CEILINGS,
+    )
+}
+
+/// Encode one multi-guest cohort checkpoint under the reviewed cohort
+/// ceilings, with the same envelope, codec and reference as the file store.
+pub fn encode_cohort_snapshot_artifact(
+    snapshot: &SimulationSnapshot,
+) -> Result<(ReplayParentSnapshotRef, Vec<u8>, u64), SnapshotStoreError> {
+    encode_within(
+        snapshot,
+        0,
+        MAX_COHORT_COMPRESSED_SNAPSHOT_BYTES,
+        MAX_COHORT_DECOMPRESSED_SNAPSHOT_BYTES,
+        COHORT_CEILINGS,
+    )
+}
+
+/// Absolute compressed and decoded ceilings a caller's limits may not exceed.
+#[derive(Clone, Copy)]
+struct Ceilings {
+    compressed: u64,
+    decoded: u64,
+}
+
+const EXPLORATION_CEILINGS: Ceilings = Ceilings {
+    compressed: MAX_COMPRESSED_SNAPSHOT_BYTES,
+    decoded: MAX_DECOMPRESSED_SNAPSHOT_BYTES,
+};
+const COHORT_CEILINGS: Ceilings = Ceilings {
+    compressed: MAX_COHORT_COMPRESSED_SNAPSHOT_BYTES,
+    decoded: MAX_COHORT_DECOMPRESSED_SNAPSHOT_BYTES,
+};
+
+fn encode_within(
+    snapshot: &SimulationSnapshot,
+    replay_parent_depth: u32,
+    maximum_bytes: u64,
+    maximum_decoded_bytes: u64,
+    ceilings: Ceilings,
+) -> Result<(ReplayParentSnapshotRef, Vec<u8>, u64), SnapshotStoreError> {
     validate_snapshot_execution(snapshot)?;
-    if maximum_decoded_bytes == 0 || maximum_decoded_bytes > MAX_DECOMPRESSED_SNAPSHOT_BYTES {
+    if maximum_decoded_bytes == 0 || maximum_decoded_bytes > ceilings.decoded {
         return Err(SnapshotStoreError::DecompressedTooLarge {
             limit: maximum_decoded_bytes,
         });
     }
-    if maximum_bytes == 0 || maximum_bytes > MAX_COMPRESSED_SNAPSHOT_BYTES {
+    if maximum_bytes == 0 || maximum_bytes > ceilings.compressed {
         return Err(SnapshotStoreError::TooLarge {
             path: "snapshot write ceiling".into(),
-            limit: MAX_COMPRESSED_SNAPSHOT_BYTES,
+            limit: ceilings.compressed,
         });
     }
     #[derive(Serialize)]
@@ -668,16 +721,44 @@ pub fn decode_snapshot_artifact_with_limit(
     bytes: &[u8],
     maximum_decoded_bytes: u64,
 ) -> Result<(SnapshotArtifactEnvelope, u64), SnapshotStoreError> {
-    if maximum_decoded_bytes == 0 || maximum_decoded_bytes > MAX_DECOMPRESSED_SNAPSHOT_BYTES {
+    decode_within(
+        reference,
+        bytes,
+        maximum_decoded_bytes,
+        EXPLORATION_CEILINGS,
+    )
+}
+
+/// Decode one multi-guest cohort checkpoint under the reviewed cohort ceilings.
+pub fn decode_cohort_snapshot_artifact(
+    reference: &ReplayParentSnapshotRef,
+    bytes: &[u8],
+) -> Result<SnapshotArtifactEnvelope, SnapshotStoreError> {
+    decode_within(
+        reference,
+        bytes,
+        MAX_COHORT_DECOMPRESSED_SNAPSHOT_BYTES,
+        COHORT_CEILINGS,
+    )
+    .map(|(artifact, _)| artifact)
+}
+
+fn decode_within(
+    reference: &ReplayParentSnapshotRef,
+    bytes: &[u8],
+    maximum_decoded_bytes: u64,
+    ceilings: Ceilings,
+) -> Result<(SnapshotArtifactEnvelope, u64), SnapshotStoreError> {
+    if maximum_decoded_bytes == 0 || maximum_decoded_bytes > ceilings.decoded {
         return Err(SnapshotStoreError::DecompressedTooLarge {
             limit: maximum_decoded_bytes,
         });
     }
     validate_ref_shape(reference)?;
-    if bytes.len() as u64 > MAX_COMPRESSED_SNAPSHOT_BYTES {
+    if bytes.len() as u64 > ceilings.compressed {
         return Err(SnapshotStoreError::TooLarge {
             path: reference.path.clone(),
-            limit: MAX_COMPRESSED_SNAPSHOT_BYTES,
+            limit: ceilings.compressed,
         });
     }
     let actual = digest_bytes(bytes);
@@ -1077,6 +1158,43 @@ mod tests {
         assert!(matches!(
             decompress_snapshot(&compressed, TEST_DECOMPRESSED_LIMIT),
             Err(SnapshotStoreError::DecompressedTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn cohort_codec_shares_the_envelope_and_only_raises_its_own_ceilings() {
+        const TICK: u64 = 1_585;
+        let snapshot = dummy_snapshot(TICK);
+        assert!(matches!(
+            encode_snapshot_artifact_with_limits(
+                &snapshot,
+                0,
+                MAX_COMPRESSED_SNAPSHOT_BYTES,
+                MAX_COHORT_DECOMPRESSED_SNAPSHOT_BYTES,
+            ),
+            Err(SnapshotStoreError::DecompressedTooLarge { .. })
+        ));
+        let (reference, bytes, decoded) = encode_cohort_snapshot_artifact(&snapshot).unwrap();
+        assert!(decoded > 0);
+        assert_eq!(reference.codec, SNAPSHOT_CODEC);
+        assert_eq!(
+            decode_cohort_snapshot_artifact(&reference, &bytes)
+                .unwrap()
+                .tick,
+            TICK
+        );
+        // The same bytes decode through the exploration store's codec.
+        assert_eq!(
+            decode_snapshot_artifact(&reference, &bytes).unwrap().tick,
+            TICK
+        );
+
+        let mut tampered = bytes.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert!(matches!(
+            decode_cohort_snapshot_artifact(&reference, &tampered),
+            Err(SnapshotStoreError::DigestMismatch { .. })
         ));
     }
 

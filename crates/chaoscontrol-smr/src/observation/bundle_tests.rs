@@ -364,6 +364,31 @@ fn divergent_history_is_retained_as_a_failing_bundle() {
     assert_eq!(history.history.verdict, SafetyVerdict::Fail);
 }
 
+/// A participant that reports the boundary command twice fails only when the
+/// chain oracle proves a violation; an idempotent repeat stays conflicting.
+#[test]
+fn repeated_boundary_fails_only_with_a_proven_violation() {
+    let repeat = |state: &str| {
+        let mut fixture = Fixture::new();
+        let participant = fixture.profile.participants[2].clone();
+        let mut again = record(&fixture.profile, &fixture.plan, &participant, state);
+        let mut chain: ChainObservation =
+            serde_json::from_slice(again.projection.as_ref().unwrap()).unwrap();
+        chain.event_sequence = 2;
+        let bytes = serde_json::to_vec(&chain).unwrap();
+        again.source_sequence = 2;
+        again.projection_ref = projection_ref(&bytes);
+        again.projection = Some(bytes);
+        fixture.observations.push(again);
+        fixture.drains[2].last_sequence = 2;
+        fixture.build()
+    };
+    let (bundle, history) = repeat("changed").unwrap();
+    assert_eq!(bundle.verdict, SafetyVerdict::Fail);
+    assert_eq!(history.history.verdict, SafetyVerdict::Fail);
+    assert_eq!(repeat("state-1").unwrap_err().class, "conflicting");
+}
+
 #[test]
 fn tampered_retained_bundles_fail_verification() {
     let fixture = Fixture::new();

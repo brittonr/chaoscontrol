@@ -10,7 +10,9 @@ pub mod marker;
 pub mod oracle;
 pub mod receipt;
 pub mod status;
-pub use cohort::{assemble_cohort, CohortResult, Completeness, Drain};
+pub use cohort::{
+    assemble_cohort, CohortResult, Completeness, Drain, CONFLICTING_BOUNDARY_PROJECTIONS,
+};
 pub use marker::{MarkerBinding, MARKER_BINDING_SCHEMA};
 pub use oracle::{
     evaluate_oracle, OracleResult, OracleVerdict, ProtocolOracle, ORACLE_RESULT_SCHEMA,

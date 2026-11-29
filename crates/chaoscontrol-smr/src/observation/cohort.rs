@@ -4,6 +4,12 @@ use crate::{canonical_value_ref, validate_digest_ref, SmrResult};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Blocker for a participant that reported more than one projection at the
+/// logical boundary. For inline chain projections the consumer oracle can
+/// still prove a safety violation from such a cohort; see
+/// [`super::validate_guest_history`].
+pub const CONFLICTING_BOUNDARY_PROJECTIONS: &str = "conflicting boundary projections";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Drain {
@@ -132,10 +138,7 @@ fn account_sources(
                 "required boundary participant missing",
             );
         } else if selected.len() > 1 {
-            result.block(
-                Completeness::Conflicting,
-                "conflicting boundary projections",
-            );
+            result.block(Completeness::Conflicting, CONFLICTING_BOUNDARY_PROJECTIONS);
         }
         for (offset, sequence) in sequences.keys().enumerate() {
             if *sequence != offset as u64 + 1 {

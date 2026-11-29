@@ -172,7 +172,6 @@ fn complete_block_chain_and_request_validate() {
         &chain,
         BlockRequestHeader {
             operation: VIRTIO_BLK_T_OUT,
-            reserved: 0,
             sector: 0,
         },
         BlockDeviceProfile {
@@ -275,7 +274,6 @@ fn wrong_directions_shapes_and_lengths_are_typed() {
             &chain,
             BlockRequestHeader {
                 operation: VIRTIO_BLK_T_OUT,
-                reserved: 0,
                 sector: 0,
             },
             BlockDeviceProfile {
@@ -320,7 +318,6 @@ fn flush_requires_the_device_feature_and_carries_no_data_descriptor() {
         .expect("flush chain");
     let header = BlockRequestHeader {
         operation: VIRTIO_BLK_T_FLUSH,
-        reserved: 0,
         sector: 0,
     };
     let plan = plan_block_request(
@@ -372,7 +369,6 @@ fn flush_requires_the_device_feature_and_carries_no_data_descriptor() {
 fn flush_status_descriptor_must_be_a_writable_byte() {
     let header = BlockRequestHeader {
         operation: VIRTIO_BLK_T_FLUSH,
-        reserved: 0,
         sector: 0,
     };
     let profile = BlockDeviceProfile {

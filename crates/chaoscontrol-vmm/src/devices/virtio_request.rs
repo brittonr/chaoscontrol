@@ -11,10 +11,15 @@ pub const VIRTIO_BLK_T_OUT: u32 = 1;
 pub const VIRTIO_BLK_T_FLUSH: u32 = 4;
 pub const NET_HEADER_BYTES: u64 = 10;
 
+/// The device-read fields of a virtio-blk request header.
+///
+/// Header bytes 4..8 are `reserved` in virtio 1.x and `ioprio` in the legacy
+/// layout. Linux's virtio-blk driver still writes the request's I/O priority
+/// there (best-effort class by default), and the device has no priority
+/// semantics, so those bytes are ignored rather than modelled or rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockRequestHeader {
     pub operation: u32,
-    pub reserved: u32,
     pub sector: u64,
 }
 
@@ -123,11 +128,6 @@ pub fn plan_block_request(
     }
     if status.len < BLOCK_STATUS_BYTES {
         return Err(RequestViolation::StatusLength { actual: status.len });
-    }
-    if header.reserved != 0 {
-        return Err(RequestViolation::HeaderReserved {
-            value: header.reserved,
-        });
     }
     let operation = match header.operation {
         VIRTIO_BLK_T_IN => BlockOperation::Read,

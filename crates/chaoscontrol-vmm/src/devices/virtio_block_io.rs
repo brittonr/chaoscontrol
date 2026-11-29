@@ -6,7 +6,6 @@ use super::virtio_request::{BlockRequestHeader, BLOCK_HEADER_BYTES};
 use super::virtio_types::{RequestViolation, VirtioFailure};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
-const HEADER_RESERVED_OFFSET: u64 = 4;
 const HEADER_SECTOR_OFFSET: u64 = 8;
 
 pub(super) fn read_header(
@@ -27,7 +26,6 @@ pub(super) fn read_header(
     }
     Ok(BlockRequestHeader {
         operation: read_field(mem, header.addr)?,
-        reserved: read_field_at(mem, header.addr, HEADER_RESERVED_OFFSET)?,
         sector: read_field_at(mem, header.addr, HEADER_SECTOR_OFFSET)?,
     })
 }

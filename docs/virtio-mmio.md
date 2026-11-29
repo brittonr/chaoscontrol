@@ -118,7 +118,10 @@ u16 avail_event   // Optional (not implemented)
 - **Config space**: `u64 capacity` (in 512-byte sectors)
 - **Features**: `VIRTIO_BLK_F_SIZE_MAX`, `VIRTIO_BLK_F_SEG_MAX`
 - **Request format**:
-  1. Header buffer (device reads): `type` (u32), `_reserved` (u32), `sector` (u64)
+  1. Header buffer (device reads): `type` (u32), `reserved` (u32), `sector` (u64).
+     The device ignores `reserved`: Linux writes the request's I/O priority there
+     (the legacy `ioprio` field, best-effort class by default), so rejecting a
+     nonzero value would fail every Linux read and write.
   2. Data buffers: read or write depending on request type
   3. Status buffer (device writes): `u8` status code (0=OK, 1=IOERR)
 

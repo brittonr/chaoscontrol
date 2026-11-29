@@ -88,7 +88,6 @@ fn generated_guest_inputs_never_panic_or_escape_limits() {
                     assert!(chain.aggregate_length() <= limits.max_aggregate_bytes);
                     let header = BlockRequestHeader {
                         operation: corpus.next_u32(),
-                        reserved: corpus.next_u32(),
                         sector: corpus.next(),
                     };
                     let _ = plan_block_request(

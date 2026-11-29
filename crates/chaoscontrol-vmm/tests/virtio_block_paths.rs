@@ -6,7 +6,7 @@ use chaoscontrol_vmm::devices::virtio_buffer::RejectingBufferAllocator;
 use chaoscontrol_vmm::devices::virtio_chain::{VirtqDesc, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
 use chaoscontrol_vmm::devices::virtio_mmio::{VirtioBackend, VirtioMmioDevice, VIRTIO_MMIO_CONFIG};
 use chaoscontrol_vmm::devices::virtio_request::{
-    BLOCK_HEADER_BYTES, BLOCK_SECTOR_BYTES, VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_OUT,
+    BLOCK_HEADER_BYTES, BLOCK_SECTOR_BYTES, VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
 };
 use chaoscontrol_vmm::devices::virtio_types::{
     LastRequestLiveOutcome, ResourceViolation, UsedWriteFailurePoint, VirtioFailure,
@@ -28,6 +28,13 @@ const WIDE_CONFIG_BYTES: usize = 12;
 const CONFIG_CROSS_BOUNDARY_OFFSET: u64 = 7;
 const INITIAL_CONFIG_BYTE: u8 = 0xA5;
 const FLUSH_FEATURE: u64 = 1 << 9;
+/// Linux's virtio-blk driver writes the request's I/O priority into header
+/// bytes 4..8 (the legacy `ioprio` field). Its default is the best-effort
+/// class (2) at level 4: `IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, 4)`.
+const LINUX_DEFAULT_IOPRIO: u32 = (2 << 13) | 4;
+/// ext4 reads its superblock at byte 1024, the first request after mount.
+const SUPERBLOCK_SECTOR: u64 = 2;
+const IMAGE_BYTE: u8 = 0x5A;
 
 fn block_device(block: VirtioBlock) -> VirtioMmioDevice {
     VirtioMmioDevice::new(DEVICE_BASE, DEVICE_IRQ, Box::new(block))
@@ -111,6 +118,49 @@ fn flush_request(mem: &GuestMemoryMmap) {
     publish_head(mem, 0, FIRST_AVAILABLE_INDEX);
 }
 
+fn read_request(mem: &GuestMemoryMmap, ioprio: u32, sector: u64) {
+    mem.write_obj(VIRTIO_BLK_T_IN, GuestAddress(HEADER_ADDRESS))
+        .expect("operation");
+    mem.write_obj(
+        ioprio,
+        GuestAddress(HEADER_ADDRESS + HEADER_RESERVED_OFFSET),
+    )
+    .expect("ioprio");
+    mem.write_obj(sector, GuestAddress(HEADER_ADDRESS + HEADER_SECTOR_OFFSET))
+        .expect("sector");
+    write_descriptor(
+        mem,
+        0,
+        VirtqDesc {
+            addr: HEADER_ADDRESS,
+            len: BLOCK_HEADER_BYTES,
+            flags: VIRTQ_DESC_F_NEXT,
+            next: 1,
+        },
+    );
+    write_descriptor(
+        mem,
+        1,
+        VirtqDesc {
+            addr: DATA_ADDRESS,
+            len: TRANSFER_BYTES_U32,
+            flags: VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT,
+            next: 2,
+        },
+    );
+    write_descriptor(
+        mem,
+        2,
+        VirtqDesc {
+            addr: STATUS_ADDRESS,
+            len: 1,
+            flags: VIRTQ_DESC_F_WRITE,
+            next: 0,
+        },
+    );
+    publish_head(mem, 0, FIRST_AVAILABLE_INDEX);
+}
+
 fn block_backend(device: &VirtioMmioDevice) -> &VirtioBlock {
     device
         .backend()
@@ -140,6 +190,36 @@ fn block_config_reads_zero_bytes_past_capacity() {
         &mut crossing,
     );
     assert_eq!(crossing, [0; CAPACITY_FIELD_BYTES]);
+}
+
+// Regression: the device rejected every Linux request with IOERR because the
+// driver's nonzero `ioprio` failed a reserved-must-be-zero check, so no guest
+// could read its data disk (`EXT4-fs (vda): unable to read superblock`).
+#[test]
+fn linux_ioprio_header_reads_image_superblock_sector() {
+    let mem = memory();
+    let mut image = vec![0u8; DISK_BYTES];
+    let start = usize::try_from(SUPERBLOCK_SECTOR * BLOCK_SECTOR_BYTES).expect("offset");
+    image[start..start + TRANSFER_BYTES].fill(IMAGE_BYTE);
+    let mut device = block_device(VirtioBlock::new(DeterministicBlock::from_image(image)));
+    configure(&mut device, &mem);
+    read_request(&mem, LINUX_DEFAULT_IOPRIO, SUPERBLOCK_SECTOR);
+
+    assert!(notify(&mut device, &mem, 0));
+    assert_eq!(
+        mem.read_obj::<u8>(GuestAddress(STATUS_ADDRESS))
+            .expect("status"),
+        STATUS_OK
+    );
+    let mut guest_data = [0u8; TRANSFER_BYTES];
+    mem.read_slice(&mut guest_data, GuestAddress(DATA_ADDRESS))
+        .expect("guest data");
+    assert_eq!(guest_data, [IMAGE_BYTE; TRANSFER_BYTES]);
+    assert_eq!(block_backend(&device).disk().stats().reads, 1);
+    assert!(matches!(
+        device.live_state().queues[0].last_request_outcome,
+        Some(LastRequestLiveOutcome::Completed { .. })
+    ));
 }
 
 #[test]

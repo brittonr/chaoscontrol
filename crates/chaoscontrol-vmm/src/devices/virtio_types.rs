@@ -93,7 +93,6 @@ pub enum RequestViolation {
     DescriptorShape,
     HeaderDirection,
     HeaderLength { actual: u32 },
-    HeaderReserved { value: u32 },
     StatusDirection,
     StatusLength { actual: u32 },
     DataDirection,

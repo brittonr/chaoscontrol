@@ -1291,16 +1291,21 @@ enum Commands {
         json: bool,
     },
 
-    /// Pack a statically linked x86_64 ELF guest binary into a deterministic
-    /// uncompressed `newc` CPIO initramfs image.
+    /// Pack an x86_64 ELF guest binary into a deterministic uncompressed
+    /// `newc` CPIO initramfs image (static by default; opt-in `--bundle-shared-libs`
+    /// for dynamically linked NixOS/glibc guest binaries).
     PackInitrd {
-        /// Path to the statically linked x86_64 ELF guest binary.
+        /// Path to the x86_64 ELF guest binary.
         #[arg(long)]
         guest_bin: String,
 
         /// Destination path for the packed initrd image.
         #[arg(short, long)]
         output: String,
+
+        /// Bundle `ldd`-resolved runtime shared libraries for dynamically linked guest binaries.
+        #[arg(long)]
+        bundle_shared_libs: bool,
 
         /// Emit a machine-readable JSON receipt (`chaoscontrol.initrd-pack.v1`) on stdout.
         #[arg(long)]
@@ -1804,8 +1809,9 @@ fn main() {
         Commands::PackInitrd {
             guest_bin,
             output,
+            bundle_shared_libs,
             json,
-        } => cmd_pack_initrd(guest_bin, output, json),
+        } => cmd_pack_initrd(guest_bin, output, bundle_shared_libs, json),
         Commands::Resume {
             corpus,
             kernel,
@@ -3773,10 +3779,11 @@ fn persist_run_summary(output: &str, run_summary_json: &str) -> Result<(), Strin
     write_atomic_replacing(&path, run_summary_json.as_bytes())
 }
 
-fn cmd_pack_initrd(guest_bin: String, output: String, json: bool) {
-    let receipt = match chaoscontrol_explore::initrd::pack_initrd(
+fn cmd_pack_initrd(guest_bin: String, output: String, bundle_shared_libs: bool, json: bool) {
+    let receipt = match chaoscontrol_explore::initrd::pack_initrd_with_options(
         Path::new(&guest_bin),
         Path::new(&output),
+        bundle_shared_libs,
     ) {
         Ok(receipt) => receipt,
         Err(error) => {
@@ -6294,6 +6301,7 @@ mod tests {
             "guest.elf",
             "--output",
             "initrd.cpio",
+            "--bundle-shared-libs",
             "--json",
         ])
         .expect("pack-initrd parses")
@@ -6302,10 +6310,12 @@ mod tests {
             Commands::PackInitrd {
                 guest_bin,
                 output,
+                bundle_shared_libs,
                 json,
             } => {
                 assert_eq!(guest_bin, "guest.elf");
                 assert_eq!(output, "initrd.cpio");
+                assert!(bundle_shared_libs);
                 assert!(json);
             }
             _ => panic!("expected pack-initrd"),

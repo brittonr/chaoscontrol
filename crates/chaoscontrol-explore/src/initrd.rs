@@ -7,17 +7,23 @@
 //! runs on the same static x86_64 ELF produce byte-identical archives.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 
 /// Stable schema identifier for [`InitrdPackReceipt`].
 pub const INITRD_PACK_SCHEMA: &str = "chaoscontrol.initrd-pack.v1";
 
 /// Maximum accepted guest binary size (128 MiB).
 pub const MAX_GUEST_BIN_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum number of shared libraries bundled via `--bundle-shared-libs`.
+pub const MAX_BUNDLED_SHARED_LIBS: usize = 128;
+/// Maximum total bytes across all bundled shared libraries (256 MiB).
+pub const MAX_BUNDLED_SHARED_LIBS_BYTES: usize = 256 * 1024 * 1024;
 
 /// Sorted base directories emitted into every packed initramfs image.
 pub const INITRD_DIRECTORIES: [&str; 6] = [
@@ -62,6 +68,13 @@ pub struct InitrdPackReceipt {
 /// malformed or truncated program header tables, and any dynamically linked
 /// binary carrying a `PT_INTERP` program header.
 pub fn validate_static_x86_64_elf(bytes: &[u8]) -> Result<(), String> {
+    let _ = validate_x86_64_elf(bytes, false)?;
+    Ok(())
+}
+
+/// Validate a bounded 64-bit little-endian x86_64 ELF64 binary, returning
+/// `Ok(true)` if the binary contains a `PT_INTERP` dynamic linker header.
+pub fn validate_x86_64_elf(bytes: &[u8], allow_dynamic: bool) -> Result<bool, String> {
     if bytes.is_empty() {
         return Err("guest binary is empty".to_string());
     }
@@ -138,6 +151,7 @@ pub fn validate_static_x86_64_elf(bytes: &[u8]) -> Result<(), String> {
         ));
     }
 
+    let mut has_pt_interp = false;
     for index in 0..phnum {
         let entry_offset = phoff + index * phentsize;
         let p_type = u32::from_le_bytes([
@@ -147,16 +161,19 @@ pub fn validate_static_x86_64_elf(bytes: &[u8]) -> Result<(), String> {
             bytes[entry_offset + 3],
         ]);
         if p_type == PT_INTERP {
-            return Err(
-                "guest binary contains a PT_INTERP program header (dynamically linked); \
-                 ChaosControl guest binaries must be statically linked (for example, built \
-                 for target x86_64-unknown-linux-musl)"
-                    .to_string(),
-            );
+            has_pt_interp = true;
+            if !allow_dynamic {
+                return Err(
+                    "guest binary contains a PT_INTERP program header (dynamically linked); \
+                     pass --bundle-shared-libs to bundle runtime shared libraries, or build a \
+                     statically linked binary (for example, x86_64-unknown-linux-musl)"
+                        .to_string(),
+                );
+            }
         }
     }
 
-    Ok(())
+    Ok(has_pt_interp)
 }
 
 fn pad_to_4(buf: &mut Vec<u8>) {
@@ -208,22 +225,174 @@ fn push_newc_entry(
 /// Build a deterministic uncompressed `newc` CPIO initramfs image containing the
 /// base directories and `/init` populated with `guest_elf`.
 pub fn build_deterministic_initrd_cpio(guest_elf: &[u8]) -> Result<Vec<u8>, String> {
-    validate_static_x86_64_elf(guest_elf)?;
+    let (archive, _entries) = build_deterministic_initrd_cpio_with_files(guest_elf, &[], false)?;
+    Ok(archive)
+}
 
-    let mut archive = Vec::with_capacity(guest_elf.len().saturating_add(4096));
+/// Build a deterministic uncompressed `newc` CPIO initramfs image containing the
+/// base directories, sorted ancestor directories for `extra_files`, `/init`,
+/// and every extra file sorted by relative path.
+pub fn build_deterministic_initrd_cpio_with_files(
+    guest_elf: &[u8],
+    extra_files: &[(&str, &[u8])],
+    allow_dynamic: bool,
+) -> Result<(Vec<u8>, Vec<String>), String> {
+    let _ = validate_x86_64_elf(guest_elf, allow_dynamic)?;
+
+    let mut dirs: BTreeSet<String> = INITRD_DIRECTORIES.iter().map(|d| (*d).to_string()).collect();
+    let mut normalized_files: Vec<(String, &[u8])> = Vec::with_capacity(extra_files.len());
+    let mut seen_files: BTreeSet<String> = BTreeSet::new();
+
+    for (raw_rel, data) in extra_files {
+        let rel = normalize_relative_cpio_path(raw_rel)?;
+        if rel == "init" {
+            return Err("bundled shared library path collides with /init".to_string());
+        }
+        if !seen_files.insert(rel.clone()) {
+            return Err(format!("duplicate initrd file entry: {rel}"));
+        }
+        let mut prefix = String::new();
+        let parts: Vec<&str> = rel.split('/').collect();
+        if parts.len() > 1 {
+            for part in &parts[..parts.len() - 1] {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(part);
+                dirs.insert(prefix.clone());
+            }
+        }
+        normalized_files.push((rel, *data));
+    }
+    normalized_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let extra_bytes: usize = normalized_files.iter().map(|(_, d)| d.len()).sum();
+    let mut archive = Vec::with_capacity(
+        guest_elf
+            .len()
+            .saturating_add(extra_bytes)
+            .saturating_add(4096),
+    );
+    let mut entries = Vec::with_capacity(dirs.len() + 1 + normalized_files.len());
     let mut next_ino: u32 = 1;
 
-    for dir in INITRD_DIRECTORIES {
+    for dir in &dirs {
         push_newc_entry(&mut archive, next_ino, MODE_DIR_0755, 2, dir, &[])?;
+        entries.push(dir.clone());
         next_ino = next_ino
             .checked_add(1)
             .ok_or_else(|| "CPIO inode counter overflow".to_string())?;
     }
 
     push_newc_entry(&mut archive, next_ino, MODE_REG_0755, 1, "init", guest_elf)?;
+    entries.push("init".to_string());
+    next_ino = next_ino
+        .checked_add(1)
+        .ok_or_else(|| "CPIO inode counter overflow".to_string())?;
+
+    for (rel, data) in &normalized_files {
+        push_newc_entry(&mut archive, next_ino, MODE_REG_0755, 1, rel, data)?;
+        entries.push(rel.clone());
+        next_ino = next_ino
+            .checked_add(1)
+            .ok_or_else(|| "CPIO inode counter overflow".to_string())?;
+    }
+
     push_newc_entry(&mut archive, 0, 0, 1, CPIO_TRAILER, &[])?;
 
-    Ok(archive)
+    Ok((archive, entries))
+}
+
+fn normalize_relative_cpio_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim_start_matches('/');
+    if trimmed.is_empty() {
+        return Err("initrd file entry path must not be empty".to_string());
+    }
+    let mut parts = Vec::new();
+    for component in Path::new(trimmed).components() {
+        match component {
+            Component::Normal(seg) => {
+                let s = seg
+                    .to_str()
+                    .ok_or_else(|| format!("non-UTF-8 initrd path: {raw}"))?;
+                parts.push(s);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("unsafe initrd entry path: {raw}"));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(format!("invalid initrd entry path: {raw}"));
+    }
+    Ok(parts.join("/"))
+}
+
+/// Parse `ldd` output into sorted absolute shared-library paths.
+pub fn parse_ldd_library_paths(stdout: &str) -> Vec<PathBuf> {
+    let mut paths = BTreeSet::new();
+    for line in stdout.lines() {
+        for token in line.split_whitespace() {
+            if token.starts_with('/') && !token.contains('\0') {
+                paths.insert(PathBuf::from(token));
+            }
+        }
+    }
+    paths.into_iter().collect()
+}
+
+fn resolve_shared_libraries(guest_bin: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let output = Command::new("ldd")
+        .arg(guest_bin)
+        .output()
+        .map_err(|error| format!("failed to run ldd on {}: {error}", guest_bin.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "ldd failed on {}: {}",
+            guest_bin.display(),
+            stderr.trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let paths = parse_ldd_library_paths(&stdout);
+    if paths.len() > MAX_BUNDLED_SHARED_LIBS {
+        return Err(format!(
+            "guest binary requires {} shared libraries (exceeds cap {})",
+            paths.len(),
+            MAX_BUNDLED_SHARED_LIBS
+        ));
+    }
+
+    let mut total_bytes: usize = 0;
+    let mut bundled = Vec::with_capacity(paths.len());
+    for lib_path in paths {
+        if !lib_path.exists() {
+            return Err(format!(
+                "resolved shared library does not exist: {}",
+                lib_path.display()
+            ));
+        }
+        let rel = normalize_relative_cpio_path(&lib_path.to_string_lossy())?;
+        let data = fs::read(&lib_path).map_err(|error| {
+            format!(
+                "cannot read shared library {}: {error}",
+                lib_path.display()
+            )
+        })?;
+        total_bytes = total_bytes
+            .checked_add(data.len())
+            .ok_or_else(|| "bundled shared libraries total size overflow".to_string())?;
+        if total_bytes > MAX_BUNDLED_SHARED_LIBS_BYTES {
+            return Err(format!(
+                "bundled shared libraries exceed maximum allowed {} bytes",
+                MAX_BUNDLED_SHARED_LIBS_BYTES
+            ));
+        }
+        bundled.push((rel, data));
+    }
+    Ok(bundled)
 }
 
 fn read_regular_guest_binary(path: &Path) -> Result<Vec<u8>, String> {
@@ -361,19 +530,36 @@ fn write_initrd_atomic(output: &Path, bytes: &[u8]) -> Result<(), String> {
 /// Validate `guest_bin`, pack it into a deterministic `newc` CPIO initramfs
 /// archive at `output`, and return a structured [`InitrdPackReceipt`].
 pub fn pack_initrd(guest_bin: &Path, output: &Path) -> Result<InitrdPackReceipt, String> {
+    pack_initrd_with_options(guest_bin, output, false)
+}
+
+/// Validate `guest_bin`, optionally bundling `ldd`-resolved runtime shared
+/// libraries when `bundle_shared_libs` is true, pack it into a deterministic
+/// `newc` CPIO initramfs archive at `output`, and return a structured
+/// [`InitrdPackReceipt`].
+pub fn pack_initrd_with_options(
+    guest_bin: &Path,
+    output: &Path,
+    bundle_shared_libs: bool,
+) -> Result<InitrdPackReceipt, String> {
     ensure_output_not_symlink_or_dir(output)?;
     let guest_bytes = read_regular_guest_binary(guest_bin)?;
-    let initrd_bytes = build_deterministic_initrd_cpio(&guest_bytes)?;
+    let has_pt_interp = validate_x86_64_elf(&guest_bytes, bundle_shared_libs)?;
+    let bundled_libs = if bundle_shared_libs && has_pt_interp {
+        resolve_shared_libraries(guest_bin)?
+    } else {
+        Vec::new()
+    };
+    let extra_refs: Vec<(&str, &[u8])> = bundled_libs
+        .iter()
+        .map(|(rel, bytes)| (rel.as_str(), bytes.as_slice()))
+        .collect();
+    let (initrd_bytes, entries) =
+        build_deterministic_initrd_cpio_with_files(&guest_bytes, &extra_refs, bundle_shared_libs)?;
     write_initrd_atomic(output, &initrd_bytes)?;
 
     let guest_bin_blake3 = format!("b3:{}", blake3::hash(&guest_bytes).to_hex());
     let initrd_blake3 = format!("b3:{}", blake3::hash(&initrd_bytes).to_hex());
-
-    let mut entries: Vec<String> = INITRD_DIRECTORIES
-        .iter()
-        .map(|dir| (*dir).to_string())
-        .collect();
-    entries.push("init".to_string());
 
     Ok(InitrdPackReceipt {
         schema: INITRD_PACK_SCHEMA.to_string(),
@@ -630,6 +816,66 @@ mod tests {
         assert_eq!(
             fs::read(&sentinel).expect("read sentinel"),
             b"do-not-overwrite"
+        );
+    }
+
+    #[test]
+    fn bundle_shared_libs_packs_dynamic_elf_deterministically_with_ancestor_dirs() {
+        let dynamic_elf = synthetic_elf64(&[1, PT_INTERP]);
+        assert!(build_deterministic_initrd_cpio(&dynamic_elf).is_err());
+
+        let lib_a = b"fake-ld-linux-x86-64.so.2";
+        let lib_b = b"fake-libc.so.6";
+        let (first, entries_a) = build_deterministic_initrd_cpio_with_files(
+            &dynamic_elf,
+            &[
+                ("/nix/store/abc-glibc/lib/libc.so.6", lib_b.as_slice()),
+                (
+                    "/nix/store/abc-glibc/lib/ld-linux-x86-64.so.2",
+                    lib_a.as_slice(),
+                ),
+            ],
+            true,
+        )
+        .expect("dynamic initrd builds");
+        let (second, entries_b) = build_deterministic_initrd_cpio_with_files(
+            &dynamic_elf,
+            &[
+                (
+                    "/nix/store/abc-glibc/lib/ld-linux-x86-64.so.2",
+                    lib_a.as_slice(),
+                ),
+                ("/nix/store/abc-glibc/lib/libc.so.6", lib_b.as_slice()),
+            ],
+            true,
+        )
+        .expect("second dynamic initrd builds");
+
+        assert_eq!(first, second, "input ordering must not affect output bytes");
+        assert_eq!(entries_a, entries_b);
+        assert!(entries_a.contains(&"nix".to_string()));
+        assert!(entries_a.contains(&"nix/store".to_string()));
+        assert!(entries_a.contains(&"nix/store/abc-glibc".to_string()));
+        assert!(entries_a.contains(&"nix/store/abc-glibc/lib".to_string()));
+        assert!(entries_a.contains(&"nix/store/abc-glibc/lib/libc.so.6".to_string()));
+        assert!(entries_a.contains(&"init".to_string()));
+
+        let parsed = parse_newc_cpio(&first);
+        let libc_entry = parsed
+            .iter()
+            .find(|e| e.name == "nix/store/abc-glibc/lib/libc.so.6")
+            .expect("libc entry present");
+        assert_eq!(libc_entry.data, lib_b);
+        assert_eq!(libc_entry.mtime, 0);
+
+        let ldd_sample = "\tlinux-vdso.so.1 (0x00007fff)\n\tlibc.so.6 => /nix/store/abc-glibc/lib/libc.so.6 (0x00007f00)\n\t/nix/store/abc-glibc/lib64/ld-linux-x86-64.so.2 (0x00007f01)\n";
+        let resolved = parse_ldd_library_paths(ldd_sample);
+        assert_eq!(
+            resolved,
+            vec![
+                PathBuf::from("/nix/store/abc-glibc/lib/libc.so.6"),
+                PathBuf::from("/nix/store/abc-glibc/lib64/ld-linux-x86-64.so.2"),
+            ]
         );
     }
 }

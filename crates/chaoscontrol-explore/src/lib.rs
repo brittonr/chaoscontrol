@@ -95,6 +95,7 @@ pub mod explorer;
 pub mod findings;
 pub mod frontier;
 pub mod frontier_timeline;
+pub mod initrd;
 pub mod input_tree;
 pub mod investigation;
 pub mod marker_branching;
@@ -112,6 +113,7 @@ pub mod repeatability;
 pub mod repeatability_gate;
 pub mod replay_verdict;
 pub mod report;
+pub mod run_summary;
 #[cfg(feature = "dashboard")]
 pub mod server;
 pub mod signal;

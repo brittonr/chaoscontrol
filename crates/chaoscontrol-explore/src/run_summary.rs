@@ -1,0 +1,357 @@
+//! Machine-readable exploration run summary (`chaoscontrol.run-summary.v1`).
+//!
+//! Produced by `chaoscontrol-explore run` for structured downstream consumers
+//! such as Lattice DAGs and CI gates. Pure data projection with explicit
+//! bounded non-claims.
+
+use chaoscontrol_protocol::admission::CatalogValidationStatus;
+use serde::{Deserialize, Serialize};
+
+use crate::explorer::{ExplorationMode, ExplorationReport, ExplorerConfig};
+
+/// Stable schema identifier for [`RunSummaryV1`].
+pub const RUN_SUMMARY_SCHEMA: &str = "chaoscontrol.run-summary.v1";
+
+/// Explicit bounded non-claims carried by every [`RunSummaryV1`].
+pub const RUN_SUMMARY_NON_CLAIMS: [&str; 3] = [
+    "Bounded exploration does not prove the absence of bugs outside the explored schedules and fault budgets.",
+    "This campaign run summary is not a standalone snapshot-backed replay proof.",
+    "Exploration success does not prove production readiness or release eligibility.",
+];
+
+/// Terminal outcome classification of an exploration run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunOutcome {
+    /// Exploration completed with zero bug findings and satisfied the assertion exercise floor.
+    Clean,
+    /// Exploration discovered one or more assertion failures (bugs).
+    BugsFound,
+    /// One or more guest/category groups fell below `--min-assertion-exercise`.
+    AssertionFloorFailed,
+}
+
+impl RunOutcome {
+    /// CLI exit status corresponding to this run outcome.
+    #[must_use]
+    pub const fn exit_code(self) -> i32 {
+        match self {
+            Self::Clean => 0,
+            Self::BugsFound => 1,
+            Self::AssertionFloorFailed => 3,
+        }
+    }
+}
+
+/// Structured, machine-readable summary of a single `chaoscontrol-explore run`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunSummaryV1 {
+    pub schema: String,
+    pub outcome: RunOutcome,
+    pub exit_code: i32,
+    pub seed: u64,
+    pub num_vms: usize,
+    pub rounds_completed: u64,
+    pub total_branches: u64,
+    pub total_edges: usize,
+    pub bugs_found: usize,
+    pub distinct_failing_assertions: usize,
+    pub liveness_gaps_count: usize,
+    pub assertion_catalog_status: String,
+    pub collision_safe_assertion_evidence: bool,
+    pub assertions_total: usize,
+    pub assertions_passed: usize,
+    pub assertions_failed: usize,
+    pub assertions_unexercised: usize,
+    pub min_assertion_exercise: usize,
+    pub assertion_floor_failures: usize,
+    pub frontier_policy: String,
+    pub random_faults: bool,
+    pub exploration_mode: String,
+    pub kernel_blake3: String,
+    pub initrd_blake3: Option<String>,
+    pub non_claims: Vec<String>,
+}
+
+fn catalog_status_str(status: CatalogValidationStatus) -> &'static str {
+    match status {
+        CatalogValidationStatus::Pending => "pending",
+        CatalogValidationStatus::Accepted => "accepted",
+        CatalogValidationStatus::LegacyAmbiguous => "legacy_ambiguous",
+        CatalogValidationStatus::FatalConflict => "fatal_conflict",
+    }
+}
+
+fn exploration_mode_str(mode: ExplorationMode) -> &'static str {
+    match mode {
+        ExplorationMode::FaultSchedule => "fault-schedule",
+        ExplorationMode::InputTree => "input-tree",
+        ExplorationMode::Hybrid => "hybrid",
+    }
+}
+
+impl RunSummaryV1 {
+    /// Build a [`RunSummaryV1`] from a completed [`ExplorationReport`] and its
+    /// configuration and precomputed floor-failure count / artifact digests.
+    #[must_use]
+    pub fn from_exploration(
+        report: &ExplorationReport,
+        config: &ExplorerConfig,
+        min_assertion_exercise: usize,
+        assertion_floor_failures: usize,
+        kernel_blake3: String,
+        initrd_blake3: Option<String>,
+    ) -> Self {
+        let outcome = if assertion_floor_failures > 0 {
+            RunOutcome::AssertionFloorFailed
+        } else if !report.bugs.is_empty() {
+            RunOutcome::BugsFound
+        } else {
+            RunOutcome::Clean
+        };
+
+        Self {
+            schema: RUN_SUMMARY_SCHEMA.to_string(),
+            outcome,
+            exit_code: outcome.exit_code(),
+            seed: config.seed,
+            num_vms: config.num_vms,
+            rounds_completed: report.rounds,
+            total_branches: report.total_branches,
+            total_edges: report.total_edges,
+            bugs_found: report.bugs.len(),
+            distinct_failing_assertions: report.distinct_failing_assertions,
+            liveness_gaps_count: report.campaign_liveness_gaps.len(),
+            assertion_catalog_status: catalog_status_str(report.assertion_catalog_status)
+                .to_string(),
+            collision_safe_assertion_evidence: report.collision_safe_assertion_evidence,
+            assertions_total: report.assertion_stats.catalog_size,
+            assertions_passed: report.assertion_stats.passed,
+            assertions_failed: report.assertion_stats.failed,
+            assertions_unexercised: report.assertion_stats.unexercised,
+            min_assertion_exercise,
+            assertion_floor_failures,
+            frontier_policy: report.frontier_policy.as_str().to_string(),
+            random_faults: config.random_faults,
+            exploration_mode: exploration_mode_str(config.exploration_mode).to_string(),
+            kernel_blake3,
+            initrd_blake3,
+            non_claims: RUN_SUMMARY_NON_CLAIMS
+                .iter()
+                .map(|claim| (*claim).to_string())
+                .collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::corpus::BugReport;
+    use crate::coverage::CoverageStats;
+    use crate::explorer::{AssertionStats, FrontierPolicy};
+    use chaoscontrol_fault::schedule::FaultSchedule;
+
+    fn sample_config() -> ExplorerConfig {
+        ExplorerConfig {
+            num_vms: 2,
+            seed: 42,
+            exploration_mode: ExplorationMode::Hybrid,
+            frontier_policy: FrontierPolicy::Campaign,
+            random_faults: true,
+            ..ExplorerConfig::default()
+        }
+    }
+
+    fn sample_report() -> ExplorationReport {
+        ExplorationReport {
+            rounds: 5,
+            total_branches: 40,
+            failed_branches: 0,
+            total_edges: 128,
+            bugs: Vec::new(),
+            corpus_size: 4,
+            coverage_stats: CoverageStats {
+                total_edges: 128,
+                total_runs: 40,
+                edges_per_run_avg: 3.2,
+            },
+            network_stats: Default::default(),
+            assertion_stats: AssertionStats {
+                catalog_size: 10,
+                passed: 8,
+                failed: 0,
+                unexercised: 2,
+            },
+            assertion_details: Vec::new(),
+            guidance: Vec::new(),
+            assertion_catalog_status: CatalogValidationStatus::Accepted,
+            collision_safe_assertion_evidence: true,
+            assertion_identity_conflicts: Vec::new(),
+            campaign_liveness_gaps: Vec::new(),
+            distinct_failing_assertions: 0,
+            round_history: Vec::new(),
+            wall_clock_seconds: 1.5,
+            branches_per_second: 26.6,
+            edges_per_second: 85.3,
+            scenario_config: None,
+            scenario_summary: None,
+            frontier_policy: FrontierPolicy::Campaign,
+            release_eligible: true,
+            stop: None,
+        }
+    }
+
+    fn sample_bug(id: u64) -> BugReport {
+        BugReport {
+            bug_id: id,
+            assertion_id: 7,
+            assertion_identity: crate::test_support::assertion_identity(7),
+            fallback_scope: None,
+            process_instances: Default::default(),
+            marker_context: None,
+            assertion_location: "invariant holds".to_string(),
+            schedule: FaultSchedule::new(),
+            snapshot: None,
+            tick: 500,
+            replay_parent_depth: 0,
+            replay_parent_snapshot_ref: None,
+            dedup_key: 1,
+            schedule_variant: None,
+            scenario_config: None,
+            scenario_summary: None,
+            random_faults: true,
+        }
+    }
+
+    #[test]
+    fn clean_outcome_round_trips_and_carries_non_claims() {
+        let config = sample_config();
+        let report = sample_report();
+        let kernel_digest = format!("b3:{}", "a".repeat(64));
+        let initrd_digest = Some(format!("b3:{}", "b".repeat(64)));
+
+        let summary = RunSummaryV1::from_exploration(
+            &report,
+            &config,
+            3,
+            0,
+            kernel_digest.clone(),
+            initrd_digest.clone(),
+        );
+
+        assert_eq!(summary.schema, RUN_SUMMARY_SCHEMA);
+        assert_eq!(summary.outcome, RunOutcome::Clean);
+        assert_eq!(summary.exit_code, 0);
+        assert_eq!(summary.seed, 42);
+        assert_eq!(summary.num_vms, 2);
+        assert_eq!(summary.rounds_completed, 5);
+        assert_eq!(summary.total_branches, 40);
+        assert_eq!(summary.total_edges, 128);
+        assert_eq!(summary.bugs_found, 0);
+        assert_eq!(summary.distinct_failing_assertions, 0);
+        assert_eq!(summary.liveness_gaps_count, 0);
+        assert_eq!(summary.assertion_catalog_status, "accepted");
+        assert!(summary.collision_safe_assertion_evidence);
+        assert_eq!(summary.assertions_total, 10);
+        assert_eq!(summary.assertions_passed, 8);
+        assert_eq!(summary.assertions_failed, 0);
+        assert_eq!(summary.assertions_unexercised, 2);
+        assert_eq!(summary.min_assertion_exercise, 3);
+        assert_eq!(summary.assertion_floor_failures, 0);
+        assert_eq!(summary.frontier_policy, "campaign");
+        assert!(summary.random_faults);
+        assert_eq!(summary.exploration_mode, "hybrid");
+        assert_eq!(summary.kernel_blake3, kernel_digest);
+        assert_eq!(summary.initrd_blake3, initrd_digest);
+        assert_eq!(summary.non_claims.len(), 3);
+
+        let json = serde_json::to_string_pretty(&summary).expect("serialize summary");
+        let parsed: RunSummaryV1 = serde_json::from_str(&json).expect("deserialize summary");
+        assert_eq!(parsed, summary);
+
+        let value: serde_json::Value = serde_json::from_str(&json).expect("parse json value");
+        assert_eq!(value["outcome"], "clean");
+        assert_eq!(value["exit_code"], 0);
+    }
+
+    #[test]
+    fn bugs_found_outcome_sets_exit_code_1() {
+        let config = sample_config();
+        let mut report = sample_report();
+        report.bugs.push(sample_bug(0));
+        report.distinct_failing_assertions = 1;
+        report.assertion_stats.failed = 1;
+        report.assertion_catalog_status = CatalogValidationStatus::LegacyAmbiguous;
+        report.collision_safe_assertion_evidence = false;
+
+        let summary = RunSummaryV1::from_exploration(
+            &report,
+            &config,
+            0,
+            0,
+            format!("b3:{}", "c".repeat(64)),
+            None,
+        );
+
+        assert_eq!(summary.outcome, RunOutcome::BugsFound);
+        assert_eq!(summary.exit_code, 1);
+        assert_eq!(summary.bugs_found, 1);
+        assert_eq!(summary.distinct_failing_assertions, 1);
+        assert_eq!(summary.assertion_catalog_status, "legacy_ambiguous");
+        assert!(!summary.collision_safe_assertion_evidence);
+        assert_eq!(summary.initrd_blake3, None);
+
+        let json = serde_json::to_string(&summary).expect("serialize");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("parse");
+        assert_eq!(value["outcome"], "bugs_found");
+    }
+
+    #[test]
+    fn assertion_floor_failure_takes_precedence_with_exit_code_3() {
+        let config = sample_config();
+        let mut report = sample_report();
+        report.bugs.push(sample_bug(0));
+        report.assertion_catalog_status = CatalogValidationStatus::FatalConflict;
+
+        let summary = RunSummaryV1::from_exploration(
+            &report,
+            &config,
+            5,
+            2,
+            format!("b3:{}", "d".repeat(64)),
+            None,
+        );
+
+        assert_eq!(summary.outcome, RunOutcome::AssertionFloorFailed);
+        assert_eq!(summary.exit_code, 3);
+        assert_eq!(summary.min_assertion_exercise, 5);
+        assert_eq!(summary.assertion_floor_failures, 2);
+        assert_eq!(summary.assertion_catalog_status, "fatal_conflict");
+
+        let json = serde_json::to_string(&summary).expect("serialize");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("parse");
+        assert_eq!(value["outcome"], "assertion_floor_failed");
+        assert_eq!(value["exit_code"], 3);
+    }
+
+    #[test]
+    fn unknown_fields_are_rejected_on_deserialize() {
+        let summary = RunSummaryV1::from_exploration(
+            &sample_report(),
+            &sample_config(),
+            0,
+            0,
+            format!("b3:{}", "e".repeat(64)),
+            None,
+        );
+        let mut value = serde_json::to_value(&summary).expect("to_value");
+        value
+            .as_object_mut()
+            .expect("object")
+            .insert("unexpected".to_string(), serde_json::json!(true));
+        let err = serde_json::from_value::<RunSummaryV1>(value);
+        assert!(err.is_err());
+    }
+}

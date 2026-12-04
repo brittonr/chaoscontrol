@@ -403,3 +403,152 @@ pub fn admit_cutover_receipt(
         architecture: true,
     })
 }
+
+/// Pure admission check for compile-time embedded cutover sources.
+///
+/// Downstream callers invoking `chaoscontrol-explore` outside a ChaosControl
+/// repository checkout have no local `contracts/campaign-cutover/receipt.json`
+/// or `flake.nix`; this verifies the embedded receipt, manifest, and lockfile
+/// against every cutover gate.
+// r[impl chaoscontrol.campaign_policy.cutover]
+pub fn admit_embedded_cutover_receipt(
+    receipt_json: &str,
+    manifest: &str,
+    lock: &str,
+) -> Result<(), String> {
+    let receipt: CutoverReceipt = serde_json::from_str(receipt_json)
+        .map_err(|error| format!("invalid embedded Campaign cutover receipt: {error}"))?;
+    if receipt.source_revision.trim().is_empty() {
+        return Err("embedded Campaign cutover receipt lacks source revision".to_string());
+    }
+    admit_source_pins(manifest, lock, "")?;
+    admit_baseline(Some(&receipt.baseline), &receipt.source_revision)?;
+    admit_kvm_parity(Some(&receipt.kvm_parity), &receipt.source_revision)?;
+    admit_shared_api(&receipt.architecture)?;
+    admit_cutover(&CutoverFacts {
+        baseline: true,
+        source_pins: true,
+        conformance: receipt.conformance,
+        parity: receipt.parity,
+        kvm_parity: true,
+        architecture: true,
+    })
+}
+
+#[cfg(test)]
+mod embedded_tests {
+    use super::*;
+
+    const REPO_RECEIPT_JSON: &str =
+        include_str!("../../../contracts/campaign-cutover/receipt.json");
+    const REPO_EXPLORE_MANIFEST: &str = include_str!("../../chaoscontrol-explore/Cargo.toml");
+    const REPO_WORKSPACE_LOCK: &str = include_str!("../../../Cargo.lock");
+
+    // r[verify chaoscontrol.campaign_policy.cutover]
+    // r[verify chaoscontrol.campaign_policy.cutover.invalid]
+    #[test]
+    fn embedded_cutover_receipt_admits_committed_sources() {
+        admit_embedded_cutover_receipt(
+            REPO_RECEIPT_JSON,
+            REPO_EXPLORE_MANIFEST,
+            REPO_WORKSPACE_LOCK,
+        )
+        .expect("committed embedded cutover receipt must pass");
+    }
+
+    #[test]
+    fn embedded_cutover_receipt_fails_closed_on_tampered_inputs() {
+        // Malformed JSON
+        assert!(admit_embedded_cutover_receipt(
+            "{not valid json",
+            REPO_EXPLORE_MANIFEST,
+            REPO_WORKSPACE_LOCK
+        )
+        .is_err());
+
+        let base: CutoverReceipt =
+            serde_json::from_str(REPO_RECEIPT_JSON).expect("valid repo receipt");
+
+        // Empty source revision
+        let mut empty_rev = base.clone();
+        empty_rev.source_revision = "   ".to_string();
+        empty_rev.baseline.source_revision = "   ".to_string();
+        empty_rev.kvm_parity.source_revision = "   ".to_string();
+        assert!(admit_embedded_cutover_receipt(
+            &serde_json::to_string(&empty_rev).unwrap(),
+            REPO_EXPLORE_MANIFEST,
+            REPO_WORKSPACE_LOCK
+        )
+        .is_err());
+
+        // Conformance false
+        let mut bad_conformance = base.clone();
+        bad_conformance.conformance = false;
+        assert!(admit_embedded_cutover_receipt(
+            &serde_json::to_string(&bad_conformance).unwrap(),
+            REPO_EXPLORE_MANIFEST,
+            REPO_WORKSPACE_LOCK
+        )
+        .is_err());
+
+        // Parity false
+        let mut bad_parity = base.clone();
+        bad_parity.parity = false;
+        assert!(admit_embedded_cutover_receipt(
+            &serde_json::to_string(&bad_parity).unwrap(),
+            REPO_EXPLORE_MANIFEST,
+            REPO_WORKSPACE_LOCK
+        )
+        .is_err());
+
+        // Stale baseline revision
+        let mut stale_baseline = base.clone();
+        stale_baseline.baseline.source_revision = "0000000000000000000000000000000000000000".into();
+        assert!(admit_embedded_cutover_receipt(
+            &serde_json::to_string(&stale_baseline).unwrap(),
+            REPO_EXPLORE_MANIFEST,
+            REPO_WORKSPACE_LOCK
+        )
+        .is_err());
+
+        // Drifted KVM parity digest
+        let mut drifted_kvm = base.clone();
+        drifted_kvm.kvm_parity.campaign_digest = format!("b3:{}", "0".repeat(64));
+        assert!(admit_embedded_cutover_receipt(
+            &serde_json::to_string(&drifted_kvm).unwrap(),
+            REPO_EXPLORE_MANIFEST,
+            REPO_WORKSPACE_LOCK
+        )
+        .is_err());
+
+        // Leaked shared API surface
+        let mut leaked_api = base;
+        leaked_api.architecture[0]
+            .effects
+            .push("write_disk".to_string());
+        assert!(admit_embedded_cutover_receipt(
+            &serde_json::to_string(&leaked_api).unwrap(),
+            REPO_EXPLORE_MANIFEST,
+            REPO_WORKSPACE_LOCK
+        )
+        .is_err());
+
+        // Tampered manifest pin
+        let tampered_manifest = REPO_EXPLORE_MANIFEST.replace(CAMPAIGN_REVISION, "deadbeef");
+        assert!(admit_embedded_cutover_receipt(
+            REPO_RECEIPT_JSON,
+            &tampered_manifest,
+            REPO_WORKSPACE_LOCK
+        )
+        .is_err());
+
+        // Tampered Cargo.lock pin
+        let tampered_lock = REPO_WORKSPACE_LOCK.replace(CHOREGRAPH_HISTORY_REVISION, "deadbeef");
+        assert!(admit_embedded_cutover_receipt(
+            REPO_RECEIPT_JSON,
+            REPO_EXPLORE_MANIFEST,
+            &tampered_lock
+        )
+        .is_err());
+    }
+}

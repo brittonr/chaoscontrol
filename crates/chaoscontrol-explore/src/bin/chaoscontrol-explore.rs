@@ -439,6 +439,11 @@ enum Commands {
         /// explicit opt-out. The checkpoint and every bug record the value.
         #[arg(long, default_value_t = DEFAULT_RANDOM_FAULTS, action = ArgAction::Set)]
         random_faults: bool,
+
+        /// Emit a machine-readable JSON run summary (`chaoscontrol.run-summary.v1`)
+        /// on stdout instead of the human-readable report.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Minimize a bug-triggering fault schedule.
@@ -1270,6 +1275,22 @@ enum Commands {
         #[arg(long)]
         receipt: String,
     },
+
+    /// Pack a statically linked x86_64 ELF guest binary into a deterministic
+    /// uncompressed `newc` CPIO initramfs image.
+    PackInitrd {
+        /// Path to the statically linked x86_64 ELF guest binary.
+        #[arg(long)]
+        guest_bin: String,
+
+        /// Destination path for the packed initrd image.
+        #[arg(short, long)]
+        output: String,
+
+        /// Emit a machine-readable JSON receipt (`chaoscontrol.initrd-pack.v1`) on stdout.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn main() {
@@ -1322,6 +1343,7 @@ fn main() {
             metrics_file,
             frontier_policy,
             random_faults,
+            json,
         } => cmd_run(
             kernel,
             initrd,
@@ -1363,6 +1385,7 @@ fn main() {
             metrics_file,
             frontier_policy,
             random_faults,
+            json,
         ),
         Commands::Reproduce {
             kernel,
@@ -1755,6 +1778,11 @@ fn main() {
             output_root,
             receipt,
         ),
+        Commands::PackInitrd {
+            guest_bin,
+            output,
+            json,
+        } => cmd_pack_initrd(guest_bin, output, json),
         Commands::Resume {
             corpus,
             kernel,
@@ -3069,6 +3097,7 @@ fn cmd_run(
     metrics_file: Option<String>,
     frontier_policy: FrontierPolicy,
     random_faults: bool,
+    json: bool,
 ) {
     let (smp_progress_mode, smp_progress_budget) = smp_progress.resolve_or_exit(vcpus);
     eprintln!("SMP progress: {smp_progress_mode:?}, budget {smp_progress_budget:?}");
@@ -3117,6 +3146,24 @@ fn cmd_run(
             std::process::exit(EXIT_ERROR);
         }
     }
+
+    let kernel_blake3 = match file_digest(Path::new(&kernel)) {
+        Ok(hex) => format!("b3:{hex}"),
+        Err(error) => {
+            eprintln!("Error: failed to hash kernel {}: {error}", kernel);
+            std::process::exit(EXIT_ERROR);
+        }
+    };
+    let initrd_blake3 = match initrd.as_deref() {
+        Some(path) => match file_digest(Path::new(path)) {
+            Ok(hex) => Some(format!("b3:{hex}")),
+            Err(error) => {
+                eprintln!("Error: failed to hash initrd {}: {error}", path);
+                std::process::exit(EXIT_ERROR);
+            }
+        },
+        None => None,
+    };
 
     if let Some(ref disk_image_path) = disk_image {
         if !Path::new(disk_image_path).exists() {
@@ -3303,15 +3350,38 @@ fn cmd_run(
         }
     };
 
-    // Format and print the validated report.
+    let floor_failures =
+        min_assertion_exercise_failures(&report.assertion_details, min_assertion_exercise);
+    let run_summary = chaoscontrol_explore::run_summary::RunSummaryV1::from_exploration(
+        &report,
+        &config_for_minimize,
+        min_assertion_exercise,
+        floor_failures,
+        kernel_blake3,
+        initrd_blake3,
+    );
+    let run_summary_json = match serde_json::to_string_pretty(&run_summary) {
+        Ok(serialized) => serialized,
+        Err(error) => {
+            eprintln!("Exploration run summary serialization failed: {error}");
+            std::process::exit(EXIT_ERROR);
+        }
+    };
+
+    // Format and print the validated report (or canonical JSON summary when --json).
     let formatted = format_report(&report);
-    println!("{}", formatted);
+    if json {
+        println!("{run_summary_json}");
+    } else {
+        println!("{}", formatted);
+    }
 
     // Save output if requested.
     if let Some(ref output_dir) = output {
         if let Err(error) =
             persist_exploration_outputs(output_dir, &report, &formatted, &assertion_summary, vms)
                 .and_then(|()| persist_marker_coverage(output_dir, &marker_coverage))
+                .and_then(|()| persist_run_summary(output_dir, &run_summary_json))
         {
             eprintln!("Exploration output failed: {error}");
             std::process::exit(EXIT_ERROR);
@@ -3334,8 +3404,6 @@ fn cmd_run(
         }
     }
 
-    let floor_failures =
-        min_assertion_exercise_failures(&report.assertion_details, min_assertion_exercise);
     if floor_failures > 0 {
         eprintln!(
             "Assertion exercise floor failed: {} guest/category group(s) below {} exercised assertions",
@@ -3670,6 +3738,42 @@ fn persist_marker_coverage(
         .map_err(|error| format!("serialize branch-marker coverage: {error}"))?;
     let path = std::path::Path::new(output).join("branch-marker-coverage.json");
     write_atomic_replacing(&path, &bytes)
+}
+
+fn persist_run_summary(output: &str, run_summary_json: &str) -> Result<(), String> {
+    let path = std::path::Path::new(output).join("run_summary.json");
+    write_atomic_replacing(&path, run_summary_json.as_bytes())
+}
+
+fn cmd_pack_initrd(guest_bin: String, output: String, json: bool) {
+    let receipt = match chaoscontrol_explore::initrd::pack_initrd(
+        Path::new(&guest_bin),
+        Path::new(&output),
+    ) {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            std::process::exit(EXIT_ERROR);
+        }
+    };
+    if json {
+        match serde_json::to_string_pretty(&receipt) {
+            Ok(serialized) => println!("{serialized}"),
+            Err(error) => {
+                eprintln!("Error: failed to serialize initrd receipt: {error}");
+                std::process::exit(EXIT_ERROR);
+            }
+        }
+    } else {
+        println!(
+            "Packed initrd {} ({} bytes, guest {} bytes, guest_bin_blake3={}, initrd_blake3={})",
+            receipt.output,
+            receipt.initrd_bytes,
+            receipt.guest_bin_bytes,
+            receipt.guest_bin_blake3,
+            receipt.initrd_blake3,
+        );
+    }
 }
 
 fn persist_exploration_outputs(
@@ -5302,14 +5406,34 @@ fn rollback_minimized_bugs(paths: &[std::path::PathBuf], reason: String) -> Resu
     }
 }
 
+const EMBEDDED_CUTOVER_RECEIPT_JSON: &str =
+    include_str!("../../../../contracts/campaign-cutover/receipt.json");
+const EMBEDDED_EXPLORE_MANIFEST: &str = include_str!("../../Cargo.toml");
+const EMBEDDED_WORKSPACE_LOCK: &str = include_str!("../../../../Cargo.lock");
+
 fn admit_committed_campaign_cutover() {
     let root = std::env::current_dir().unwrap_or_else(|error| {
         eprintln!("Error: cannot resolve repository root: {error}");
         std::process::exit(1);
     });
-    let receipt_path = std::env::var_os("CHAOSCONTROL_CUTOVER_RECEIPT")
+    let explicit_receipt = std::env::var_os("CHAOSCONTROL_CUTOVER_RECEIPT");
+    let repo_receipt_path = root.join("contracts/campaign-cutover/receipt.json");
+    let has_repo_receipt = std::fs::symlink_metadata(&repo_receipt_path).is_ok();
+    if explicit_receipt.is_none() && !has_repo_receipt {
+        chaoscontrol_evidence::campaign_policy_readiness::admit_embedded_cutover_receipt(
+            EMBEDDED_CUTOVER_RECEIPT_JSON,
+            EMBEDDED_EXPLORE_MANIFEST,
+            EMBEDDED_WORKSPACE_LOCK,
+        )
+        .unwrap_or_else(|error| {
+            eprintln!("Error: embedded Campaign cutover blocked: {error}");
+            std::process::exit(1);
+        });
+        return;
+    }
+    let receipt_path = explicit_receipt
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| root.join("contracts/campaign-cutover/receipt.json"));
+        .unwrap_or(repo_receipt_path);
     let text = chaoscontrol_explore::bounded_json::read_bounded_json(
         &receipt_path,
         chaoscontrol_explore::bounded_json::MAX_CHECKPOINT_BYTES,
@@ -6097,5 +6221,55 @@ mod tests {
         assert!(min_budget.same_unit(vm.smp_progress_budget));
         assert!(max_budget.same_unit(vm.smp_progress_budget));
         assert!(min_budget.count() < max_budget.count());
+    }
+
+    #[test]
+    fn embedded_cutover_constants_pass_admission() {
+        chaoscontrol_evidence::campaign_policy_readiness::admit_embedded_cutover_receipt(
+            EMBEDDED_CUTOVER_RECEIPT_JSON,
+            EMBEDDED_EXPLORE_MANIFEST,
+            EMBEDDED_WORKSPACE_LOCK,
+        )
+        .expect("compile-time embedded cutover sources must admit");
+    }
+
+    #[test]
+    fn run_json_flag_and_pack_initrd_subcommand_parse() {
+        match parse(&["run", "-k", "vmlinux"])
+            .expect("run without --json")
+            .command
+        {
+            Commands::Run { json, .. } => assert!(!json),
+            _ => panic!("expected run"),
+        }
+        match parse(&["run", "-k", "vmlinux", "--json"])
+            .expect("run with --json")
+            .command
+        {
+            Commands::Run { json, .. } => assert!(json),
+            _ => panic!("expected run"),
+        }
+        match parse(&[
+            "pack-initrd",
+            "--guest-bin",
+            "guest.elf",
+            "--output",
+            "initrd.cpio",
+            "--json",
+        ])
+        .expect("pack-initrd parses")
+        .command
+        {
+            Commands::PackInitrd {
+                guest_bin,
+                output,
+                json,
+            } => {
+                assert_eq!(guest_bin, "guest.elf");
+                assert_eq!(output, "initrd.cpio");
+                assert!(json);
+            }
+            _ => panic!("expected pack-initrd"),
+        }
     }
 }

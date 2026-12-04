@@ -39,6 +39,7 @@ fn assert_configuration(config: VmConfig, expected_seed: u64, expected_hide_tsc:
         dlog_path,
         dlog_register_interval,
         dlog_memory_hash,
+        serial_mirror,
     } = config;
     assert_eq!(memory_size, EXPECTED_MEMORY_BYTES);
     assert_eq!(num_vcpus, 1);
@@ -64,6 +65,7 @@ fn assert_configuration(config: VmConfig, expected_seed: u64, expected_hide_tsc:
     assert!(dlog_path.is_none());
     assert_eq!(dlog_register_interval, 0);
     assert!(!dlog_memory_hash);
+    assert_eq!(serial_mirror, SerialMirrorTarget::Stdout);
     assert_cpu(cpu, expected_seed, expected_hide_tsc);
 }
 

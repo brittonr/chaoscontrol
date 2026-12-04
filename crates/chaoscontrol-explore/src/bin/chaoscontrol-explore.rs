@@ -3111,6 +3111,11 @@ fn cmd_run(
         extra_cmdline: extra_cmdline.clone(),
         dlog_register_interval,
         dlog_memory_hash,
+        serial_mirror: if json {
+            chaoscontrol_vmm::vm::SerialMirrorTarget::Stderr
+        } else {
+            chaoscontrol_vmm::vm::SerialMirrorTarget::Stdout
+        },
         ..Default::default()
     };
     apply_declared_smp_profile(&mut vm_config);

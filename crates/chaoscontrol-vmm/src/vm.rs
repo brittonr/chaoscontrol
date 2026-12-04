@@ -278,6 +278,29 @@ const DEFAULT_EMPTY_DISK_BYTES: usize = 16 * BYTES_PER_MIB_USIZE;
 //  Configuration
 // ═══════════════════════════════════════════════════════════════════════
 
+/// Host terminal destination for mirrored guest serial console output.
+///
+/// The internal capture buffer always records raw guest serial bytes regardless
+/// of mirror target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SerialMirrorTarget {
+    /// Mirror sanitized serial bytes to host stdout (default, backward compatible).
+    #[default]
+    Stdout,
+    /// Mirror sanitized serial bytes to host stderr (keeps stdout clean for `--json`).
+    Stderr,
+    /// Do not mirror serial bytes to host stdout/stderr; capture in buffer only.
+    CaptureOnly,
+}
+
+impl SerialMirrorTarget {
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::Stdout)
+    }
+}
+
 /// Configuration for creating a [`DeterministicVm`].
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -360,6 +383,14 @@ pub struct VmConfig {
     ///
     /// Off by default — adds ~50ms per snapshot for 256 MB guests.
     pub dlog_memory_hash: bool,
+
+    /// Host terminal destination for mirrored guest serial console bytes.
+    ///
+    /// Defaults to [`SerialMirrorTarget::Stdout`]. Structured CLI modes such as
+    /// `chaoscontrol-explore run --json` select [`SerialMirrorTarget::Stderr`]
+    /// so guest boot logs never corrupt machine-readable JSON on stdout.
+    #[serde(default, skip_serializing_if = "SerialMirrorTarget::is_default")]
+    pub serial_mirror: SerialMirrorTarget,
 }
 
 fn capacity_usage(
@@ -475,6 +506,7 @@ impl VmConfig {
             dlog_path: None,
             dlog_register_interval: 0,
             dlog_memory_hash: false,
+            serial_mirror: SerialMirrorTarget::Stdout,
         }
     }
 }
@@ -698,14 +730,34 @@ impl vm_superio::Trigger for SerialTrigger {
 pub struct CapturingWriter {
     buffer: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     dropped: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    mirror: SerialMirrorTarget,
+}
+
+impl Default for CapturingWriter {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CapturingWriter {
-    fn new() -> Self {
+    /// Construct a capturing writer mirroring sanitized serial bytes to host stdout.
+    pub fn new() -> Self {
+        Self::with_mirror(SerialMirrorTarget::Stdout)
+    }
+
+    /// Construct a capturing writer that mirrors sanitized serial bytes to `mirror`.
+    pub fn with_mirror(mirror: SerialMirrorTarget) -> Self {
         Self {
             buffer: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             dropped: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            mirror,
         }
+    }
+
+    /// Host mirror destination configured for this writer.
+    #[must_use]
+    pub const fn mirror(&self) -> SerialMirrorTarget {
+        self.mirror
     }
 
     /// Take the captured output, clearing the internal buffer.
@@ -732,9 +784,21 @@ impl CapturingWriter {
 
 impl io::Write for CapturingWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let sanitized = sanitize_serial_for_terminal(buf);
-        io::stdout().write_all(&sanitized)?;
-        io::stdout().flush()?;
+        match self.mirror {
+            SerialMirrorTarget::Stdout => {
+                let sanitized = sanitize_serial_for_terminal(buf);
+                let mut out = io::stdout();
+                out.write_all(&sanitized)?;
+                out.flush()?;
+            }
+            SerialMirrorTarget::Stderr => {
+                let sanitized = sanitize_serial_for_terminal(buf);
+                let mut err = io::stderr();
+                err.write_all(&sanitized)?;
+                err.flush()?;
+            }
+            SerialMirrorTarget::CaptureOnly => {}
+        }
         let dropped = {
             let mut guard = self.buffer.lock().unwrap();
             capture_serial_bounded(&mut guard, buf)
@@ -747,7 +811,11 @@ impl io::Write for CapturingWriter {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        io::stdout().flush()
+        match self.mirror {
+            SerialMirrorTarget::Stdout => io::stdout().flush(),
+            SerialMirrorTarget::Stderr => io::stderr().flush(),
+            SerialMirrorTarget::CaptureOnly => Ok(()),
+        }
     }
 }
 
@@ -1348,7 +1416,7 @@ impl DeterministicVm {
 
         // UART IRQ delivery must not depend on host irqfd work scheduling.
         let serial_trigger = SerialTrigger::default();
-        let serial_writer = CapturingWriter::new();
+        let serial_writer = CapturingWriter::with_mirror(config.serial_mirror);
         let serial = vm_superio::Serial::new(serial_trigger, serial_writer.clone());
 
         // Define the deterministic instruction schedule before any guest runs.
@@ -3585,7 +3653,7 @@ impl DeterministicVm {
         *phase = SnapshotRestorePhase::Serial;
         // The captured IRQ chips already contain the UART's delivered edge.
         let serial_trigger = SerialTrigger::default();
-        self.serial_writer = CapturingWriter::new();
+        self.serial_writer = CapturingWriter::with_mirror(self.serial_writer.mirror());
         self.serial = vm_superio::Serial::from_state(
             &snapshot.serial_state,
             serial_trigger,
@@ -3780,7 +3848,7 @@ impl DeterministicVm {
 
         *phase = SnapshotRestorePhase::Serial;
         let serial_trigger = SerialTrigger::default();
-        self.serial_writer = CapturingWriter::new();
+        self.serial_writer = CapturingWriter::with_mirror(self.serial_writer.mirror());
         self.serial = vm_superio::Serial::from_state(
             &snapshot.serial_state,
             serial_trigger,
@@ -6736,6 +6804,43 @@ mod tests {
         assert_eq!(writer.take().len(), MAX_SERIAL_CAPTURE_BYTES);
         // The counter is cumulative: take() does not reset it.
         assert_eq!(writer.dropped_byte_count(), 1);
+    }
+
+    #[test]
+    fn capturing_writer_with_stderr_and_capture_only_mirrors_preserves_raw_bytes() {
+        use std::io::Write;
+        let payload = b"boot\x1b[31mOK\x00\n";
+        for target in [SerialMirrorTarget::Stderr, SerialMirrorTarget::CaptureOnly] {
+            let mut writer = CapturingWriter::with_mirror(target);
+            assert_eq!(writer.mirror(), target);
+            writer.write_all(payload).expect("write");
+            writer.flush().expect("flush");
+            assert_eq!(writer.take(), payload);
+        }
+    }
+
+    #[test]
+    fn vm_config_serial_mirror_serde_is_backward_compatible() {
+        let default_cfg = VmConfig::default();
+        assert_eq!(default_cfg.serial_mirror, SerialMirrorTarget::Stdout);
+        let default_json = serde_json::to_string(&default_cfg).expect("serialize default");
+        assert!(
+            !default_json.contains("serial_mirror"),
+            "default Stdout mirror omits serial_mirror for backward-compatible checkpoints"
+        );
+        let decoded_default: VmConfig =
+            serde_json::from_str(&default_json).expect("deserialize legacy json without field");
+        assert_eq!(decoded_default.serial_mirror, SerialMirrorTarget::Stdout);
+
+        for target in [SerialMirrorTarget::Stderr, SerialMirrorTarget::CaptureOnly] {
+            let cfg = VmConfig {
+                serial_mirror: target,
+                ..VmConfig::default()
+            };
+            let json = serde_json::to_string(&cfg).expect("serialize explicit mirror");
+            let decoded: VmConfig = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(decoded.serial_mirror, target);
+        }
     }
 
     #[test]

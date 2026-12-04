@@ -9,9 +9,28 @@ use crate::bounded_json::read_checkpoint;
 use crate::checkpoint::load_checkpoint;
 use crate::explorer::RoundHistory;
 use crate::repeatability::{compare, RepeatabilityVerdict};
+use chaoscontrol_vmm::controller::DEFAULT_RANDOM_FAULTS;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+
+/// Default scheduling quantum for repeatability gate runs.
+pub const DEFAULT_GATE_QUANTUM: u64 = 100;
+
+/// Default exploration mode for repeatability gate runs.
+pub const DEFAULT_GATE_MODE: &str = "fault-schedule";
+
+const fn default_quantum() -> u64 {
+    DEFAULT_GATE_QUANTUM
+}
+
+fn default_mode() -> String {
+    DEFAULT_GATE_MODE.to_string()
+}
+
+const fn default_random_faults() -> bool {
+    DEFAULT_RANDOM_FAULTS
+}
 
 /// Gate receipt schema identifier.
 pub const REPEATABILITY_GATE_SCHEMA: &str = "chaoscontrol.explorer-repeatability-gate.v1";
@@ -48,6 +67,15 @@ pub struct GateConfig {
     pub bootstrap_budget: u64,
     /// VM count.
     pub vms: usize,
+    /// Scheduling quantum (exits per VM per round).
+    #[serde(default = "default_quantum")]
+    pub quantum: u64,
+    /// Exploration mode (`fault-schedule`, `input-tree`, or `hybrid`).
+    #[serde(default = "default_mode")]
+    pub mode: String,
+    /// Inject seed-derived random faults in every branch in addition to its schedule.
+    #[serde(default = "default_random_faults")]
+    pub random_faults: bool,
 }
 
 /// Facts retained for one run of the gate.
@@ -156,10 +184,17 @@ fn command(explorer: &Path, config: &GateConfig, output: &Path) -> Command {
         .arg(config.branches.to_string())
         .arg("--ticks")
         .arg(config.ticks.to_string())
+        .arg("--quantum")
+        .arg(config.quantum.to_string())
+        .arg("--mode")
+        .arg(&config.mode)
+        .arg("--random-faults")
+        .arg(config.random_faults.to_string())
         .arg("--bootstrap-budget")
         .arg(config.bootstrap_budget.to_string())
         .arg("--output")
-        .arg(output);
+        .arg(output)
+        .arg("--json");
     if !config.extra_cmdline.is_empty() {
         command.arg("--extra-cmdline").arg(&config.extra_cmdline);
     }
@@ -170,6 +205,7 @@ fn run_once(explorer: &Path, config: &GateConfig, output: &Path) -> Result<(), G
     std::fs::create_dir_all(output)
         .map_err(|error| GateError::Run(format!("create {}: {error}", output.display())))?;
     let status = command(explorer, config, output)
+        .stdout(Stdio::null())
         .status()
         .map_err(|error| GateError::Run(format!("spawn explorer: {error}")))?;
     // Explorer exit 1 means safety bugs were found; the gate compares
@@ -318,9 +354,8 @@ mod tests {
         assert_eq!(second, PathBuf::from("/tmp/root/none-second"));
     }
 
-    #[test]
-    fn receipt_round_trips_and_refuses_overwrite() {
-        let config = GateConfig {
+    fn sample_config() -> GateConfig {
+        GateConfig {
             kernel: "kernel".into(),
             initrd: "initrd".into(),
             workload: "none".into(),
@@ -331,7 +366,143 @@ mod tests {
             ticks: 10,
             bootstrap_budget: 100,
             vms: 1,
-        };
+            quantum: DEFAULT_GATE_QUANTUM,
+            mode: DEFAULT_GATE_MODE.into(),
+            random_faults: DEFAULT_RANDOM_FAULTS,
+        }
+    }
+
+    #[test]
+    fn gate_config_deserializes_legacy_and_full_json() {
+        let legacy_json = r#"{
+            "kernel": "vmlinux",
+            "initrd": "initrd.cpio",
+            "workload": "none",
+            "extra_cmdline": "",
+            "seed": 42,
+            "rounds": 3,
+            "branches": 4,
+            "ticks": 1000,
+            "bootstrap_budget": 5000,
+            "vms": 1
+        }"#;
+        let legacy: GateConfig =
+            serde_json::from_str(legacy_json).expect("legacy GateConfig JSON must deserialize");
+        assert_eq!(legacy.quantum, 100);
+        assert_eq!(legacy.mode, "fault-schedule");
+        assert_eq!(legacy.random_faults, DEFAULT_RANDOM_FAULTS);
+
+        let full_json = r#"{
+            "kernel": "vmlinux",
+            "initrd": "initrd.cpio",
+            "workload": "workday",
+            "extra_cmdline": "raft_bug=none",
+            "seed": 7,
+            "rounds": 2,
+            "branches": 2,
+            "ticks": 500,
+            "bootstrap_budget": 2000,
+            "vms": 2,
+            "quantum": 250,
+            "mode": "hybrid",
+            "random_faults": false
+        }"#;
+        let full: GateConfig =
+            serde_json::from_str(full_json).expect("full GateConfig JSON must deserialize");
+        assert_eq!(full.quantum, 250);
+        assert_eq!(full.mode, "hybrid");
+        assert!(!full.random_faults);
+        assert_eq!(full.extra_cmdline, "raft_bug=none");
+
+        let unknown_field_json = r#"{
+            "kernel": "vmlinux",
+            "initrd": "initrd.cpio",
+            "workload": "none",
+            "extra_cmdline": "",
+            "seed": 42,
+            "rounds": 3,
+            "branches": 4,
+            "ticks": 1000,
+            "bootstrap_budget": 5000,
+            "vms": 1,
+            "unexpected": true
+        }"#;
+        assert!(
+            serde_json::from_str::<GateConfig>(unknown_field_json).is_err(),
+            "GateConfig must continue rejecting unknown fields"
+        );
+    }
+
+    #[test]
+    fn command_passes_quantum_mode_random_faults_json_and_optional_extra_cmdline() {
+        let mut config = sample_config();
+        config.quantum = 250;
+        config.mode = "hybrid".into();
+        config.random_faults = false;
+
+        let without_extra = command(
+            Path::new("/usr/bin/chaoscontrol-explore"),
+            &config,
+            Path::new("/tmp/out-first"),
+        );
+        let args_without_extra: Vec<String> = without_extra
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args_without_extra,
+            vec![
+                "run",
+                "--kernel",
+                "kernel",
+                "--initrd",
+                "initrd",
+                "--vms",
+                "1",
+                "--seed",
+                "42",
+                "--rounds",
+                "1",
+                "--branches",
+                "1",
+                "--ticks",
+                "10",
+                "--quantum",
+                "250",
+                "--mode",
+                "hybrid",
+                "--random-faults",
+                "false",
+                "--bootstrap-budget",
+                "100",
+                "--output",
+                "/tmp/out-first",
+                "--json",
+            ]
+        );
+
+        config.extra_cmdline = "raft_bug=fig8".into();
+        let with_extra = command(
+            Path::new("/usr/bin/chaoscontrol-explore"),
+            &config,
+            Path::new("/tmp/out-second"),
+        );
+        let args_with_extra: Vec<String> = with_extra
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args_with_extra.ends_with(&[
+            "--output".to_string(),
+            "/tmp/out-second".to_string(),
+            "--json".to_string(),
+            "--extra-cmdline".to_string(),
+            "raft_bug=fig8".to_string(),
+        ]));
+    }
+
+    #[test]
+    fn receipt_round_trips_refuses_overwrite_and_encodes_match_verdict_shape() {
+        let config = sample_config();
         let receipt = RepeatabilityGateReceipt {
             schema: REPEATABILITY_GATE_SCHEMA.to_string(),
             config,
@@ -351,6 +522,17 @@ mod tests {
                 .map(|claim| (*claim).to_string())
                 .collect(),
         };
+        // `RepeatabilityVerdict` is internally tagged with `#[serde(tag = "verdict", rename_all = "kebab-case")]`,
+        // so `receipt.verdict` serializes as `{"verdict": "match"}`.
+        let value = serde_json::to_value(&receipt).expect("serialize receipt to Value");
+        assert_eq!(value["verdict"], serde_json::json!({ "verdict": "match" }));
+        assert_eq!(value["config"]["quantum"], serde_json::json!(100));
+        assert_eq!(value["config"]["mode"], serde_json::json!("fault-schedule"));
+        assert_eq!(
+            value["config"]["random_faults"],
+            serde_json::json!(DEFAULT_RANDOM_FAULTS)
+        );
+
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("receipt.json");
         write_receipt(&path, &receipt).expect("receipt writes");

@@ -1262,6 +1262,17 @@ enum Commands {
         /// Ticks per branch.
         #[arg(long, default_value_t = 1000)]
         ticks: u64,
+        /// Scheduling quantum (exits per VM per round).
+        #[arg(long, default_value_t = chaoscontrol_explore::repeatability_gate::DEFAULT_GATE_QUANTUM)]
+        quantum: u64,
+        /// Exploration mode: "fault-schedule", "input-tree", or "hybrid".
+        #[arg(long, default_value = chaoscontrol_explore::repeatability_gate::DEFAULT_GATE_MODE)]
+        mode: String,
+        /// Inject seed-derived random faults in every branch in addition to
+        /// its schedule. Defaults to true; `--random-faults false` is the
+        /// explicit opt-out.
+        #[arg(long, default_value_t = DEFAULT_RANDOM_FAULTS, action = ArgAction::Set)]
+        random_faults: bool,
         /// Bootstrap budget.
         #[arg(long, default_value_t = 5000)]
         bootstrap_budget: u64,
@@ -1274,6 +1285,10 @@ enum Commands {
         /// Receipt path (must not exist).
         #[arg(long)]
         receipt: String,
+        /// Emit canonical pretty JSON of `RepeatabilityGateReceipt` on stdout
+        /// instead of human-readable text.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Pack a statically linked x86_64 ELF guest binary into a deterministic
@@ -1758,10 +1773,14 @@ fn main() {
             rounds,
             branches,
             ticks,
+            quantum,
+            mode,
+            random_faults,
             bootstrap_budget,
             vms,
             output_root,
             receipt,
+            json,
         } => cmd_repeatability_gate(
             chaoscontrol_explore::repeatability_gate::GateConfig {
                 kernel,
@@ -1774,9 +1793,13 @@ fn main() {
                 ticks,
                 bootstrap_budget,
                 vms,
+                quantum,
+                mode,
+                random_faults,
             },
             output_root,
             receipt,
+            json,
         ),
         Commands::PackInitrd {
             guest_bin,
@@ -5514,6 +5537,7 @@ fn cmd_repeatability_gate(
     config: chaoscontrol_explore::repeatability_gate::GateConfig,
     output_root: String,
     receipt_path: String,
+    json: bool,
 ) {
     use chaoscontrol_explore::repeatability_gate::{
         default_outputs, exit_status, run_gate, write_receipt,
@@ -5545,11 +5569,21 @@ fn cmd_repeatability_gate(
         eprintln!("Error: {error}");
         std::process::exit(2);
     }
-    println!(
-        "Repeatability gate ({}/seed {}): {:?}",
-        config.workload, config.seed, receipt.verdict
-    );
-    println!("Receipt: {receipt_path}");
+    if json {
+        match serde_json::to_string_pretty(&receipt) {
+            Ok(serialized) => println!("{serialized}"),
+            Err(error) => {
+                eprintln!("Error: encode receipt: {error}");
+                std::process::exit(2);
+            }
+        }
+    } else {
+        println!(
+            "Repeatability gate ({}/seed {}): {:?}",
+            config.workload, config.seed, receipt.verdict
+        );
+        println!("Receipt: {receipt_path}");
+    }
     std::process::exit(exit_status(receipt.verdict));
 }
 
@@ -6276,5 +6310,76 @@ mod tests {
             }
             _ => panic!("expected pack-initrd"),
         }
+    }
+
+    #[test]
+    fn repeatability_gate_parses_defaults_and_lattice_flags() {
+        let base = [
+            "repeatability-gate",
+            "--kernel",
+            "vmlinux",
+            "--initrd",
+            "initrd.cpio",
+            "--workload",
+            "none",
+            "--output-root",
+            "/tmp/gate",
+            "--receipt",
+            "/tmp/gate/receipt.json",
+        ];
+        match parse(&base)
+            .expect("repeatability-gate defaults parse")
+            .command
+        {
+            Commands::RepeatabilityGate {
+                quantum,
+                mode,
+                random_faults,
+                json,
+                ..
+            } => {
+                assert_eq!(quantum, 100);
+                assert_eq!(mode, "fault-schedule");
+                assert_eq!(random_faults, DEFAULT_RANDOM_FAULTS);
+                assert!(!json);
+            }
+            _ => panic!("expected repeatability-gate"),
+        }
+
+        let mut explicit = base.to_vec();
+        explicit.extend([
+            "--quantum",
+            "250",
+            "--mode",
+            "hybrid",
+            "--random-faults",
+            "false",
+            "--json",
+        ]);
+        match parse(&explicit)
+            .expect("repeatability-gate explicit flags parse")
+            .command
+        {
+            Commands::RepeatabilityGate {
+                quantum,
+                mode,
+                random_faults,
+                json,
+                ..
+            } => {
+                assert_eq!(quantum, 250);
+                assert_eq!(mode, "hybrid");
+                assert!(!random_faults);
+                assert!(json);
+            }
+            _ => panic!("expected repeatability-gate"),
+        }
+
+        let mut bare_random_faults = base.to_vec();
+        bare_random_faults.push("--random-faults");
+        assert!(
+            parse(&bare_random_faults).is_err(),
+            "--random-faults requires an explicit boolean value"
+        );
     }
 }

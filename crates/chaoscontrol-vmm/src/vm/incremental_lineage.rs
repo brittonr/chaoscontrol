@@ -305,3 +305,60 @@ fn uart_restore_does_not_reassert_an_already_delivered_interrupt() {
         );
     }
 }
+
+#[test]
+fn multiple_mid_branch_incremental_snapshots_preserve_all_earlier_dirty_pages() {
+    let (mut vm, bootstrap, base) = harness();
+    vm.restore_incremental(&bootstrap, &base)
+        .expect("restore bootstrap base");
+
+    guest_store(&mut vm, DATA_FIRST_PAGE, 0x11);
+    let expected_cp1 = vm.snapshot().expect("full reference at checkpoint 1");
+    let (cp1, _) = vm
+        .snapshot_incremental(&base)
+        .expect("incremental snapshot at checkpoint 1");
+    match &cp1.memory {
+        SnapshotMemory::Overlay {
+            base: snap_base, ..
+        } => assert!(Arc::ptr_eq(snap_base, &base)),
+        SnapshotMemory::Full(_) => panic!("checkpoint 1 must be an incremental overlay"),
+    }
+    assert!(cp1.memory.materialize() == expected_cp1.memory.materialize());
+
+    guest_store(&mut vm, DATA_FIRST_PAGE + 1, 0x22);
+    let expected_cp2 = vm.snapshot().expect("full reference at checkpoint 2");
+    let (cp2, _) = vm
+        .snapshot_incremental(&base)
+        .expect("incremental snapshot at checkpoint 2");
+    match &cp2.memory {
+        SnapshotMemory::Overlay {
+            base: snap_base, ..
+        } => assert!(Arc::ptr_eq(snap_base, &base)),
+        SnapshotMemory::Full(_) => panic!("checkpoint 2 must be an incremental overlay"),
+    }
+    let cp2_mem = cp2.memory.materialize();
+    assert_eq!(cp2_mem[DATA_FIRST_PAGE * PAGE_SIZE], 0x11);
+    assert_eq!(cp2_mem[(DATA_FIRST_PAGE + 1) * PAGE_SIZE], 0x22);
+    assert!(cp2_mem == expected_cp2.memory.materialize());
+
+    guest_store(&mut vm, DATA_FIRST_PAGE + 2, 0x33);
+    let expected_end = vm.snapshot().expect("full reference at branch end");
+    let (end_snap, _) = vm
+        .snapshot_incremental(&base)
+        .expect("incremental snapshot at branch end");
+    let end_mem = end_snap.memory.materialize();
+    assert_eq!(end_mem[DATA_FIRST_PAGE * PAGE_SIZE], 0x11);
+    assert_eq!(end_mem[(DATA_FIRST_PAGE + 1) * PAGE_SIZE], 0x22);
+    assert_eq!(end_mem[(DATA_FIRST_PAGE + 2) * PAGE_SIZE], 0x33);
+    assert!(end_mem == expected_end.memory.materialize());
+
+    vm.restore_incremental(&cp1, &base)
+        .expect("restore mid-branch checkpoint 1");
+    let restored_cp1 = vm.snapshot().expect("capture restored checkpoint 1");
+    assert!(restored_cp1.memory.materialize() == expected_cp1.memory.materialize());
+
+    vm.restore_incremental(&cp2, &base)
+        .expect("restore mid-branch checkpoint 2");
+    let restored_cp2 = vm.snapshot().expect("capture restored checkpoint 2");
+    assert!(restored_cp2.memory.materialize() == expected_cp2.memory.materialize());
+}

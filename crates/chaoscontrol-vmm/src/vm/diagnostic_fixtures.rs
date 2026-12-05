@@ -148,3 +148,29 @@ pub(crate) fn stage_coarse_irq(vm: &mut DeterministicVm) {
     assert_eq!(accepted.interrupt.injected, 1);
     assert_eq!(accepted.interrupt.nr, COARSE_IRQ_VECTOR);
 }
+
+pub(crate) fn real_mode_test_vm(memory_size: usize, program: &[u8]) -> DeterministicVm {
+    const GUEST_RFLAGS_RESERVED: u64 = 2;
+    let mut vm = DeterministicVm::new(VmConfig {
+        memory_size,
+        ..VmConfig::default()
+    })
+    .expect("create real-mode test VM");
+    vm.memory
+        .inner()
+        .write_slice(program, GuestAddress(0))
+        .expect("write real-mode guest program");
+    let mut sregs = vm.vcpus[0].get_sregs().expect("read real-mode sregs");
+    sregs.cs.base = 0;
+    sregs.cs.selector = 0;
+    sregs.ds.base = 0;
+    sregs.ds.selector = 0;
+    vm.vcpus[0].set_sregs(&sregs).expect("set real-mode sregs");
+    let mut regs = vm.vcpus[0].get_regs().expect("read real-mode regs");
+    regs.rip = 0;
+    regs.rax = 0;
+    regs.rflags = GUEST_RFLAGS_RESERVED;
+    vm.vcpus[0].set_regs(&regs).expect("set real-mode regs");
+    vm.fault_engine_mut().begin_run();
+    vm
+}

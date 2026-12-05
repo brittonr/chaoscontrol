@@ -1984,13 +1984,14 @@ impl Explorer {
             self.assertion_coverage(&result_info)
         };
 
-        let snap = self.controller.as_mut().unwrap().snapshot_all().ok();
+        let mut snap = self.controller.as_mut().unwrap().snapshot_all().ok();
 
-        // Extract base memory images for incremental snapshots.
-        // Every subsequent overlay snapshot in this round will share
-        // these Arc<Vec<u8>> references instead of copying 256 MB per VM.
-        if let Some(ref s) = snap {
-            self.memory_bases = SimulationController::extract_memory_bases(s);
+        // Extract base memory images for incremental snapshots and convert the
+        // bootstrap root snapshot in place to an empty Overlay sharing those
+        // Arcs, avoiding duplicate full-RAM copies in the frontier root and
+        // recovery snapshot.
+        if let Some(ref mut s) = snap {
+            self.memory_bases = SimulationController::extract_memory_bases_in_place(s);
         }
 
         // Set bases on the controller (needs &mut, so reborrow)

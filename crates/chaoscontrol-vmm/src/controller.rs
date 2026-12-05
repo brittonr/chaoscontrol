@@ -426,6 +426,12 @@ impl SimulationController {
         budget.min(throttle.budget_units).max(1)
     }
 
+    fn has_all_memory_bases(&self) -> bool {
+        !self.vms.is_empty()
+            && self.vm_memory_bases.len() == self.vms.len()
+            && self.vm_memory_bases.iter().all(Option::is_some)
+    }
+
     /// Run a VM budget, capturing exact checkpoints when an admitted hit stops it.
     fn run_vcpu_with_assertion_checkpoints(
         &mut self,
@@ -441,7 +447,11 @@ impl SimulationController {
             let stopped = self.vms[vm_index].vm.take_assertion_hit_stop();
             let hits = self.vms[vm_index].vm.take_assertion_hits();
             if stopped && !hits.is_empty() {
-                let snapshot = self.snapshot_all()?;
+                let snapshot = if self.has_all_memory_bases() {
+                    self.snapshot_all_incremental()?.0
+                } else {
+                    self.snapshot_all()?
+                };
                 self.assertion_checkpoints
                     .push(ControllerAssertionCheckpoint {
                         vm_index,
@@ -2699,7 +2709,7 @@ impl SimulationController {
         let mut total_dirty = 0usize;
 
         for (i, slot) in self.vms.iter_mut().enumerate() {
-            if let Some(base) = &self.vm_memory_bases[i] {
+            if let Some(base) = self.vm_memory_bases.get(i).and_then(Option::as_ref) {
                 let (snap, dirty) = slot.vm.snapshot_incremental(base)?;
                 total_dirty += dirty;
                 vm_snapshots.push((snap, slot.status));
@@ -2792,6 +2802,40 @@ impl SimulationController {
             .vm_snapshots
             .iter()
             .map(|(vm_snap, _)| std::sync::Arc::new(vm_snap.memory.materialize()))
+            .collect()
+    }
+
+    /// Extract base memory images from `snapshot` and replace each VM's memory
+    /// in place with an empty [`crate::snapshot::SnapshotMemory::Overlay`]
+    /// referencing that shared base.
+    ///
+    /// For `Full(bytes)` snapshots this moves the existing allocation directly
+    /// into the shared `Arc<Vec<u8>>` without duplicating guest memory.
+    pub fn extract_memory_bases_in_place(
+        snapshot: &mut SimulationSnapshot,
+    ) -> Vec<std::sync::Arc<Vec<u8>>> {
+        snapshot
+            .vm_snapshots
+            .iter_mut()
+            .map(|(vm_snap, _)| {
+                let base = match std::mem::replace(
+                    &mut vm_snap.memory,
+                    crate::snapshot::SnapshotMemory::Full(Vec::new()),
+                ) {
+                    crate::snapshot::SnapshotMemory::Full(data) => std::sync::Arc::new(data),
+                    crate::snapshot::SnapshotMemory::Overlay { base, dirty_pages }
+                        if dirty_pages.is_empty() =>
+                    {
+                        base
+                    }
+                    other => std::sync::Arc::new(other.materialize()),
+                };
+                vm_snap.memory = crate::snapshot::SnapshotMemory::Overlay {
+                    base: std::sync::Arc::clone(&base),
+                    dirty_pages: std::collections::BTreeMap::new(),
+                };
+                base
+            })
             .collect()
     }
 
@@ -3204,7 +3248,7 @@ impl SimulationController {
         self.pending_process_observations = snapshot.pending_process_observations.clone();
 
         for (i, (vm_snap, status)) in snapshot.vm_snapshots.iter().enumerate() {
-            if let Some(base) = &self.vm_memory_bases[i] {
+            if let Some(base) = self.vm_memory_bases.get(i).and_then(Option::as_ref) {
                 self.vms[i].vm.restore_incremental(vm_snap, base)?;
             } else {
                 self.vms[i].vm.restore(vm_snap)?;
@@ -7445,4 +7489,7 @@ mod tests {
 
     #[path = "coarse_boundary_fixtures.rs"]
     mod coarse_boundary_fixtures;
+
+    #[path = "assertion_checkpoint_memory.rs"]
+    mod assertion_checkpoint_memory;
 }

@@ -11,7 +11,7 @@ use crate::explorer::RoundHistory;
 use crate::repeatability::{compare, RepeatabilityVerdict};
 use chaoscontrol_vmm::controller::DEFAULT_RANDOM_FAULTS;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// Default scheduling quantum for repeatability gate runs.
@@ -19,6 +19,12 @@ pub const DEFAULT_GATE_QUANTUM: u64 = 100;
 
 /// Default exploration mode for repeatability gate runs.
 pub const DEFAULT_GATE_MODE: &str = "fault-schedule";
+
+/// Valid exploration modes accepted by the repeatability gate.
+pub const VALID_GATE_MODES: [&str; 3] = ["fault-schedule", "input-tree", "hybrid"];
+
+/// Maximum byte length for a repeatability gate workload identifier.
+pub const MAX_WORKLOAD_LEN: usize = 128;
 
 const fn default_quantum() -> u64 {
     DEFAULT_GATE_QUANTUM
@@ -149,7 +155,9 @@ fn run_facts(output: &Path, history: &[RoundHistory], digest: String) -> GateRun
         output: output.display().to_string(),
         checkpoint_digest: digest,
         rounds: history.len(),
-        branches: history.iter().map(|round| round.branches_run).sum(),
+        branches: history
+            .iter()
+            .fold(0usize, |acc, round| acc.saturating_add(round.branches_run)),
         operational_rounds: history
             .iter()
             .filter(|round| {
@@ -175,8 +183,64 @@ fn load(output: &Path) -> Result<(Vec<RoundHistory>, String), GateError> {
     Ok((checkpoint.round_history.unwrap_or_default(), digest))
 }
 
-/// Validate optional `GateConfig` bounds before spawning explorer subprocesses.
+/// Validate a repeatability gate workload identifier so it can safely scope
+/// output directory names under an output root without path traversal.
+pub fn validate_workload(workload: &str) -> Result<(), GateError> {
+    if workload.is_empty() {
+        return Err(GateError::Run("workload must be non-empty".to_string()));
+    }
+    if workload.len() > MAX_WORKLOAD_LEN {
+        return Err(GateError::Run(format!(
+            "workload exceeds maximum length of {MAX_WORKLOAD_LEN} bytes"
+        )));
+    }
+    if workload == "." || workload == ".." {
+        return Err(GateError::Run(format!(
+            "workload {workload:?} must not be '.' or '..'"
+        )));
+    }
+    if !workload
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err(GateError::Run(format!(
+            "workload {workload:?} contains invalid characters (allowed: ASCII alphanumeric, '.', '_', '-')"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate `GateConfig` fields and bounds before creating output directories
+/// or spawning explorer subprocesses.
 pub fn validate_config(config: &GateConfig) -> Result<(), GateError> {
+    validate_workload(&config.workload)?;
+    if config.vms == 0 {
+        return Err(GateError::Run("vms must be at least 1".to_string()));
+    }
+    if config.rounds == 0 {
+        return Err(GateError::Run("rounds must be at least 1".to_string()));
+    }
+    if config.branches == 0 {
+        return Err(GateError::Run("branches must be at least 1".to_string()));
+    }
+    if config.ticks == 0 {
+        return Err(GateError::Run("ticks must be at least 1".to_string()));
+    }
+    if config.quantum == 0 {
+        return Err(GateError::Run("quantum must be at least 1".to_string()));
+    }
+    if config.bootstrap_budget == 0 {
+        return Err(GateError::Run(
+            "bootstrap_budget must be at least 1".to_string(),
+        ));
+    }
+    if !VALID_GATE_MODES.contains(&config.mode.as_str()) {
+        return Err(GateError::Run(format!(
+            "mode {:?} must be one of: {}",
+            config.mode,
+            VALID_GATE_MODES.join(", ")
+        )));
+    }
     if let Some(memory_mb) = config.memory_mb {
         if memory_mb == 0 {
             return Err(GateError::Run(
@@ -199,6 +263,74 @@ pub fn validate_config(config: &GateConfig) -> Result<(), GateError> {
         if max_frontier == 0 {
             return Err(GateError::Run(
                 "max_frontier must be at least 1".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn normalize_output_dir(label: &str, path: &Path) -> Result<PathBuf, GateError> {
+    if path.as_os_str().is_empty() {
+        return Err(GateError::Run(format!("{label} must be non-empty")));
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                return Err(GateError::Run(format!(
+                    "{label} ({}) must not contain '..'",
+                    path.display()
+                )));
+            }
+            Component::CurDir => {}
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(Component::RootDir.as_os_str()),
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        normalized.push(".");
+    }
+    Ok(normalized)
+}
+
+/// Validate that both output directories are well-formed (no `..`, non-empty)
+/// and resolve to distinct directories so run 2 cannot overwrite run 1's
+/// checkpoint and produce a false self-comparison match.
+pub fn validate_output_dirs(first_output: &Path, second_output: &Path) -> Result<(), GateError> {
+    let first_norm = normalize_output_dir("first_output", first_output)?;
+    let second_norm = normalize_output_dir("second_output", second_output)?;
+    if first_norm == second_norm {
+        return Err(GateError::Run(
+            "first_output and second_output must be distinct directories".to_string(),
+        ));
+    }
+    if first_norm.is_absolute() != second_norm.is_absolute() {
+        if let Ok(cwd) = std::env::current_dir() {
+            let first_abs = if first_norm.is_absolute() {
+                first_norm
+            } else {
+                normalize_output_dir("first_output", &cwd.join(&first_norm))?
+            };
+            let second_abs = if second_norm.is_absolute() {
+                second_norm
+            } else {
+                normalize_output_dir("second_output", &cwd.join(&second_norm))?
+            };
+            if first_abs == second_abs {
+                return Err(GateError::Run(
+                    "first_output and second_output must be distinct directories".to_string(),
+                ));
+            }
+        }
+    }
+    if let (Ok(first_canon), Ok(second_canon)) = (
+        std::fs::canonicalize(first_output),
+        std::fs::canonicalize(second_output),
+    ) {
+        if first_canon == second_canon {
+            return Err(GateError::Run(
+                "first_output and second_output must be distinct directories".to_string(),
             ));
         }
     }
@@ -273,6 +405,7 @@ pub fn run_gate(
     second_output: &Path,
 ) -> Result<RepeatabilityGateReceipt, GateError> {
     validate_config(config)?;
+    validate_output_dirs(first_output, second_output)?;
     run_once(explorer, config, first_output)?;
     run_once(explorer, config, second_output)?;
     let (first_history, first_digest) = load(first_output)?;
@@ -614,6 +747,190 @@ mod tests {
         let mut zero_frontier = sample_config();
         zero_frontier.max_frontier = Some(0);
         assert!(validate_config(&zero_frontier).is_err());
+    }
+
+    #[test]
+    fn validate_config_rejects_traversal_and_invalid_workloads() {
+        let too_long = "w".repeat(MAX_WORKLOAD_LEN + 1);
+        for bad in [
+            "../escape",
+            "../../victim",
+            "/abs",
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "bad space",
+            "bad\tchar",
+            "bad\nline",
+            "non-ascii-\u{00e9}",
+            too_long.as_str(),
+        ] {
+            let mut config = sample_config();
+            config.workload = bad.to_string();
+            let err =
+                validate_config(&config).expect_err(&format!("workload {bad:?} must be rejected"));
+            assert!(
+                matches!(err, GateError::Run(_)),
+                "expected GateError::Run for workload {bad:?}, got {err:?}"
+            );
+        }
+
+        let max_len = "w".repeat(MAX_WORKLOAD_LEN);
+        for good in [
+            "none",
+            "workday.v1_alpha-2",
+            "premature_commit",
+            max_len.as_str(),
+        ] {
+            let mut config = sample_config();
+            config.workload = good.to_string();
+            assert!(
+                validate_config(&config).is_ok(),
+                "valid workload {good:?} should pass"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_config_rejects_zero_required_bounds_and_invalid_modes() {
+        let mut zero_vms = sample_config();
+        zero_vms.vms = 0;
+        assert!(validate_config(&zero_vms).is_err());
+
+        let mut zero_rounds = sample_config();
+        zero_rounds.rounds = 0;
+        assert!(validate_config(&zero_rounds).is_err());
+
+        let mut zero_branches = sample_config();
+        zero_branches.branches = 0;
+        assert!(validate_config(&zero_branches).is_err());
+
+        let mut zero_ticks = sample_config();
+        zero_ticks.ticks = 0;
+        assert!(validate_config(&zero_ticks).is_err());
+
+        let mut zero_quantum = sample_config();
+        zero_quantum.quantum = 0;
+        assert!(validate_config(&zero_quantum).is_err());
+
+        let mut zero_bootstrap = sample_config();
+        zero_bootstrap.bootstrap_budget = 0;
+        assert!(validate_config(&zero_bootstrap).is_err());
+
+        for bad_mode in ["", "faults", "random", "HYBRID", "fault-schedule "] {
+            let mut config = sample_config();
+            config.mode = bad_mode.to_string();
+            assert!(
+                validate_config(&config).is_err(),
+                "invalid mode {bad_mode:?} must be rejected"
+            );
+        }
+
+        for valid_mode in VALID_GATE_MODES {
+            let mut config = sample_config();
+            config.mode = valid_mode.to_string();
+            assert!(
+                validate_config(&config).is_ok(),
+                "valid mode {valid_mode:?} should pass"
+            );
+        }
+    }
+
+    #[test]
+    fn run_facts_saturates_branch_sum_on_overflow() {
+        let mut round_a = history(1, &[], 0, 0);
+        round_a.branches_run = usize::MAX;
+        let mut round_b = history(2, &[], 0, 0);
+        round_b.branches_run = 7;
+
+        let facts = run_facts(
+            Path::new("/tmp/out"),
+            &[round_a, round_b],
+            "b3:digest".to_string(),
+        );
+        assert_eq!(facts.branches, usize::MAX);
+    }
+
+    #[test]
+    fn run_gate_rejects_identical_aliased_or_traversal_outputs_before_spawning() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let missing_explorer = dir.path().join("nonexistent-explorer-bin");
+        let config = sample_config();
+
+        let target = dir.path().join("same-out");
+        let target_dot = target.join(".");
+        let target_slash = PathBuf::from(format!("{}/", target.display()));
+        let target_mid_dot = dir.path().join(".").join("same-out");
+
+        let aliased_pairs: Vec<(&Path, &Path)> = vec![
+            (&target, &target),
+            (&target, &target_dot),
+            (&target, &target_slash),
+            (&target_mid_dot, &target_slash),
+            (Path::new("rel-out"), Path::new("rel-out")),
+            (Path::new("rel-out"), Path::new("./rel-out/")),
+            (Path::new("rel-out"), Path::new("rel-out/.")),
+            (Path::new("."), Path::new("./.")),
+        ];
+
+        for (first, second) in aliased_pairs {
+            let err = run_gate(&missing_explorer, &config, first, second).expect_err(&format!(
+                "aliased pair ({}, {}) must be rejected",
+                first.display(),
+                second.display()
+            ));
+            match err {
+                GateError::Run(message) => {
+                    assert_eq!(
+                        message,
+                        "first_output and second_output must be distinct directories",
+                        "unexpected error for ({}, {}): {message}",
+                        first.display(),
+                        second.display()
+                    );
+                }
+                other => panic!("expected GateError::Run, got {other:?}"),
+            }
+        }
+        assert!(
+            !target.exists(),
+            "run_gate must reject aliased outputs before creating directories or spawning"
+        );
+
+        let traversal = dir.path().join("a").join("..").join("b");
+        let distinct = dir.path().join("c");
+        let traversal_err = run_gate(&missing_explorer, &config, &traversal, &distinct)
+            .expect_err("parent traversal '..' in output dir must be rejected");
+        match traversal_err {
+            GateError::Run(message) => assert!(
+                message.contains("must not contain '..'"),
+                "unexpected traversal error: {message}"
+            ),
+            other => panic!("expected GateError::Run, got {other:?}"),
+        }
+        assert!(
+            !distinct.exists(),
+            "run_gate must reject traversal outputs before creating directories"
+        );
+
+        #[cfg(unix)]
+        {
+            let real_dir = dir.path().join("real");
+            std::fs::create_dir(&real_dir).expect("create real dir");
+            let link_dir = dir.path().join("link");
+            std::os::unix::fs::symlink(&real_dir, &link_dir).expect("create symlink");
+            let err = run_gate(&missing_explorer, &config, &real_dir, &link_dir)
+                .expect_err("symlink-aliased outputs must be rejected");
+            match err {
+                GateError::Run(message) => assert_eq!(
+                    message,
+                    "first_output and second_output must be distinct directories"
+                ),
+                other => panic!("expected GateError::Run, got {other:?}"),
+            }
+        }
     }
 
     #[test]

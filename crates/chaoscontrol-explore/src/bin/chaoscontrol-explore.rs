@@ -245,6 +245,12 @@ fn parse_positive_usize(raw: &str) -> Result<usize, String> {
     Ok(value)
 }
 
+fn parse_gate_workload(raw: &str) -> Result<String, String> {
+    chaoscontrol_explore::repeatability_gate::validate_workload(raw)
+        .map(|()| raw.to_string())
+        .map_err(|error| error.to_string())
+}
+
 fn memory_mb_to_bytes(memory_mb: usize) -> Result<usize, String> {
     if memory_mb == 0 {
         return Err("memory_mb must be at least 1".to_string());
@@ -1293,7 +1299,7 @@ enum Commands {
         #[arg(long)]
         initrd: String,
         /// Workload name recorded in the receipt.
-        #[arg(long)]
+        #[arg(long, value_parser = parse_gate_workload)]
         workload: String,
         /// Extra guest cmdline, including any `raft_bug=` selector.
         #[arg(long, default_value = "")]
@@ -1302,19 +1308,19 @@ enum Commands {
         #[arg(long, default_value_t = 42)]
         seed: u64,
         /// Rounds per run.
-        #[arg(long, default_value_t = 3)]
+        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u64).range(1..))]
         rounds: u64,
         /// Branches per round.
-        #[arg(long, default_value_t = 4)]
+        #[arg(long, default_value_t = 4, value_parser = parse_positive_usize)]
         branches: usize,
         /// Ticks per branch.
-        #[arg(long, default_value_t = 1000)]
+        #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..))]
         ticks: u64,
         /// Scheduling quantum (exits per VM per round).
-        #[arg(long, default_value_t = chaoscontrol_explore::repeatability_gate::DEFAULT_GATE_QUANTUM)]
+        #[arg(long, default_value_t = chaoscontrol_explore::repeatability_gate::DEFAULT_GATE_QUANTUM, value_parser = clap::value_parser!(u64).range(1..))]
         quantum: u64,
         /// Exploration mode: "fault-schedule", "input-tree", or "hybrid".
-        #[arg(long, default_value = chaoscontrol_explore::repeatability_gate::DEFAULT_GATE_MODE)]
+        #[arg(long, default_value = chaoscontrol_explore::repeatability_gate::DEFAULT_GATE_MODE, value_parser = chaoscontrol_explore::repeatability_gate::VALID_GATE_MODES)]
         mode: String,
         /// Inject seed-derived random faults in every branch in addition to
         /// its schedule. Defaults to true; `--random-faults false` is the
@@ -1322,10 +1328,10 @@ enum Commands {
         #[arg(long, default_value_t = DEFAULT_RANDOM_FAULTS, action = ArgAction::Set)]
         random_faults: bool,
         /// Bootstrap budget.
-        #[arg(long, default_value_t = 5000)]
+        #[arg(long, default_value_t = 5000, value_parser = clap::value_parser!(u64).range(1..))]
         bootstrap_budget: u64,
         /// VM count.
-        #[arg(long, default_value_t = 1)]
+        #[arg(long, default_value_t = 1, value_parser = parse_positive_usize)]
         vms: usize,
         /// Optional guest memory size per VM in MiB (falls back to `run` default when omitted).
         #[arg(long, value_parser = parse_memory_mb)]
@@ -5621,7 +5627,8 @@ fn cmd_repeatability_gate(
     json: bool,
 ) {
     use chaoscontrol_explore::repeatability_gate::{
-        default_outputs, exit_status, run_gate, validate_config, write_receipt,
+        default_outputs, exit_status, run_gate, validate_config, validate_output_dirs,
+        write_receipt,
     };
     if let Err(error) = validate_config(&config) {
         eprintln!("Error: {error}");
@@ -5635,6 +5642,10 @@ fn cmd_repeatability_gate(
         }
     };
     let (first, second) = default_outputs(std::path::Path::new(&output_root), &config.workload);
+    if let Err(error) = validate_output_dirs(&first, &second) {
+        eprintln!("Error: {error}");
+        std::process::exit(2);
+    }
     for output in [&first, &second] {
         if output.exists() {
             if let Err(error) = std::fs::remove_dir_all(output) {
@@ -6494,6 +6505,47 @@ mod tests {
             parse(&bare_random_faults).is_err(),
             "--random-faults requires an explicit boolean value"
         );
+
+        for invalid in [
+            ["--vms", "0"],
+            ["--rounds", "0"],
+            ["--branches", "0"],
+            ["--ticks", "0"],
+            ["--quantum", "0"],
+            ["--bootstrap-budget", "0"],
+        ] {
+            let mut args = base.to_vec();
+            args.extend(invalid);
+            let error = parse(&args)
+                .err()
+                .unwrap_or_else(|| panic!("invalid bound {invalid:?} must fail"));
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+        }
+
+        let mut bad_mode = base.to_vec();
+        bad_mode.extend(["--mode", "invalid-mode"]);
+        let mode_err = parse(&bad_mode).err().expect("invalid --mode must fail");
+        assert_eq!(mode_err.kind(), clap::error::ErrorKind::InvalidValue);
+
+        for bad_workload in ["../escape", "/abs", "", ".", "..", "a/b", "bad space"] {
+            let args = [
+                "repeatability-gate",
+                "--kernel",
+                "vmlinux",
+                "--initrd",
+                "initrd.cpio",
+                "--workload",
+                bad_workload,
+                "--output-root",
+                "/tmp/gate",
+                "--receipt",
+                "/tmp/gate/receipt.json",
+            ];
+            let error = parse(&args)
+                .err()
+                .unwrap_or_else(|| panic!("bad workload {bad_workload:?} must fail"));
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+        }
     }
 
     #[test]

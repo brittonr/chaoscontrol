@@ -233,6 +233,24 @@ fn mutation_config(schedule_diversity: bool, progress_budget: ProgressBudget) ->
     }
 }
 
+fn parse_positive_usize(raw: &str) -> Result<usize, String> {
+    let value: usize = raw
+        .parse()
+        .map_err(|error| format!("invalid integer '{raw}': {error}"))?;
+    if value == 0 {
+        return Err("value must be at least 1".to_string());
+    }
+    Ok(value)
+}
+
+fn parse_gate_memory_mb(raw: &str) -> Result<usize, String> {
+    let value = parse_positive_usize(raw)?;
+    if value.checked_mul(1024 * 1024).is_none() {
+        return Err(format!("memory_mb ({value}) overflows byte size"));
+    }
+    Ok(value)
+}
+
 #[derive(Parser)]
 #[command(name = "chaoscontrol-explore")]
 #[command(about = "Coverage-guided exploration for ChaosControl VMM")]
@@ -1279,6 +1297,12 @@ enum Commands {
         /// VM count.
         #[arg(long, default_value_t = 1)]
         vms: usize,
+        /// Optional guest memory size per VM in MiB (falls back to `run` default when omitted).
+        #[arg(long, value_parser = parse_gate_memory_mb)]
+        memory_mb: Option<usize>,
+        /// Optional maximum frontier size (falls back to `run` default when omitted).
+        #[arg(long, value_parser = parse_positive_usize)]
+        max_frontier: Option<usize>,
         /// Root directory for both run outputs.
         #[arg(long)]
         output_root: String,
@@ -1783,6 +1807,8 @@ fn main() {
             random_faults,
             bootstrap_budget,
             vms,
+            memory_mb,
+            max_frontier,
             output_root,
             receipt,
             json,
@@ -1801,6 +1827,8 @@ fn main() {
                 quantum,
                 mode,
                 random_faults,
+                memory_mb,
+                max_frontier,
             },
             output_root,
             receipt,
@@ -5547,8 +5575,12 @@ fn cmd_repeatability_gate(
     json: bool,
 ) {
     use chaoscontrol_explore::repeatability_gate::{
-        default_outputs, exit_status, run_gate, write_receipt,
+        default_outputs, exit_status, run_gate, validate_config, write_receipt,
     };
+    if let Err(error) = validate_config(&config) {
+        eprintln!("Error: {error}");
+        std::process::exit(2);
+    }
     let explorer = match std::env::current_exe() {
         Ok(path) => path,
         Err(error) => {
@@ -6345,12 +6377,16 @@ mod tests {
                 quantum,
                 mode,
                 random_faults,
+                memory_mb,
+                max_frontier,
                 json,
                 ..
             } => {
                 assert_eq!(quantum, 100);
                 assert_eq!(mode, "fault-schedule");
                 assert_eq!(random_faults, DEFAULT_RANDOM_FAULTS);
+                assert_eq!(memory_mb, None);
+                assert_eq!(max_frontier, None);
                 assert!(!json);
             }
             _ => panic!("expected repeatability-gate"),
@@ -6364,6 +6400,10 @@ mod tests {
             "hybrid",
             "--random-faults",
             "false",
+            "--memory-mb",
+            "512",
+            "--max-frontier",
+            "16",
             "--json",
         ]);
         match parse(&explicit)
@@ -6374,15 +6414,32 @@ mod tests {
                 quantum,
                 mode,
                 random_faults,
+                memory_mb,
+                max_frontier,
                 json,
                 ..
             } => {
                 assert_eq!(quantum, 250);
                 assert_eq!(mode, "hybrid");
                 assert!(!random_faults);
+                assert_eq!(memory_mb, Some(512));
+                assert_eq!(max_frontier, Some(16));
                 assert!(json);
             }
             _ => panic!("expected repeatability-gate"),
+        }
+
+        for invalid in [
+            ["--memory-mb", "0"],
+            ["--memory-mb", "18446744073709551615"],
+            ["--max-frontier", "0"],
+        ] {
+            let mut args = base.to_vec();
+            args.extend(invalid);
+            let error = parse(&args)
+                .err()
+                .expect("invalid optional bound must fail");
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
         }
 
         let mut bare_random_faults = base.to_vec();

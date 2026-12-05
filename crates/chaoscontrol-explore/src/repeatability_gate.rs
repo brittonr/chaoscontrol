@@ -43,6 +43,9 @@ pub const NON_CLAIMS: [&str; 4] = [
     "No coverage-completeness, correctness, replay, or release-eligibility claim follows.",
 ];
 
+/// Bytes per MiB for guest memory size validation.
+const BYTES_PER_MIB: usize = 1024 * 1024;
+
 /// One bounded exploration configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,6 +79,12 @@ pub struct GateConfig {
     /// Inject seed-derived random faults in every branch in addition to its schedule.
     #[serde(default = "default_random_faults")]
     pub random_faults: bool,
+    /// Optional guest memory size per VM in MiB (uses `run` default when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<usize>,
+    /// Optional maximum frontier size (uses `run` default when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_frontier: Option<usize>,
 }
 
 /// Facts retained for one run of the gate.
@@ -166,6 +175,36 @@ fn load(output: &Path) -> Result<(Vec<RoundHistory>, String), GateError> {
     Ok((checkpoint.round_history.unwrap_or_default(), digest))
 }
 
+/// Validate optional `GateConfig` bounds before spawning explorer subprocesses.
+pub fn validate_config(config: &GateConfig) -> Result<(), GateError> {
+    if let Some(memory_mb) = config.memory_mb {
+        if memory_mb == 0 {
+            return Err(GateError::Run(
+                "memory_mb must be at least 1 MiB".to_string(),
+            ));
+        }
+        if memory_mb.checked_mul(BYTES_PER_MIB).is_none() {
+            return Err(GateError::Run(format!(
+                "memory_mb ({memory_mb}) overflows byte size"
+            )));
+        }
+        if config.vms.checked_mul(memory_mb).is_none() {
+            return Err(GateError::Run(format!(
+                "aggregate VM memory ({} * {memory_mb} MiB) overflows",
+                config.vms
+            )));
+        }
+    }
+    if let Some(max_frontier) = config.max_frontier {
+        if max_frontier == 0 {
+            return Err(GateError::Run(
+                "max_frontier must be at least 1".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn command(explorer: &Path, config: &GateConfig, output: &Path) -> Command {
     let mut command = Command::new(explorer);
     command
@@ -195,6 +234,12 @@ fn command(explorer: &Path, config: &GateConfig, output: &Path) -> Command {
         .arg("--output")
         .arg(output)
         .arg("--json");
+    if let Some(memory_mb) = config.memory_mb {
+        command.arg("--memory-mb").arg(memory_mb.to_string());
+    }
+    if let Some(max_frontier) = config.max_frontier {
+        command.arg("--max-frontier").arg(max_frontier.to_string());
+    }
     if !config.extra_cmdline.is_empty() {
         command.arg("--extra-cmdline").arg(&config.extra_cmdline);
     }
@@ -227,6 +272,7 @@ pub fn run_gate(
     first_output: &Path,
     second_output: &Path,
 ) -> Result<RepeatabilityGateReceipt, GateError> {
+    validate_config(config)?;
     run_once(explorer, config, first_output)?;
     run_once(explorer, config, second_output)?;
     let (first_history, first_digest) = load(first_output)?;
@@ -369,6 +415,8 @@ mod tests {
             quantum: DEFAULT_GATE_QUANTUM,
             mode: DEFAULT_GATE_MODE.into(),
             random_faults: DEFAULT_RANDOM_FAULTS,
+            memory_mb: None,
+            max_frontier: None,
         }
     }
 
@@ -391,6 +439,19 @@ mod tests {
         assert_eq!(legacy.quantum, 100);
         assert_eq!(legacy.mode, "fault-schedule");
         assert_eq!(legacy.random_faults, DEFAULT_RANDOM_FAULTS);
+        assert_eq!(legacy.memory_mb, None);
+        assert_eq!(legacy.max_frontier, None);
+
+        let legacy_serialized =
+            serde_json::to_value(&legacy).expect("legacy GateConfig must serialize");
+        assert!(
+            legacy_serialized.get("memory_mb").is_none(),
+            "memory_mb must be omitted when None"
+        );
+        assert!(
+            legacy_serialized.get("max_frontier").is_none(),
+            "max_frontier must be omitted when None"
+        );
 
         let full_json = r#"{
             "kernel": "vmlinux",
@@ -405,7 +466,9 @@ mod tests {
             "vms": 2,
             "quantum": 250,
             "mode": "hybrid",
-            "random_faults": false
+            "random_faults": false,
+            "memory_mb": 512,
+            "max_frontier": 16
         }"#;
         let full: GateConfig =
             serde_json::from_str(full_json).expect("full GateConfig JSON must deserialize");
@@ -413,6 +476,12 @@ mod tests {
         assert_eq!(full.mode, "hybrid");
         assert!(!full.random_faults);
         assert_eq!(full.extra_cmdline, "raft_bug=none");
+        assert_eq!(full.memory_mb, Some(512));
+        assert_eq!(full.max_frontier, Some(16));
+
+        let full_serialized = serde_json::to_value(&full).expect("full GateConfig must serialize");
+        assert_eq!(full_serialized["memory_mb"], serde_json::json!(512));
+        assert_eq!(full_serialized["max_frontier"], serde_json::json!(16));
 
         let unknown_field_json = r#"{
             "kernel": "vmlinux",
@@ -480,6 +549,8 @@ mod tests {
                 "--json",
             ]
         );
+        assert!(!args_without_extra.iter().any(|arg| arg == "--memory-mb"));
+        assert!(!args_without_extra.iter().any(|arg| arg == "--max-frontier"));
 
         config.extra_cmdline = "raft_bug=fig8".into();
         let with_extra = command(
@@ -498,6 +569,51 @@ mod tests {
             "--extra-cmdline".to_string(),
             "raft_bug=fig8".to_string(),
         ]));
+
+        config.memory_mb = Some(512);
+        config.max_frontier = Some(16);
+        let with_memory_and_frontier = command(
+            Path::new("/usr/bin/chaoscontrol-explore"),
+            &config,
+            Path::new("/tmp/out-third"),
+        );
+        let args_with_memory_and_frontier: Vec<String> = with_memory_and_frontier
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args_with_memory_and_frontier.ends_with(&[
+            "--output".to_string(),
+            "/tmp/out-third".to_string(),
+            "--json".to_string(),
+            "--memory-mb".to_string(),
+            "512".to_string(),
+            "--max-frontier".to_string(),
+            "16".to_string(),
+            "--extra-cmdline".to_string(),
+            "raft_bug=fig8".to_string(),
+        ]));
+    }
+
+    #[test]
+    fn validate_config_rejects_zero_or_overflow_optional_bounds() {
+        let mut config = sample_config();
+        assert!(validate_config(&config).is_ok());
+
+        config.memory_mb = Some(512);
+        config.max_frontier = Some(16);
+        assert!(validate_config(&config).is_ok());
+
+        let mut zero_memory = sample_config();
+        zero_memory.memory_mb = Some(0);
+        assert!(validate_config(&zero_memory).is_err());
+
+        let mut overflow_memory = sample_config();
+        overflow_memory.memory_mb = Some(usize::MAX);
+        assert!(validate_config(&overflow_memory).is_err());
+
+        let mut zero_frontier = sample_config();
+        zero_frontier.max_frontier = Some(0);
+        assert!(validate_config(&zero_frontier).is_err());
     }
 
     #[test]

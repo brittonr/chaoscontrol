@@ -233,6 +233,8 @@ fn mutation_config(schedule_diversity: bool, progress_budget: ProgressBudget) ->
     }
 }
 
+const MEBIBYTE_BYTES: usize = 1024 * 1024;
+
 fn parse_positive_usize(raw: &str) -> Result<usize, String> {
     let value: usize = raw
         .parse()
@@ -243,12 +245,40 @@ fn parse_positive_usize(raw: &str) -> Result<usize, String> {
     Ok(value)
 }
 
-fn parse_gate_memory_mb(raw: &str) -> Result<usize, String> {
-    let value = parse_positive_usize(raw)?;
-    if value.checked_mul(1024 * 1024).is_none() {
-        return Err(format!("memory_mb ({value}) overflows byte size"));
+fn memory_mb_to_bytes(memory_mb: usize) -> Result<usize, String> {
+    if memory_mb == 0 {
+        return Err("memory_mb must be at least 1".to_string());
     }
+    memory_mb
+        .checked_mul(MEBIBYTE_BYTES)
+        .ok_or_else(|| format!("memory_mb ({memory_mb}) overflows byte size"))
+}
+
+fn parse_memory_mb(raw: &str) -> Result<usize, String> {
+    let value = parse_positive_usize(raw)?;
+    let _ = memory_mb_to_bytes(value)?;
     Ok(value)
+}
+
+fn estimated_memory_mb(vms: usize, memory_mb: usize) -> Result<usize, String> {
+    vms.checked_mul(memory_mb).ok_or_else(|| {
+        format!("estimated VM memory overflows ({vms} VMs * {memory_mb} MiB exceeds usize::MAX)")
+    })
+}
+
+fn estimated_campaign_memory_mb(
+    seeds: usize,
+    vms: usize,
+    memory_mb: usize,
+) -> Result<usize, String> {
+    seeds
+        .checked_mul(vms)
+        .and_then(|total_vms| total_vms.checked_mul(memory_mb))
+        .ok_or_else(|| {
+            format!(
+                "estimated campaign memory overflows ({seeds} seeds * {vms} VMs * {memory_mb} MiB exceeds usize::MAX)"
+            )
+        })
 }
 
 #[derive(Parser)]
@@ -311,7 +341,7 @@ enum Commands {
         scheduling: String,
 
         /// Max frontier size.
-        #[arg(short, long, default_value = "50")]
+        #[arg(short, long, default_value = "50", value_parser = parse_positive_usize)]
         max_frontier: usize,
 
         /// Output directory for reports and bug artifacts.
@@ -394,7 +424,7 @@ enum Commands {
         strict_memory: bool,
 
         /// Guest memory size per VM in MiB.
-        #[arg(long, default_value = "256")]
+        #[arg(long, default_value = "256", value_parser = parse_memory_mb)]
         memory_mb: usize,
 
         /// Run delta-debugging minimizer on each bug after exploration.
@@ -521,7 +551,7 @@ enum Commands {
         bootstrap_budget: u64,
 
         /// Guest memory size per VM in MiB.
-        #[arg(long, default_value = "256")]
+        #[arg(long, default_value = "256", value_parser = parse_memory_mb)]
         memory_mb: usize,
 
         /// Output file for minimized schedule.
@@ -587,7 +617,7 @@ enum Commands {
         bootstrap_budget: u64,
 
         /// Guest memory size per VM in MiB.
-        #[arg(long, default_value = "256")]
+        #[arg(long, default_value = "256", value_parser = parse_memory_mb)]
         memory_mb: usize,
 
         /// Show serial output from each VM.
@@ -661,7 +691,7 @@ enum Commands {
         scheduling: String,
 
         /// Max frontier size.
-        #[arg(short, long, default_value = "50")]
+        #[arg(short, long, default_value = "50", value_parser = parse_positive_usize)]
         max_frontier: usize,
 
         /// Output directory for reports and per-seed artifacts (required).
@@ -1298,7 +1328,7 @@ enum Commands {
         #[arg(long, default_value_t = 1)]
         vms: usize,
         /// Optional guest memory size per VM in MiB (falls back to `run` default when omitted).
-        #[arg(long, value_parser = parse_gate_memory_mb)]
+        #[arg(long, value_parser = parse_memory_mb)]
         memory_mb: Option<usize>,
         /// Optional maximum frontier size (falls back to `run` default when omitted).
         #[arg(long, value_parser = parse_positive_usize)]
@@ -3159,8 +3189,12 @@ fn cmd_run(
     let (smp_progress_mode, smp_progress_budget) = smp_progress.resolve_or_exit(vcpus);
     eprintln!("SMP progress: {smp_progress_mode:?}, budget {smp_progress_budget:?}");
     let scheduling_strategy = scheduling_strategy(&scheduling, smp_progress_budget);
+    let memory_size = memory_mb_to_bytes(memory_mb).unwrap_or_else(|error| {
+        eprintln!("Error: {error}");
+        std::process::exit(EXIT_ERROR);
+    });
     let mut vm_config = VmConfig {
-        memory_size: memory_mb * 1024 * 1024,
+        memory_size,
         num_vcpus: vcpus,
         smp_progress_mode,
         smp_progress_budget,
@@ -3244,7 +3278,10 @@ fn cmd_run(
 
     // Memory check
     let vm_memory_mb = memory_mb;
-    let estimated_mb = vms * vm_memory_mb;
+    let estimated_mb = estimated_memory_mb(vms, vm_memory_mb).unwrap_or_else(|error| {
+        eprintln!("Error: {error}");
+        std::process::exit(EXIT_ERROR);
+    });
     if let Err(e) = chaoscontrol_explore::memory::check_memory(estimated_mb, strict_memory) {
         eprintln!("Error: {}", e);
         std::process::exit(EXIT_ERROR);
@@ -3605,7 +3642,7 @@ fn cmd_campaign(
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
-        let auto = (cores / (seed_list_len * vms).max(1)).max(1);
+        let auto = (cores / seed_list_len.saturating_mul(vms).max(1)).max(1);
         eprintln!(
             "Auto workers-per-seed: {} ({} cores / ({} seeds × {} VMs))",
             auto, cores, seed_list_len, vms
@@ -3616,8 +3653,12 @@ fn cmd_campaign(
     };
 
     // Memory check
-    let vm_memory_mb = vm_config.memory_size / (1024 * 1024);
-    let estimated_mb = seed_list_len * vms * vm_memory_mb;
+    let vm_memory_mb = vm_config.memory_size / MEBIBYTE_BYTES;
+    let estimated_mb =
+        estimated_campaign_memory_mb(seed_list_len, vms, vm_memory_mb).unwrap_or_else(|error| {
+            eprintln!("Error: {error}");
+            std::process::exit(EXIT_ERROR);
+        });
     if let Err(e) = chaoscontrol_explore::memory::check_memory(estimated_mb, strict_memory) {
         eprintln!("Error: {}", e);
         std::process::exit(EXIT_ERROR);
@@ -4528,8 +4569,12 @@ fn cmd_minimize(
 ) {
     let (smp_progress_mode, smp_progress_budget) = smp_progress.resolve_or_exit(vcpus);
     let scheduling_strategy = scheduling_strategy(&scheduling, smp_progress_budget);
+    let memory_size = memory_mb_to_bytes(memory_mb).unwrap_or_else(|error| {
+        eprintln!("Error: {error}");
+        std::process::exit(EXIT_ERROR);
+    });
     let mut vm_config = VmConfig {
-        memory_size: memory_mb * 1024 * 1024,
+        memory_size,
         num_vcpus: vcpus,
         smp_progress_mode,
         smp_progress_budget,
@@ -4820,8 +4865,12 @@ fn cmd_reproduce(
     use chaoscontrol_vmm::controller::{SimulationConfig, SimulationController};
     let (smp_progress_mode, smp_progress_budget) = smp_progress.resolve_or_exit(vcpus);
     let scheduling_strategy = scheduling_strategy(&scheduling, smp_progress_budget);
+    let memory_size = memory_mb_to_bytes(memory_mb).unwrap_or_else(|error| {
+        eprintln!("Error: {error}");
+        std::process::exit(EXIT_ERROR);
+    });
     let mut vm_config = VmConfig {
-        memory_size: memory_mb * 1024 * 1024,
+        memory_size,
         num_vcpus: vcpus,
         smp_progress_mode,
         smp_progress_budget,
@@ -4922,10 +4971,7 @@ fn cmd_reproduce(
             eprintln!("Error: debug recording requires the named profile and a validated original replay parent; boot fallback is not permitted");
             std::process::exit(EXIT_ERROR);
         }
-        let Some(recording_memory_bytes) = memory_mb.checked_mul(1024 * 1024) else {
-            eprintln!("Error: debug recording memory size overflow");
-            std::process::exit(EXIT_ERROR);
-        };
+        let recording_memory_bytes = memory_size;
         if let Err(error) = debug_capture_plan(
             replay_parent_snapshot
                 .as_ref()
@@ -6448,5 +6494,86 @@ mod tests {
             parse(&bare_random_faults).is_err(),
             "--random-faults requires an explicit boolean value"
         );
+    }
+
+    #[test]
+    fn memory_mb_rejects_zero_and_overflow_across_subcommands() {
+        let subcommands: &[&[&str]] = &[
+            &["run", "--kernel", "vmlinux"],
+            &["minimize", "--kernel", "vmlinux", "--bug", "bug.json"],
+            &["reproduce", "--kernel", "vmlinux", "--bug", "bug.json"],
+        ];
+
+        for base in subcommands {
+            assert!(
+                parse(base).is_ok(),
+                "default --memory-mb should parse for {base:?}"
+            );
+
+            for invalid in ["0", "17592186044416", "18014398509481984"] {
+                let mut args = base.to_vec();
+                args.extend(["--memory-mb", invalid]);
+                let error = parse(&args).err().unwrap_or_else(|| {
+                    panic!("{base:?} must reject --memory-mb {invalid}");
+                });
+                assert_eq!(
+                    error.kind(),
+                    clap::error::ErrorKind::ValueValidation,
+                    "{base:?} --memory-mb {invalid} should fail ValueValidation"
+                );
+            }
+
+            let mut valid = base.to_vec();
+            valid.extend(["--memory-mb", "512"]);
+            assert!(
+                parse(&valid).is_ok(),
+                "{base:?} should accept positive non-overflowing --memory-mb"
+            );
+        }
+    }
+
+    #[test]
+    fn max_frontier_rejects_zero_on_run_and_campaign() {
+        let subcommands: &[&[&str]] = &[
+            &["run", "--kernel", "vmlinux"],
+            &["campaign", "--kernel", "vmlinux", "--output", "/tmp/out"],
+        ];
+
+        for base in subcommands {
+            assert!(
+                parse(base).is_ok(),
+                "default --max-frontier should parse for {base:?}"
+            );
+
+            let mut invalid = base.to_vec();
+            invalid.extend(["--max-frontier", "0"]);
+            let error = parse(&invalid)
+                .err()
+                .unwrap_or_else(|| panic!("{base:?} must reject --max-frontier 0"));
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+
+            let mut valid = base.to_vec();
+            valid.extend(["--max-frontier", "16"]);
+            assert!(
+                parse(&valid).is_ok(),
+                "{base:?} should accept positive --max-frontier"
+            );
+        }
+    }
+
+    #[test]
+    fn checked_memory_helpers_reject_overflow_and_zero() {
+        assert_eq!(memory_mb_to_bytes(256), Ok(256 * MEBIBYTE_BYTES));
+        assert!(memory_mb_to_bytes(0).is_err());
+        assert!(memory_mb_to_bytes(usize::MAX / MEBIBYTE_BYTES + 1).is_err());
+        assert!(memory_mb_to_bytes(usize::MAX).is_err());
+
+        assert_eq!(estimated_memory_mb(4, 256), Ok(1024));
+        assert!(estimated_memory_mb(usize::MAX / 2 + 1, 2).is_err());
+        assert!(estimated_memory_mb(usize::MAX, 256).is_err());
+
+        assert_eq!(estimated_campaign_memory_mb(4, 3, 256), Ok(3072));
+        assert!(estimated_campaign_memory_mb(usize::MAX / 2 + 1, 2, 1).is_err());
+        assert!(estimated_campaign_memory_mb(2, 2, usize::MAX / 2 + 1).is_err());
     }
 }

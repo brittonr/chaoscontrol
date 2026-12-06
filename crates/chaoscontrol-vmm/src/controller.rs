@@ -7,10 +7,11 @@
 pub use crate::controller_core::VmStatus;
 use crate::controller_core::{
     all_setup_complete, checked_usize, checked_usize_u64, core_vm_status,
-    device_disappeared_application_error, fault_vm_status, internal_application_error,
-    next_operation, non_runnable_application_error, plan_completion,
-    should_continue_after_zero_running, target_state_application_error, u32_targets_to_usize,
-    validate_process_snapshot_effect, CompletionFacts, FaultApplicationError,
+    device_disappeared_application_error, evaluate_restart_boot_step, fault_vm_status,
+    internal_application_error, next_operation, non_runnable_application_error, plan_completion,
+    restart_bootstrap_exit_budget, should_continue_after_zero_running,
+    target_state_application_error, u32_targets_to_usize, validate_process_snapshot_effect,
+    CompletionFacts, FaultApplicationError, RestartBootOutcome,
 };
 use crate::scheduler::core::ScheduleTrace;
 use crate::scheduler::ScheduleVariant;
@@ -1105,7 +1106,11 @@ impl SimulationController {
                                 })
                                 .transpose()?;
                             self.restart_vm(i)?;
-                            vms_running += 1;
+                            if self.vms[i].status == VmStatus::Running {
+                                vms_running += 1;
+                            } else {
+                                vms_halted += 1;
+                            }
                             if let Some(pending_observation) = pending_observation {
                                 self.pending_process_observations
                                     .push_back(pending_observation);
@@ -2508,6 +2513,9 @@ impl SimulationController {
 
     /// Restart a VM from its initial snapshot.
     fn restart_vm(&mut self, target: usize) -> Result<(), VmError> {
+        let cluster_vm_count = self.vms.len();
+        let exit_budget =
+            restart_bootstrap_exit_budget(self.config.bootstrap_budget, self.quantum);
         let slot = self.vms.get_mut(target).ok_or_else(|| {
             SnapshotSnafu {
                 message: format!("VM{} not found", target),
@@ -2525,6 +2533,11 @@ impl SimulationController {
         let protocol_drains = slot.vm.take_protocol_drains();
         let protocol_rejections = slot.vm.protocol_observation_state().rejections;
         let protocol_highest = slot.vm.protocol_highest_sequence();
+        // Preserve the property oracle across restart so the pre-crash
+        // accepted catalog, assertion hits, failures, and lifecycle events
+        // remain intact (subsequent catalog re-registration on reboot is
+        // idempotent in FaultEngine::handle_catalog_complete).
+        let prior_oracle = slot.vm.fault_engine().oracle().clone();
 
         if let Some(snapshot) = &slot.initial_snapshot {
             info!(
@@ -2544,6 +2557,10 @@ impl SimulationController {
                 protocol_rejections,
                 protocol_highest,
             );
+            // Restore the pre-crash property oracle before resetting
+            // setup_complete so engine.setup_complete and
+            // oracle.current_run.setup_complete remain synchronized.
+            *slot.vm.fault_engine_mut().oracle_mut() = prior_oracle;
 
             slot.status = VmStatus::Running;
             slot.inbox.clear();
@@ -2553,21 +2570,73 @@ impl SimulationController {
 
             // Run until setup_complete so the guest finishes booting.
             slot.vm.fault_engine_mut().reset_setup_complete();
-            let budget = self.config.bootstrap_budget.unwrap_or(10_000);
             let mut ran: u64 = 0;
             loop {
-                let (exits, idle) = slot.vm.run_bounded(1000)?;
-                ran += exits;
-                if slot.vm.fault_engine().is_setup_complete() {
-                    info!("VM{} restarted successfully ({} exits)", target, ran);
-                    break;
+                if let Some(outcome) = evaluate_restart_boot_step(
+                    slot.vm.fault_engine().is_setup_complete(),
+                    false,
+                    ran,
+                    exit_budget,
+                    cluster_vm_count,
+                ) {
+                    slot.status = outcome.target_status();
+                    match outcome {
+                        RestartBootOutcome::SetupComplete => {
+                            info!("VM{} restarted successfully ({} exits)", target, ran);
+                        }
+                        RestartBootOutcome::IsolatedBudgetExhaustedContinueRunning => {
+                            info!(
+                                "VM{} restart reached isolated boot budget ({} exits) without halting; continuing in cluster rounds",
+                                target, ran
+                            );
+                        }
+                        RestartBootOutcome::Crashed => {
+                            warn!(
+                                "VM{} restart exceeded budget ({} exits), marking crashed",
+                                target, ran
+                            );
+                        }
+                    }
+                    return Ok(());
                 }
-                if ran >= budget || idle {
-                    warn!(
-                        "VM{} restart exceeded budget ({} exits), marking crashed",
-                        target, ran
-                    );
-                    slot.status = VmStatus::Crashed;
+
+                let chunk = exit_budget.saturating_sub(ran).min(1000);
+                let (exits, halted) = slot.vm.run_bounded(chunk)?;
+                let _ = slot.vm.take_assertion_hit_stop();
+                ran = ran.saturating_add(exits);
+
+                if let Some(outcome) = evaluate_restart_boot_step(
+                    slot.vm.fault_engine().is_setup_complete(),
+                    halted,
+                    ran,
+                    exit_budget,
+                    cluster_vm_count,
+                ) {
+                    slot.status = outcome.target_status();
+                    match outcome {
+                        RestartBootOutcome::SetupComplete => {
+                            info!("VM{} restarted successfully ({} exits)", target, ran);
+                        }
+                        RestartBootOutcome::IsolatedBudgetExhaustedContinueRunning => {
+                            info!(
+                                "VM{} restart reached isolated boot budget ({} exits) without halting; continuing in cluster rounds",
+                                target, ran
+                            );
+                        }
+                        RestartBootOutcome::Crashed => {
+                            if halted {
+                                warn!(
+                                    "VM{} halted abnormally during restart ({} exits), marking crashed",
+                                    target, ran
+                                );
+                            } else {
+                                warn!(
+                                    "VM{} restart exceeded budget ({} exits), marking crashed",
+                                    target, ran
+                                );
+                            }
+                        }
+                    }
                     return Ok(());
                 }
             }
@@ -7591,6 +7660,350 @@ mod tests {
         crashed_controller.vms[0].status = VmStatus::Crashed;
         let crashed_result = crashed_controller.run(10).unwrap();
         assert_eq!(crashed_result.total_ticks, 1);
+    }
+
+    fn restart_test_controller(
+        programs: &[&[u8]],
+        bootstrap_budget: Option<u64>,
+        quantum: u64,
+    ) -> SimulationController {
+        const TEST_MEMORY_BYTES: usize = 2 * 1024 * 1024;
+        let num_vms = programs.len();
+        let config = SimulationConfig {
+            num_vms,
+            vm_config: VmConfig {
+                memory_size: TEST_MEMORY_BYTES,
+                ..VmConfig::default()
+            },
+            kernel_path: dummy_kernel_path(),
+            quantum,
+            bootstrap_budget,
+            random_faults: false,
+            ..SimulationConfig::default()
+        };
+        let mut slots = Vec::with_capacity(num_vms);
+        for program in programs {
+            // Construct a cold real-mode VM without calling `fault_engine.begin_run()`,
+            // matching `SimulationController::new` (where `initial_snapshot` is taken
+            // before `/init` registers its catalog and starts a run).
+            let mut vm = DeterministicVm::new(VmConfig {
+                memory_size: TEST_MEMORY_BYTES,
+                ..VmConfig::default()
+            })
+            .expect("create cold restart test VM");
+            vm.memory()
+                .inner()
+                .write_slice(program, GuestAddress(0))
+                .expect("write real-mode guest program");
+            let mut initial_snapshot = vm.snapshot().expect("capture cold initial snapshot");
+            initial_snapshot.vcpu_snapshots[0].sregs.cs.base = 0;
+            initial_snapshot.vcpu_snapshots[0].sregs.cs.selector = 0;
+            initial_snapshot.vcpu_snapshots[0].sregs.ds.base = 0;
+            initial_snapshot.vcpu_snapshots[0].sregs.ds.selector = 0;
+            initial_snapshot.vcpu_snapshots[0].regs.rip = 0;
+            initial_snapshot.vcpu_snapshots[0].regs.rax = 0;
+            initial_snapshot.vcpu_snapshots[0].regs.rflags = 2;
+            vm.restore(&initial_snapshot)
+                .expect("install cold real-mode state");
+            slots.push(VmSlot {
+                vm,
+                status: VmStatus::Running,
+                inbox: VecDeque::new(),
+                disk_faults: DiskFaultFlags::default(),
+                tsc_skew: 0,
+                memory_limit_bytes: None,
+                memory_limit_release_at_tick: None,
+                initial_snapshot: Some(initial_snapshot),
+                vcpu_stall_until: std::collections::BTreeMap::new(),
+                cpu_throttle: None,
+                clock_freeze: None,
+                clock_jitter_bound: 0,
+                process_fault_attempt: None,
+            });
+        }
+        let mut fault_engine = FaultEngine::new(fault_engine_config(&config));
+        fault_engine.begin_run();
+        fault_engine.force_setup_complete();
+        SimulationController {
+            vms: slots,
+            fault_engine,
+            network: NetworkFabric::new(num_vms.max(1), config.seed),
+            tick: 0,
+            quantum,
+            config,
+            guest_artifact_ids: Vec::new(),
+            vm_memory_bases: vec![None; num_vms],
+            fault_application_policy: FaultApplicationPolicy::default(),
+            custom_effect_adapter: None,
+            fault_operation_sequence: 0,
+            pending_process_observations: VecDeque::new(),
+            assertion_checkpoints: Vec::new(),
+            round_poison: None,
+        }
+    }
+
+    fn register_test_catalog_on_vm(
+        vm: &mut DeterministicVm,
+    ) -> (
+        chaoscontrol_protocol::identity::AssertionFingerprint,
+        chaoscontrol_protocol::identity::AssertionFingerprint,
+    ) {
+        use chaoscontrol_protocol::admission::token_for_descriptors;
+        use chaoscontrol_protocol::identity::{
+            AssertionDescriptor, AssertionKind, AssertionLogicalKey, ASSERTION_IDENTITY_VERSION,
+        };
+        use chaoscontrol_protocol::transport::{
+            encode_catalog_begin, encode_catalog_complete, encode_descriptor_frame,
+        };
+        use chaoscontrol_protocol::{
+            HypercallPage, CMD_ASSERT_CATALOG_BEGIN, CMD_ASSERT_CATALOG_COMPLETE,
+            CMD_ASSERT_CATALOG_DESCRIPTOR, STATUS_OK,
+        };
+
+        let descriptor = AssertionDescriptor {
+            identity_version: ASSERTION_IDENTITY_VERSION,
+            namespace: "org.onixresearch.vmm-tests".to_string(),
+            logical_key: AssertionLogicalKey::Stable {
+                key: "restart-preserves-oracle".to_string(),
+            },
+            compatibility_id: Some(1),
+            kind: AssertionKind::Always,
+            message: "restart-preserves-oracle".to_string(),
+            source_file: "controller.rs".to_string(),
+            source_line: 1,
+            source_column: 1,
+            guest: "test-guest".to_string(),
+            category: "restart".to_string(),
+        };
+        let token =
+            token_for_descriptors(core::slice::from_ref(&descriptor)).expect("catalog token");
+        let fingerprint = descriptor.fingerprint().expect("descriptor fingerprint");
+
+        let mut begin = HypercallPage::zeroed();
+        begin.command = CMD_ASSERT_CATALOG_BEGIN;
+        begin.id = 1;
+        begin.payload_len =
+            encode_catalog_begin(&mut begin.payload).expect("encode begin") as u16;
+        assert_eq!(vm.fault_engine_mut().handle_hypercall(&begin).1, STATUS_OK);
+
+        let mut desc_page = HypercallPage::zeroed();
+        desc_page.command = CMD_ASSERT_CATALOG_DESCRIPTOR;
+        desc_page.id = 1;
+        desc_page.payload_len = encode_descriptor_frame(&descriptor, &mut desc_page.payload)
+            .expect("encode desc") as u16;
+        assert_eq!(
+            vm.fault_engine_mut().handle_hypercall(&desc_page).1,
+            STATUS_OK
+        );
+
+        let mut complete = HypercallPage::zeroed();
+        complete.command = CMD_ASSERT_CATALOG_COMPLETE;
+        complete.id = 1;
+        complete.payload_len =
+            encode_catalog_complete(token, &mut complete.payload).expect("encode complete") as u16;
+        assert_eq!(
+            vm.fault_engine_mut().handle_hypercall(&complete).1,
+            STATUS_OK
+        );
+
+        (token, fingerprint)
+    }
+
+    fn record_always_hit_on_vm(
+        vm: &mut DeterministicVm,
+        token: chaoscontrol_protocol::identity::AssertionFingerprint,
+        fingerprint: chaoscontrol_protocol::identity::AssertionFingerprint,
+        condition: bool,
+    ) {
+        use chaoscontrol_protocol::identity::AssertionKind;
+        use chaoscontrol_protocol::transport::{encode_event_frame, EventFrame};
+        use chaoscontrol_protocol::{HypercallPage, CMD_ASSERT_ALWAYS, STATUS_ASSERTION_FAILED, STATUS_OK};
+
+        let mut event_page = HypercallPage::zeroed();
+        event_page.command = CMD_ASSERT_ALWAYS;
+        event_page.id = 1;
+        event_page.flags = u8::from(condition);
+        let frame = EventFrame {
+            catalog_token: token,
+            fingerprint,
+            kind: AssertionKind::Always,
+            details: Vec::new(),
+        };
+        event_page.payload_len =
+            encode_event_frame(&frame, &mut event_page.payload).expect("encode event") as u16;
+        let expected_status = if condition {
+            STATUS_OK
+        } else {
+            STATUS_ASSERTION_FAILED
+        };
+        assert_eq!(
+            vm.fault_engine_mut().handle_hypercall(&event_page).1,
+            expected_status
+        );
+    }
+
+    #[test]
+    fn restart_vm_preserves_oracle_catalog_hits_events_and_allows_idempotent_reregistration() {
+        use chaoscontrol_protocol::admission::CatalogValidationStatus;
+        use chaoscontrol_protocol::{HypercallPage, CMD_LIFECYCLE_SETUP_COMPLETE, STATUS_OK};
+
+        // inc ax; out 0x10, al; jmp 0x0 (loops cleanly without halting)
+        const LOOP_PROGRAM: &[u8] = &[0x40, 0xe6, 0x10, 0xeb, 0xfb];
+        let mut controller = restart_test_controller(&[LOOP_PROGRAM, LOOP_PROGRAM], Some(3), 5);
+        controller.init_thread_timers().unwrap();
+
+        let (token0, fp0) = register_test_catalog_on_vm(&mut controller.vms[0].vm);
+        let (token1, fp1) = register_test_catalog_on_vm(&mut controller.vms[1].vm);
+        assert_eq!(token0, token1);
+        assert_eq!(fp0, fp1);
+
+        record_always_hit_on_vm(&mut controller.vms[0].vm, token0, fp0, true);
+        record_always_hit_on_vm(&mut controller.vms[1].vm, token1, fp1, true);
+        controller.vms[1]
+            .vm
+            .fault_engine_mut()
+            .oracle_mut()
+            .record_event("pre-crash-marker", serde_json::json!({"round": 1}))
+            .expect("record pre-crash event");
+
+        let mut setup = HypercallPage::zeroed();
+        setup.command = CMD_LIFECYCLE_SETUP_COMPLETE;
+        assert_eq!(
+            controller.vms[0]
+                .vm
+                .fault_engine_mut()
+                .handle_hypercall(&setup)
+                .1,
+            STATUS_OK
+        );
+        assert_eq!(
+            controller.vms[1]
+                .vm
+                .fault_engine_mut()
+                .handle_hypercall(&setup)
+                .1,
+            STATUS_OK
+        );
+
+        controller.restart_vm(1).expect("restart VM1");
+
+        // Multi-VM peer ran the full scaled exit budget (3 ticks * quantum 5 = 15 exits)
+        // and stays Running so cluster rounds can deliver peer virtio-net packets.
+        assert_eq!(controller.vms[1].status, VmStatus::Running);
+        assert_eq!(controller.vms[1].vm.exit_count(), 15);
+        assert!(!controller.vms[1].vm.fault_engine().is_setup_complete());
+
+        // Pre-crash oracle catalog, assertion hits, and lifecycle events all survive restart.
+        let oracle1 = controller.vms[1].vm.fault_engine().oracle();
+        assert_eq!(oracle1.catalog_status(), CatalogValidationStatus::Accepted);
+        assert!(oracle1.accepted_catalog().is_some());
+        let record1 = oracle1
+            .structured_assertions()
+            .get(&fp1)
+            .expect("pre-crash assertion survives restart");
+        assert_eq!(record1.hit_count, 1);
+        assert_eq!(record1.true_count, 1);
+        assert_eq!(record1.false_count, 0);
+        let report1 = oracle1.finalized_report_projection();
+        assert!(report1
+            .events
+            .iter()
+            .any(|event| event.name == "pre-crash-marker"));
+
+        // Merging reports across VM0 and restarted VM1 succeeds without IneligibleInput/FatalConflict.
+        let merged = controller.merged_oracle_report();
+        assert_eq!(merged.catalog_status, CatalogValidationStatus::Accepted);
+        assert!(merged.collision_safe_evidence);
+        assert_eq!(merged.structured_assertions[&fp1].hit_count, 2);
+
+        // Engine/oracle setup_complete flags stay synchronized for snapshot/restore.
+        let snap = controller
+            .snapshot_all()
+            .expect("snapshot after restart_vm stays valid");
+        controller
+            .restore_all(&snap)
+            .expect("restore after restart_vm stays valid");
+
+        // Rebooted guest re-registering the identical catalog succeeds idempotently
+        // and accumulates new assertion hits onto the preserved oracle.
+        let (token_after, fp_after) = register_test_catalog_on_vm(&mut controller.vms[1].vm);
+        assert_eq!(token_after, token1);
+        assert_eq!(fp_after, fp1);
+        record_always_hit_on_vm(&mut controller.vms[1].vm, token_after, fp_after, true);
+
+        let merged_after = controller.merged_oracle_report();
+        assert_eq!(
+            merged_after.catalog_status,
+            CatalogValidationStatus::Accepted
+        );
+        assert!(merged_after.collision_safe_evidence);
+        assert_eq!(merged_after.structured_assertions[&fp1].hit_count, 3);
+    }
+
+    #[test]
+    fn restart_vm_scales_budget_by_quantum_and_handles_single_vm_panic_and_setup_complete() {
+        use chaoscontrol_protocol::{HypercallPage, CMD_LIFECYCLE_SETUP_COMPLETE, HYPERCALL_PAGE_ADDR};
+
+        // inc ax; out 0x10, al; jmp 0x0
+        const LOOP_PROGRAM: &[u8] = &[0x40, 0xe6, 0x10, 0xeb, 0xfb];
+
+        // 1. Single-VM budget exhaustion scales by quantum (3 ticks * quantum 7 = 21 exits)
+        //    and marks the VM Crashed.
+        let mut single = restart_test_controller(&[LOOP_PROGRAM], Some(3), 7);
+        single.init_thread_timers().unwrap();
+        single.restart_vm(0).expect("restart single VM");
+        assert_eq!(single.vms[0].vm.exit_count(), 21);
+        assert_eq!(single.vms[0].status, VmStatus::Crashed);
+
+        // 2. Multi-VM peer that panics during reboot (writing "Kernel p" to COM1 0x3f8)
+        //    stops immediately and is marked Crashed.
+        let mut panic_program = vec![0xba, 0xf8, 0x03]; // mov dx, 0x3f8
+        for byte in *b"Kernel p" {
+            panic_program.push(0xb0); // mov al, imm8
+            panic_program.push(byte);
+            panic_program.push(0xee); // out dx, al
+        }
+        panic_program.extend_from_slice(&[0xe6, 0x10, 0xeb, 0xfc]); // out 0x10, al; jmp $-2
+
+        let mut panicked_cluster =
+            restart_test_controller(&[LOOP_PROGRAM, &panic_program], Some(3), 7);
+        panicked_cluster.init_thread_timers().unwrap();
+        panicked_cluster.restart_vm(1).expect("restart panicked VM1");
+        assert_eq!(panicked_cluster.vms[1].status, VmStatus::Crashed);
+        assert_eq!(panicked_cluster.vms[1].vm.exit_count(), 8);
+
+        // 3. Guest that signals CMD_LIFECYCLE_SETUP_COMPLETE via port 0x510 during reboot
+        //    succeeds and remains Running even in a single-VM controller.
+        // mov dx, 0x0510; out dx, al; out 0x10, al; jmp $-2
+        const SETUP_PROGRAM: &[u8] = &[0xba, 0x10, 0x05, 0xee, 0xe6, 0x10, 0xeb, 0xfc];
+        let mut setup_single = restart_test_controller(&[SETUP_PROGRAM], Some(3), 7);
+        setup_single.init_thread_timers().unwrap();
+        // Write CMD_LIFECYCLE_SETUP_COMPLETE into the initial snapshot's hypercall page.
+        let mut setup_page = HypercallPage::zeroed();
+        setup_page.command = CMD_LIFECYCLE_SETUP_COMPLETE;
+        let setup_bytes = unsafe {
+            core::slice::from_raw_parts(
+                &setup_page as *const HypercallPage as *const u8,
+                core::mem::size_of::<HypercallPage>(),
+            )
+        };
+        let initial_snap = setup_single.vms[0]
+            .initial_snapshot
+            .as_mut()
+            .expect("initial snapshot");
+        let crate::snapshot::SnapshotMemory::Full(mem) = &mut initial_snap.memory else {
+            unreachable!("real_mode_test_vm snapshots use Full memory");
+        };
+        let hc_offset = usize::try_from(HYPERCALL_PAGE_ADDR).expect("hypercall page offset");
+        mem[hc_offset..hc_offset + setup_bytes.len()].copy_from_slice(setup_bytes);
+
+        // Register catalog pre-crash so oracle has an active run that accepts setup_complete.
+        let _ = register_test_catalog_on_vm(&mut setup_single.vms[0].vm);
+        setup_single
+            .restart_vm(0)
+            .expect("restart VM that signals setup_complete");
+        assert_eq!(setup_single.vms[0].status, VmStatus::Running);
+        assert!(setup_single.vms[0].vm.fault_engine().is_setup_complete());
     }
 
     #[path = "fault_snapshot_fixtures.rs"]

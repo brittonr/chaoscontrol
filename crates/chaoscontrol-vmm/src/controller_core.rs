@@ -188,6 +188,69 @@ pub(crate) fn next_operation(current: u64) -> u64 {
     current.saturating_add(1)
 }
 
+/// Default bootstrap budget in simulation ticks when `SimulationConfig::bootstrap_budget` is unset.
+pub(crate) const DEFAULT_BOOTSTRAP_BUDGET_TICKS: u64 = 10_000;
+
+/// Convert a bootstrap budget expressed in simulation ticks into an exit budget
+/// using the controller's scheduling quantum (`exits_per_tick = quantum.max(1)`).
+pub(crate) fn restart_bootstrap_exit_budget(
+    bootstrap_budget_ticks: Option<u64>,
+    quantum: u64,
+) -> u64 {
+    bootstrap_budget_ticks
+        .unwrap_or(DEFAULT_BOOTSTRAP_BUDGET_TICKS)
+        .saturating_mul(quantum.max(1))
+}
+
+/// Outcome of the isolated reboot loop in `SimulationController::restart_vm`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestartBootOutcome {
+    /// Guest signaled `setup_complete` during the isolated reboot window.
+    SetupComplete,
+    /// Multi-VM peer exhausted its isolated reboot window without halting or
+    /// panicking; leave it `Running` so it can finish boot/handshake during
+    /// normal cluster rounds (`step_round` + `bridge_network_packets`).
+    IsolatedBudgetExhaustedContinueRunning,
+    /// Guest halted/panicked abnormally during reboot, or a single-VM guest
+    /// exhausted its reboot budget without reaching `setup_complete`.
+    Crashed,
+}
+
+impl RestartBootOutcome {
+    pub(crate) fn target_status(self) -> VmStatus {
+        match self {
+            Self::SetupComplete | Self::IsolatedBudgetExhaustedContinueRunning => VmStatus::Running,
+            Self::Crashed => VmStatus::Crashed,
+        }
+    }
+}
+
+/// Pure decision after one bounded reboot step in `restart_vm`.
+///
+/// Returns `None` while the isolated reboot loop should continue stepping, or
+/// `Some(RestartBootOutcome)` when the loop should terminate.
+pub(crate) fn evaluate_restart_boot_step(
+    setup_complete: bool,
+    halted: bool,
+    exits_run: u64,
+    exit_budget: u64,
+    cluster_vm_count: usize,
+) -> Option<RestartBootOutcome> {
+    if setup_complete {
+        return Some(RestartBootOutcome::SetupComplete);
+    }
+    if halted {
+        return Some(RestartBootOutcome::Crashed);
+    }
+    if exits_run >= exit_budget {
+        if cluster_vm_count > 1 {
+            return Some(RestartBootOutcome::IsolatedBudgetExhaustedContinueRunning);
+        }
+        return Some(RestartBootOutcome::Crashed);
+    }
+    None
+}
+
 /// Decide whether the simulation loop should continue stepping after a round
 /// observed `vms_running == 0`.
 ///
@@ -334,5 +397,46 @@ mod tests {
             &[],
             1_000_000,
         ));
+    }
+
+    #[test]
+    fn restart_bootstrap_exit_budget_scales_ticks_by_quantum() {
+        assert_eq!(restart_bootstrap_exit_budget(None, 50), 500_000);
+        assert_eq!(restart_bootstrap_exit_budget(Some(10_000), 50), 500_000);
+        assert_eq!(restart_bootstrap_exit_budget(Some(250), 0), 250);
+        assert_eq!(restart_bootstrap_exit_budget(Some(u64::MAX), 2), u64::MAX);
+    }
+
+    #[test]
+    fn restart_boot_step_leaves_healthy_multi_vm_peer_running_and_crashes_on_halt() {
+        assert_eq!(
+            evaluate_restart_boot_step(true, false, 100, 100, 1),
+            Some(RestartBootOutcome::SetupComplete)
+        );
+        assert_eq!(RestartBootOutcome::SetupComplete.target_status(), VmStatus::Running);
+
+        assert_eq!(
+            evaluate_restart_boot_step(false, false, 99, 100, 2),
+            None
+        );
+
+        assert_eq!(
+            evaluate_restart_boot_step(false, false, 100, 100, 2),
+            Some(RestartBootOutcome::IsolatedBudgetExhaustedContinueRunning)
+        );
+        assert_eq!(
+            RestartBootOutcome::IsolatedBudgetExhaustedContinueRunning.target_status(),
+            VmStatus::Running
+        );
+
+        assert_eq!(
+            evaluate_restart_boot_step(false, false, 100, 100, 1),
+            Some(RestartBootOutcome::Crashed)
+        );
+        assert_eq!(
+            evaluate_restart_boot_step(false, true, 12, 100, 2),
+            Some(RestartBootOutcome::Crashed)
+        );
+        assert_eq!(RestartBootOutcome::Crashed.target_status(), VmStatus::Crashed);
     }
 }

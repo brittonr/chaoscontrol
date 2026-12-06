@@ -11,13 +11,16 @@
 //! run IDs from the clock, and writing verdict files.
 
 use crate::checkpoint::SerializableBug;
+use crate::validated_config::{Blake3Hex, Sha256Digest};
 use chaoscontrol_replay::snapshot_store::{ReplayParentSnapshotRef, SnapshotStoreError};
 #[cfg(test)]
 use chaoscontrol_vmm::scheduler::core::ProgressBudget;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
+use std::fmt;
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chaoscontrol_replay_evidence_core::classify::classify_replay;
@@ -26,6 +29,244 @@ pub use chaoscontrol_replay_evidence_core::dto::{
     ReplaySnapshotValidation, ReplayVerdict, SnapshotValidationStatus, NOT_REPRODUCED_EXIT_STATUS,
     REPLAY_VERDICT_SCHEMA_VERSION, REPRODUCED_EXIT_STATUS,
 };
+
+/// Validation error returned when constructing or deserializing a [`ValidatedReplayVerdict`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplayVerdictValidationError {
+    /// `schema_version` did not equal [`REPLAY_VERDICT_SCHEMA_VERSION`].
+    UnsupportedSchemaVersion {
+        /// Observed schema version.
+        found: u32,
+        /// Expected schema version.
+        expected: u32,
+    },
+    /// A required non-empty text field was empty, whitespace-only, or contained NUL.
+    InvalidTextField(&'static str),
+    /// `reproduced` conflicted with `replay_class`.
+    ReproducedClassMismatch {
+        /// Recorded `replay_class`.
+        replay_class: ReplayClass,
+        /// Recorded `reproduced` flag.
+        reproduced: bool,
+    },
+    /// `command.exit_status` conflicted with `reproduced`.
+    ExitStatusMismatch {
+        /// Recorded exit status.
+        found: i32,
+        /// Expected exit status.
+        expected: i32,
+    },
+    /// An `artifact_hashes` entry had an empty/NUL path or malformed `sha256:<64 hex>` digest.
+    InvalidArtifactHash(String),
+    /// `schedule_variant.policy_blake3` was not a 64-character lowercase hex BLAKE3 digest.
+    InvalidPolicyBlake3(String),
+    /// `snapshot.reference` contained an empty field, unsafe path, or malformed verified digest.
+    InvalidSnapshotReference(&'static str),
+}
+
+impl fmt::Display for ReplayVerdictValidationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedSchemaVersion { found, expected } => write!(
+                formatter,
+                "unsupported replay verdict schema_version {found} (expected {expected})"
+            ),
+            Self::InvalidTextField(field) => {
+                write!(formatter, "replay verdict field {field:?} must be non-empty and NUL-free")
+            }
+            Self::ReproducedClassMismatch {
+                replay_class,
+                reproduced,
+            } => write!(
+                formatter,
+                "replay verdict reproduced={reproduced} conflicts with replay_class={replay_class:?}"
+            ),
+            Self::ExitStatusMismatch { found, expected } => write!(
+                formatter,
+                "replay verdict exit_status={found} conflicts with expected {expected}"
+            ),
+            Self::InvalidArtifactHash(detail) => {
+                write!(formatter, "invalid replay verdict artifact hash: {detail}")
+            }
+            Self::InvalidPolicyBlake3(raw) => write!(
+                formatter,
+                "invalid schedule_variant.policy_blake3 {raw:?} (expected 64 lowercase hex)"
+            ),
+            Self::InvalidSnapshotReference(detail) => {
+                write!(formatter, "invalid replay verdict snapshot reference: {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ReplayVerdictValidationError {}
+
+fn is_valid_non_empty_text(raw: &str) -> bool {
+    !raw.trim().is_empty() && !raw.contains('\0')
+}
+
+fn is_safe_relative_snapshot_path(raw: &str) -> bool {
+    if !is_valid_non_empty_text(raw) || raw.starts_with('/') || raw.contains('\\') {
+        return false;
+    }
+    let mut saw_normal = false;
+    for component in Path::new(raw).components() {
+        match component {
+            Component::Normal(_) => saw_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    saw_normal
+}
+
+/// Deserialization-validated wrapper around [`ReplayVerdict`].
+///
+/// Enforces exact [`REPLAY_VERDICT_SCHEMA_VERSION`], non-empty NUL-free text
+/// fields, valid `sha256:<64 hex>` artifact hashes, valid 64-hex
+/// `policy_blake3`, safe snapshot reference paths, and consistency between
+/// `replay_class`, `reproduced`, and `command.exit_status` while preserving
+/// byte-for-byte identical JSON wire format.
+///
+/// Direct tuple construction and field access are forbidden because the inner
+/// [`ReplayVerdict`] is private:
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::replay_verdict::{ReplayVerdict, ValidatedReplayVerdict};
+///
+/// let raw = ReplayVerdict::no_bug_found("run-1".into(), "cmd".into(), "diag");
+/// let _ = ValidatedReplayVerdict(raw);
+/// ```
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::replay_verdict::{ReplayVerdict, ValidatedReplayVerdict};
+///
+/// let raw = ReplayVerdict::no_bug_found("run-1".into(), "cmd".into(), "diag");
+/// let valid = ValidatedReplayVerdict::try_new(raw).unwrap();
+/// let _ = &valid.0;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedReplayVerdict(ReplayVerdict);
+
+impl ValidatedReplayVerdict {
+    /// Validate a [`ReplayVerdict`] against schema, digest, path, and verdict-consistency invariants.
+    pub fn try_new(verdict: ReplayVerdict) -> Result<Self, ReplayVerdictValidationError> {
+        if verdict.schema_version != REPLAY_VERDICT_SCHEMA_VERSION {
+            return Err(ReplayVerdictValidationError::UnsupportedSchemaVersion {
+                found: verdict.schema_version,
+                expected: REPLAY_VERDICT_SCHEMA_VERSION,
+            });
+        }
+        if !is_valid_non_empty_text(&verdict.run_id) {
+            return Err(ReplayVerdictValidationError::InvalidTextField("run_id"));
+        }
+        if !is_valid_non_empty_text(&verdict.command.command) {
+            return Err(ReplayVerdictValidationError::InvalidTextField(
+                "command.command",
+            ));
+        }
+        if !is_valid_non_empty_text(&verdict.diagnostic) {
+            return Err(ReplayVerdictValidationError::InvalidTextField("diagnostic"));
+        }
+        if let Some(bug_path) = verdict.bug_path.as_deref() {
+            if !is_valid_non_empty_text(bug_path) {
+                return Err(ReplayVerdictValidationError::InvalidTextField("bug_path"));
+            }
+        }
+        let expected_reproduced = verdict.replay_class == ReplayClass::SnapshotBackedReproduced;
+        if verdict.reproduced != expected_reproduced {
+            return Err(ReplayVerdictValidationError::ReproducedClassMismatch {
+                replay_class: verdict.replay_class,
+                reproduced: verdict.reproduced,
+            });
+        }
+        let expected_exit_status = if expected_reproduced {
+            REPRODUCED_EXIT_STATUS
+        } else {
+            NOT_REPRODUCED_EXIT_STATUS
+        };
+        if verdict.command.exit_status != expected_exit_status {
+            return Err(ReplayVerdictValidationError::ExitStatusMismatch {
+                found: verdict.command.exit_status,
+                expected: expected_exit_status,
+            });
+        }
+        for artifact in &verdict.artifact_hashes {
+            if !is_valid_non_empty_text(&artifact.path) {
+                return Err(ReplayVerdictValidationError::InvalidArtifactHash(
+                    "empty or NUL artifact path".to_string(),
+                ));
+            }
+            Sha256Digest::parse(&artifact.sha256)
+                .map_err(|error| ReplayVerdictValidationError::InvalidArtifactHash(error.to_string()))?;
+        }
+        if let Some(variant) = verdict.schedule_variant.as_ref() {
+            Blake3Hex::parse(&variant.policy_blake3).map_err(|_| {
+                ReplayVerdictValidationError::InvalidPolicyBlake3(variant.policy_blake3.clone())
+            })?;
+        }
+        if let Some(reference) = verdict.snapshot.reference.as_ref() {
+            if !is_valid_non_empty_text(&reference.store) {
+                return Err(ReplayVerdictValidationError::InvalidSnapshotReference(
+                    "empty or NUL store",
+                ));
+            }
+            if !is_valid_non_empty_text(&reference.codec) {
+                return Err(ReplayVerdictValidationError::InvalidSnapshotReference(
+                    "empty or NUL codec",
+                ));
+            }
+            if !is_safe_relative_snapshot_path(&reference.path) {
+                return Err(ReplayVerdictValidationError::InvalidSnapshotReference(
+                    "unsafe or empty snapshot path",
+                ));
+            }
+            if verdict.snapshot.digest_verified && Sha256Digest::parse(&reference.digest).is_err() {
+                return Err(ReplayVerdictValidationError::InvalidSnapshotReference(
+                    "verified snapshot reference has malformed sha256 digest",
+                ));
+            }
+        }
+        Ok(Self(verdict))
+    }
+
+    /// Borrow the validated [`ReplayVerdict`].
+    #[must_use]
+    pub fn as_verdict(&self) -> &ReplayVerdict {
+        &self.0
+    }
+
+    /// Consume and return the validated [`ReplayVerdict`].
+    #[must_use]
+    pub fn into_inner(self) -> ReplayVerdict {
+        self.0
+    }
+}
+
+impl AsRef<ReplayVerdict> for ValidatedReplayVerdict {
+    fn as_ref(&self) -> &ReplayVerdict {
+        self.as_verdict()
+    }
+}
+
+impl From<ValidatedReplayVerdict> for ReplayVerdict {
+    fn from(value: ValidatedReplayVerdict) -> Self {
+        value.into_inner()
+    }
+}
+
+impl Serialize for ValidatedReplayVerdict {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ValidatedReplayVerdict {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = ReplayVerdict::deserialize(deserializer)?;
+        Self::try_new(raw).map_err(serde::de::Error::custom)
+    }
+}
 
 pub struct ReproduceVerdictInput<'a> {
     pub run_id: String,
@@ -86,6 +327,14 @@ pub fn verdict_from_reproduce(
         target_failed,
         diagnostic,
     } = input;
+    if !is_valid_non_empty_text(&run_id)
+        || !is_valid_non_empty_text(&command)
+        || !is_valid_non_empty_text(&bug_path)
+        || !is_valid_non_empty_text(&diagnostic)
+        || Sha256Digest::parse(&bug_artifact_hash.sha256).is_err()
+    {
+        return Err(crate::bug::identity::BugIdentityError::MalformedCarrier);
+    }
     let assertion_identity = bug.require_replay_identity()?.clone();
     let replay_class = classify_reproduce(bug, &snapshot, target_failed);
     let reproduced = replay_class == ReplayClass::SnapshotBackedReproduced;
@@ -133,6 +382,11 @@ pub fn verdict_from_reproduce(
     let mut artifact_hashes = vec![bug_artifact_hash];
     if snapshot.digest_verified {
         if let Some(reference) = snapshot.reference.as_ref() {
+            if !is_safe_relative_snapshot_path(&reference.path)
+                || Sha256Digest::parse(&reference.digest).is_err()
+            {
+                return Err(crate::bug::identity::BugIdentityError::MalformedCarrier);
+            }
             let bug_parent = Path::new(&bug_path)
                 .parent()
                 .unwrap_or_else(|| Path::new("."));
@@ -914,5 +1168,137 @@ mod tests {
             verdict_from_reproduce(reproduced_input(&bug, &reordered_execution)),
             Err(crate::bug::identity::BugIdentityError::ReportMismatch)
         );
+    }
+
+    #[test]
+    fn verdict_from_reproduce_rejects_empty_text_malformed_hashes_and_traversal_snapshot_refs() {
+        let bug = bug(2, true);
+        let report = report_for_bug(&bug, false);
+
+        let mut empty_run = reproduced_input(&bug, &report);
+        empty_run.run_id = "   ".to_string();
+        assert_eq!(
+            verdict_from_reproduce(empty_run),
+            Err(crate::bug::identity::BugIdentityError::MalformedCarrier)
+        );
+
+        let mut empty_cmd = reproduced_input(&bug, &report);
+        empty_cmd.command = String::new();
+        assert_eq!(
+            verdict_from_reproduce(empty_cmd),
+            Err(crate::bug::identity::BugIdentityError::MalformedCarrier)
+        );
+
+        let mut empty_diag = reproduced_input(&bug, &report);
+        empty_diag.diagnostic = " \n ".to_string();
+        assert_eq!(
+            verdict_from_reproduce(empty_diag),
+            Err(crate::bug::identity::BugIdentityError::MalformedCarrier)
+        );
+
+        let mut bad_hash = reproduced_input(&bug, &report);
+        bad_hash.bug_artifact_hash.sha256 = "sha256:not-hex".to_string();
+        assert_eq!(
+            verdict_from_reproduce(bad_hash),
+            Err(crate::bug::identity::BugIdentityError::MalformedCarrier)
+        );
+
+        let mut bad_snap_path = reproduced_input(&bug, &report);
+        bad_snap_path.snapshot.reference.as_mut().unwrap().path =
+            "../escape/snap.bin".to_string();
+        assert_eq!(
+            verdict_from_reproduce(bad_snap_path),
+            Err(crate::bug::identity::BugIdentityError::MalformedCarrier)
+        );
+
+        let mut bad_snap_digest = reproduced_input(&bug, &report);
+        bad_snap_digest.snapshot.reference.as_mut().unwrap().digest =
+            "b3:0000".to_string();
+        assert_eq!(
+            verdict_from_reproduce(bad_snap_digest),
+            Err(crate::bug::identity::BugIdentityError::MalformedCarrier)
+        );
+    }
+
+    #[test]
+    fn validated_replay_verdict_round_trips_and_rejects_forged_wire_documents() {
+        let mut bug = bug(2, true);
+        bug.schedule_variant = Some(chaoscontrol_vmm::scheduler::ScheduleVariant {
+            scheduler_seed: TEST_VARIANT_SEED,
+            strategy_override: None,
+            progress_budget_override: Some(ProgressBudget::Instructions(TEST_QUANTUM_OVERRIDE)),
+        });
+        let report = report_for_bug(&bug, false);
+        let raw = verdict_from_reproduce(reproduced_input(&bug, &report)).expect("verdict");
+        let valid = ValidatedReplayVerdict::try_new(raw.clone()).expect("valid verdict");
+
+        let raw_json = serde_json::to_string_pretty(&raw).expect("raw json");
+        let valid_json = serde_json::to_string_pretty(&valid).expect("valid json");
+        assert_eq!(raw_json, valid_json, "wire JSON must be byte-for-byte identical");
+
+        let decoded: ValidatedReplayVerdict =
+            serde_json::from_str(&valid_json).expect("deserialize validated verdict");
+        assert_eq!(decoded, valid);
+
+        let base: serde_json::Value = serde_json::from_str(&valid_json).expect("json value");
+        let bad_cases: Vec<(&str, serde_json::Value)> = vec![
+            ("forged schema_version", {
+                let mut v = base.clone();
+                v["schema_version"] = serde_json::json!(99);
+                v
+            }),
+            ("empty run_id", {
+                let mut v = base.clone();
+                v["run_id"] = serde_json::json!("   ");
+                v
+            }),
+            ("nul diagnostic", {
+                let mut v = base.clone();
+                v["diagnostic"] = serde_json::json!("ok\0bad");
+                v
+            }),
+            ("empty command", {
+                let mut v = base.clone();
+                v["command"]["command"] = serde_json::json!("");
+                v
+            }),
+            ("mismatched exit_status", {
+                let mut v = base.clone();
+                v["command"]["exit_status"] = serde_json::json!(1);
+                v
+            }),
+            ("mismatched reproduced flag", {
+                let mut v = base.clone();
+                v["reproduced"] = serde_json::json!(false);
+                v
+            }),
+            ("malformed artifact sha256", {
+                let mut v = base.clone();
+                v["artifact_hashes"][0]["sha256"] = serde_json::json!("sha256:short");
+                v
+            }),
+            ("malformed policy_blake3", {
+                let mut v = base.clone();
+                v["schedule_variant"]["policy_blake3"] = serde_json::json!("not-hex");
+                v
+            }),
+            ("traversal snapshot path", {
+                let mut v = base.clone();
+                v["snapshot"]["reference"]["path"] = serde_json::json!("../escape.bin");
+                v
+            }),
+            ("unknown top-level field", {
+                let mut v = base.clone();
+                v["forged_extra"] = serde_json::json!(1);
+                v
+            }),
+        ];
+
+        for (label, mutated) in bad_cases {
+            assert!(
+                serde_json::from_value::<ValidatedReplayVerdict>(mutated).is_err(),
+                "{label} must fail ValidatedReplayVerdict Deserialize"
+            );
+        }
     }
 }

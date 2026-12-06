@@ -32,11 +32,23 @@ pub const BLAKE3_HEX_LEN: usize = 64;
 /// Canonical prefix for ChaosControl BLAKE3 artifact digests (`b3:<64 hex>`).
 pub const BLAKE3_PREFIX: &str = "b3:";
 
+/// Expected lowercase hexadecimal character length of a SHA-256 digest.
+pub const SHA256_HEX_LEN: usize = 64;
+
+/// Canonical prefix for ChaosControl SHA-256 artifact digests (`sha256:<64 hex>`).
+pub const SHA256_PREFIX: &str = "sha256:";
+
 /// Canonical schema identifier for `chaoscontrol.run-summary.v1`.
 pub const RUN_SUMMARY_SCHEMA_V1: &str = "chaoscontrol.run-summary.v1";
 
 /// Canonical schema identifier for `chaoscontrol.campaign-summary.v1`.
 pub const CAMPAIGN_SUMMARY_SCHEMA_V1: &str = "chaoscontrol.campaign-summary.v1";
+
+/// Canonical schema identifier for `chaoscontrol.initrd-pack.v1`.
+pub const INITRD_PACK_SCHEMA_V1: &str = "chaoscontrol.initrd-pack.v1";
+
+/// Canonical schema identifier for `chaoscontrol.restore-probe-receipt.v1`.
+pub const PROBE_RECEIPT_SCHEMA_V1: &str = "chaoscontrol.restore-probe-receipt.v1";
 
 /// Validation error returned when constructing or parsing a validated config type.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,10 +115,16 @@ pub enum ConfigValidationError {
     },
     /// A prefixed BLAKE3 digest did not match `b3:<64 lowercase ASCII hex>`.
     InvalidBlake3Digest(String),
+    /// A prefixed SHA-256 digest did not match `sha256:<64 lowercase ASCII hex>`.
+    InvalidSha256Digest(String),
     /// A run summary schema identifier did not equal [`RUN_SUMMARY_SCHEMA_V1`].
     InvalidRunSummarySchema(String),
     /// A campaign summary schema identifier did not equal [`CAMPAIGN_SUMMARY_SCHEMA_V1`].
     InvalidCampaignSummarySchema(String),
+    /// An initrd pack receipt schema identifier did not equal [`INITRD_PACK_SCHEMA_V1`].
+    InvalidInitrdPackSchema(String),
+    /// A restore probe receipt schema identifier did not equal [`PROBE_RECEIPT_SCHEMA_V1`].
+    InvalidProbeReceiptSchema(String),
     /// A disk image path was empty or whitespace-only.
     EmptyDiskImagePath,
     /// A disk image path had leading or trailing whitespace.
@@ -179,6 +197,10 @@ impl fmt::Display for ConfigValidationError {
                 formatter,
                 "invalid BLAKE3 digest {raw:?} (expected '{BLAKE3_PREFIX}<{BLAKE3_HEX_LEN} lowercase hex>')"
             ),
+            Self::InvalidSha256Digest(raw) => write!(
+                formatter,
+                "invalid SHA-256 digest {raw:?} (expected '{SHA256_PREFIX}<{SHA256_HEX_LEN} lowercase hex>')"
+            ),
             Self::InvalidRunSummarySchema(raw) => write!(
                 formatter,
                 "invalid run summary schema {raw:?} (expected {RUN_SUMMARY_SCHEMA_V1:?})"
@@ -186,6 +208,14 @@ impl fmt::Display for ConfigValidationError {
             Self::InvalidCampaignSummarySchema(raw) => write!(
                 formatter,
                 "invalid campaign summary schema {raw:?} (expected {CAMPAIGN_SUMMARY_SCHEMA_V1:?})"
+            ),
+            Self::InvalidInitrdPackSchema(raw) => write!(
+                formatter,
+                "invalid initrd pack schema {raw:?} (expected {INITRD_PACK_SCHEMA_V1:?})"
+            ),
+            Self::InvalidProbeReceiptSchema(raw) => write!(
+                formatter,
+                "invalid probe receipt schema {raw:?} (expected {PROBE_RECEIPT_SCHEMA_V1:?})"
             ),
             Self::EmptyDiskImagePath => {
                 write!(formatter, "disk_image must be non-empty and non-whitespace")
@@ -1839,6 +1869,308 @@ impl<'de> Deserialize<'de> for CampaignSummarySchemaV1 {
     }
 }
 
+/// Validated canonical ChaosControl SHA-256 artifact digest (`sha256:<64 lowercase hex>`).
+///
+/// Direct tuple construction and field access are forbidden because the inner
+/// `String` is private:
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::Sha256Digest;
+///
+/// let _ = Sha256Digest("b3:0000".to_string());
+/// ```
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::Sha256Digest;
+///
+/// let digest = Sha256Digest::parse(&format!("sha256:{}", "a".repeat(64))).unwrap();
+/// let _ = &digest.0;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Sha256Digest(String);
+
+impl Sha256Digest {
+    /// Validate and construct a prefixed `sha256:<64 lowercase hex>` digest.
+    pub fn parse(raw: &str) -> Result<Self, ConfigValidationError> {
+        Self::validate_str(raw)?;
+        Ok(Self(raw.to_string()))
+    }
+
+    /// Validate and construct a prefixed `sha256:<64 lowercase hex>` digest from an owned string.
+    pub fn try_new(raw: impl Into<String>) -> Result<Self, ConfigValidationError> {
+        let value = raw.into();
+        Self::validate_str(&value)?;
+        Ok(Self(value))
+    }
+
+    fn validate_str(raw: &str) -> Result<(), ConfigValidationError> {
+        let Some(hex) = raw.strip_prefix(SHA256_PREFIX) else {
+            return Err(ConfigValidationError::InvalidSha256Digest(raw.to_string()));
+        };
+        if hex.len() != SHA256_HEX_LEN
+            || !hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(ConfigValidationError::InvalidSha256Digest(raw.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Borrow the canonical `sha256:<64 lowercase hex>` wire string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Borrow the 64-character lowercase hex payload after `sha256:`.
+    #[must_use]
+    pub fn hex_str(&self) -> &str {
+        &self.0[SHA256_PREFIX.len()..]
+    }
+
+    /// Consume and return the canonical `sha256:<64 lowercase hex>` `String`.
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl AsRef<str> for Sha256Digest {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for Sha256Digest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl FromStr for Sha256Digest {
+    type Err = ConfigValidationError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<&str> for Sha256Digest {
+    type Error = ConfigValidationError;
+
+    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<String> for Sha256Digest {
+    type Error = ConfigValidationError;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::try_new(raw)
+    }
+}
+
+impl From<Sha256Digest> for String {
+    fn from(value: Sha256Digest) -> Self {
+        value.into_inner()
+    }
+}
+
+impl Serialize for Sha256Digest {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Sha256Digest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::try_new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Exact schema witness for `"chaoscontrol.initrd-pack.v1"`.
+///
+/// Serializes as `"chaoscontrol.initrd-pack.v1"` and rejects any other schema
+/// string during deserialization. Direct tuple construction and field access
+/// are forbidden because the inner unit field is private:
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::InitrdPackSchemaV1;
+///
+/// let _ = InitrdPackSchemaV1(());
+/// ```
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::InitrdPackSchemaV1;
+///
+/// let schema = InitrdPackSchemaV1::new();
+/// let _ = schema.0;
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct InitrdPackSchemaV1(());
+
+impl InitrdPackSchemaV1 {
+    /// Canonical singleton instance.
+    pub const INSTANCE: Self = Self(());
+
+    /// Construct the validated `chaoscontrol.initrd-pack.v1` schema witness.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(())
+    }
+
+    /// Parse and validate that `raw` equals `"chaoscontrol.initrd-pack.v1"`.
+    pub fn parse(raw: &str) -> Result<Self, ConfigValidationError> {
+        if raw == INITRD_PACK_SCHEMA_V1 {
+            Ok(Self(()))
+        } else {
+            Err(ConfigValidationError::InvalidInitrdPackSchema(
+                raw.to_string(),
+            ))
+        }
+    }
+
+    /// Return the exact schema identifier string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        INITRD_PACK_SCHEMA_V1
+    }
+}
+
+impl AsRef<str> for InitrdPackSchemaV1 {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for InitrdPackSchemaV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for InitrdPackSchemaV1 {
+    type Err = ConfigValidationError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<&str> for InitrdPackSchemaV1 {
+    type Error = ConfigValidationError;
+
+    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+        Self::parse(raw)
+    }
+}
+
+impl Serialize for InitrdPackSchemaV1 {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(INITRD_PACK_SCHEMA_V1)
+    }
+}
+
+impl<'de> Deserialize<'de> for InitrdPackSchemaV1 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Exact schema witness for `"chaoscontrol.restore-probe-receipt.v1"`.
+///
+/// Serializes as `"chaoscontrol.restore-probe-receipt.v1"` and rejects any
+/// other schema string during deserialization. Direct tuple construction and
+/// field access are forbidden because the inner unit field is private:
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::ProbeReceiptSchemaV1;
+///
+/// let _ = ProbeReceiptSchemaV1(());
+/// ```
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::ProbeReceiptSchemaV1;
+///
+/// let schema = ProbeReceiptSchemaV1::new();
+/// let _ = schema.0;
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct ProbeReceiptSchemaV1(());
+
+impl ProbeReceiptSchemaV1 {
+    /// Canonical singleton instance.
+    pub const INSTANCE: Self = Self(());
+
+    /// Construct the validated `chaoscontrol.restore-probe-receipt.v1` schema witness.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(())
+    }
+
+    /// Parse and validate that `raw` equals `"chaoscontrol.restore-probe-receipt.v1"`.
+    pub fn parse(raw: &str) -> Result<Self, ConfigValidationError> {
+        if raw == PROBE_RECEIPT_SCHEMA_V1 {
+            Ok(Self(()))
+        } else {
+            Err(ConfigValidationError::InvalidProbeReceiptSchema(
+                raw.to_string(),
+            ))
+        }
+    }
+
+    /// Return the exact schema identifier string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        PROBE_RECEIPT_SCHEMA_V1
+    }
+}
+
+impl AsRef<str> for ProbeReceiptSchemaV1 {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for ProbeReceiptSchemaV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ProbeReceiptSchemaV1 {
+    type Err = ConfigValidationError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<&str> for ProbeReceiptSchemaV1 {
+    type Error = ConfigValidationError;
+
+    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+        Self::parse(raw)
+    }
+}
+
+impl Serialize for ProbeReceiptSchemaV1 {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(PROBE_RECEIPT_SCHEMA_V1)
+    }
+}
+
+impl<'de> Deserialize<'de> for ProbeReceiptSchemaV1 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Validated non-empty, whitespace-trimmed, NUL-free disk image path.
 ///
 /// Direct tuple construction and field access are forbidden because the inner
@@ -2519,6 +2851,95 @@ mod tests {
                 ),
                 "scenario {bad:?} must be rejected"
             );
+        }
+    }
+
+    #[test]
+    fn sha256_digest_validates_exact_prefix_and_64_lower_hex_and_serde() {
+        let good_hex = "0123456789abcdef".repeat(4);
+        let good = format!("sha256:{good_hex}");
+        let parsed = Sha256Digest::parse(&good).expect("valid sha256 digest");
+        assert_eq!(parsed.as_str(), good);
+        assert_eq!(parsed.hex_str(), good_hex);
+        let json = serde_json::to_string(&parsed).expect("serialize");
+        assert_eq!(json, format!("\"{good}\""));
+        assert_eq!(
+            serde_json::from_str::<Sha256Digest>(&json).expect("deserialize"),
+            parsed
+        );
+
+        let upper = format!("sha256:{}", good_hex.to_ascii_uppercase());
+        let short = format!("sha256:{}", "a".repeat(63));
+        let long = format!("sha256:{}", "a".repeat(65));
+        let non_hex = format!("sha256:{}g", "a".repeat(63));
+        let wrong_prefix = format!("b3:{good_hex}");
+        for bad in [
+            "",
+            good_hex.as_str(),
+            "sha256:",
+            upper.as_str(),
+            short.as_str(),
+            long.as_str(),
+            non_hex.as_str(),
+            wrong_prefix.as_str(),
+        ] {
+            assert!(
+                Sha256Digest::parse(bad).is_err(),
+                "sha256 {bad:?} must fail"
+            );
+            let bad_json = serde_json::to_string(bad).expect("json");
+            assert!(
+                serde_json::from_str::<Sha256Digest>(&bad_json).is_err(),
+                "sha256 {bad:?} must fail Deserialize"
+            );
+        }
+    }
+
+    #[test]
+    fn initrd_pack_and_probe_receipt_schema_witnesses_validate_exact_identifiers() {
+        let initrd = InitrdPackSchemaV1::parse(INITRD_PACK_SCHEMA_V1).expect("exact initrd schema");
+        assert_eq!(initrd, InitrdPackSchemaV1::INSTANCE);
+        assert_eq!(initrd.as_str(), "chaoscontrol.initrd-pack.v1");
+        let initrd_json = serde_json::to_string(&initrd).expect("serialize initrd schema");
+        assert_eq!(initrd_json, "\"chaoscontrol.initrd-pack.v1\"");
+        assert_eq!(
+            serde_json::from_str::<InitrdPackSchemaV1>(&initrd_json).expect("deserialize"),
+            initrd
+        );
+        for bad in [
+            "",
+            "chaoscontrol.initrd-pack.v0",
+            "chaoscontrol.initrd-pack.v2",
+            "chaoscontrol.initrd-pack.v1 ",
+            "CHAOSCONTROL.INITRD-PACK.V1",
+            "chaoscontrol.run-summary.v1",
+        ] {
+            assert!(InitrdPackSchemaV1::parse(bad).is_err());
+            let bad_json = serde_json::to_string(bad).expect("json");
+            assert!(serde_json::from_str::<InitrdPackSchemaV1>(&bad_json).is_err());
+        }
+
+        let probe =
+            ProbeReceiptSchemaV1::parse(PROBE_RECEIPT_SCHEMA_V1).expect("exact probe schema");
+        assert_eq!(probe, ProbeReceiptSchemaV1::INSTANCE);
+        assert_eq!(probe.as_str(), "chaoscontrol.restore-probe-receipt.v1");
+        let probe_json = serde_json::to_string(&probe).expect("serialize probe schema");
+        assert_eq!(probe_json, "\"chaoscontrol.restore-probe-receipt.v1\"");
+        assert_eq!(
+            serde_json::from_str::<ProbeReceiptSchemaV1>(&probe_json).expect("deserialize"),
+            probe
+        );
+        for bad in [
+            "",
+            "chaoscontrol.restore-probe-receipt.v0",
+            "chaoscontrol.restore-probe-receipt.v2",
+            "chaoscontrol.restore-probe-receipt.v1 ",
+            "CHAOSCONTROL.RESTORE-PROBE-RECEIPT.V1",
+            "chaoscontrol.initrd-pack.v1",
+        ] {
+            assert!(ProbeReceiptSchemaV1::parse(bad).is_err());
+            let bad_json = serde_json::to_string(bad).expect("json");
+            assert!(serde_json::from_str::<ProbeReceiptSchemaV1>(&bad_json).is_err());
         }
     }
 }

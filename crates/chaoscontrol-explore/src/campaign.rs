@@ -827,8 +827,11 @@ pub fn generate_seeds(
             | ConfigValidationError::AliasedOutputDirs
             | ConfigValidationError::InvalidBlake3Hex { .. }
             | ConfigValidationError::InvalidBlake3Digest(_)
+            | ConfigValidationError::InvalidSha256Digest(_)
             | ConfigValidationError::InvalidRunSummarySchema(_)
             | ConfigValidationError::InvalidCampaignSummarySchema(_)
+            | ConfigValidationError::InvalidInitrdPackSchema(_)
+            | ConfigValidationError::InvalidProbeReceiptSchema(_)
             | ConfigValidationError::EmptyDiskImagePath
             | ConfigValidationError::DiskImagePathEdgeWhitespace(_)
             | ConfigValidationError::DiskImagePathContainsNul

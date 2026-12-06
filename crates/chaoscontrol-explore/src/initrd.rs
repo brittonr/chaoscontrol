@@ -6,17 +6,20 @@
 //! `devmajor`, `devminor`, inode numbers, and entry ordering) is fixed so two
 //! runs on the same static x86_64 ELF produce byte-identical archives.
 
-use serde::{Deserialize, Serialize};
+use crate::validated_config::{Blake3Digest, PositiveUsize};
+pub use crate::validated_config::{InitrdPackSchemaV1, INITRD_PACK_SCHEMA_V1};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeSet;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::str::FromStr;
 
 /// Stable schema identifier for [`InitrdPackReceipt`].
-pub const INITRD_PACK_SCHEMA: &str = "chaoscontrol.initrd-pack.v1";
+pub const INITRD_PACK_SCHEMA: &str = INITRD_PACK_SCHEMA_V1;
 
 /// Maximum accepted guest binary size (128 MiB).
 pub const MAX_GUEST_BIN_BYTES: usize = 128 * 1024 * 1024;
@@ -49,17 +52,524 @@ const EM_X86_64: u16 = 62;
 const PT_INTERP: u32 = 3;
 const PN_XNUM: u16 = 0xffff;
 
+/// Validation error for [`InitrdOutputPath`], [`InitrdEntryPath`], and [`InitrdEntryList`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InitrdReceiptValidationError {
+    /// Output path was empty or whitespace-only.
+    EmptyOutputPath,
+    /// Output path contained an embedded NUL byte.
+    OutputPathContainsNul,
+    /// An initrd CPIO entry path was empty, absolute, non-canonical, or contained traversal / control bytes.
+    InvalidEntryPath(String),
+    /// The initrd entry list was empty.
+    EmptyEntries,
+    /// The initrd entry list did not contain the mandatory `"init"` entry.
+    MissingInitEntry,
+    /// The initrd entry list contained a duplicate entry.
+    DuplicateEntry(String),
+    /// Entries within the directory prefix or extra-file suffix were not strictly sorted.
+    UnsortedEntries {
+        /// Preceding entry path.
+        previous: String,
+        /// Out-of-order entry path.
+        next: String,
+    },
+}
+
+impl fmt::Display for InitrdReceiptValidationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyOutputPath => write!(formatter, "initrd output path must be non-empty"),
+            Self::OutputPathContainsNul => {
+                write!(formatter, "initrd output path must not contain NUL bytes")
+            }
+            Self::InvalidEntryPath(raw) => write!(
+                formatter,
+                "invalid initrd entry path {raw:?} (expected canonical relative POSIX path without '/', '.', '..', '\\\\', or control bytes)"
+            ),
+            Self::EmptyEntries => write!(formatter, "initrd entries must be non-empty"),
+            Self::MissingInitEntry => {
+                write!(formatter, "initrd entries must contain mandatory 'init' entry")
+            }
+            Self::DuplicateEntry(entry) => {
+                write!(formatter, "duplicate initrd entry {entry:?}")
+            }
+            Self::UnsortedEntries { previous, next } => write!(
+                formatter,
+                "initrd entries must be strictly sorted within each section ({previous:?} before {next:?})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for InitrdReceiptValidationError {}
+
+/// Validated non-empty, NUL-free output path recorded in [`InitrdPackReceipt`].
+///
+/// Direct tuple construction and field access are forbidden because the inner
+/// `String` is private:
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::initrd::InitrdOutputPath;
+///
+/// let _ = InitrdOutputPath(String::new());
+/// ```
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::initrd::InitrdOutputPath;
+///
+/// let path = InitrdOutputPath::parse("/tmp/initrd.cpio").unwrap();
+/// let _ = &path.0;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct InitrdOutputPath(String);
+
+impl InitrdOutputPath {
+    /// Validate and construct an [`InitrdOutputPath`] from a string slice.
+    pub fn parse(raw: &str) -> Result<Self, InitrdReceiptValidationError> {
+        Self::validate_str(raw)?;
+        Ok(Self(raw.to_string()))
+    }
+
+    /// Validate and construct an [`InitrdOutputPath`] from an owned or borrowed string.
+    pub fn try_new(raw: impl Into<String>) -> Result<Self, InitrdReceiptValidationError> {
+        let value = raw.into();
+        Self::validate_str(&value)?;
+        Ok(Self(value))
+    }
+
+    fn validate_str(raw: &str) -> Result<(), InitrdReceiptValidationError> {
+        if raw.contains('\0') {
+            return Err(InitrdReceiptValidationError::OutputPathContainsNul);
+        }
+        if raw.trim().is_empty() {
+            return Err(InitrdReceiptValidationError::EmptyOutputPath);
+        }
+        Ok(())
+    }
+
+    /// Borrow the validated output path as a `&str`.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Borrow the validated output path as a [`Path`].
+    #[must_use]
+    pub fn as_path(&self) -> &Path {
+        Path::new(&self.0)
+    }
+
+    /// Consume and return the validated inner `String`.
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl AsRef<str> for InitrdOutputPath {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<Path> for InitrdOutputPath {
+    fn as_ref(&self) -> &Path {
+        self.as_path()
+    }
+}
+
+impl fmt::Display for InitrdOutputPath {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl FromStr for InitrdOutputPath {
+    type Err = InitrdReceiptValidationError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<&str> for InitrdOutputPath {
+    type Error = InitrdReceiptValidationError;
+
+    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<String> for InitrdOutputPath {
+    type Error = InitrdReceiptValidationError;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::try_new(raw)
+    }
+}
+
+impl From<InitrdOutputPath> for String {
+    fn from(value: InitrdOutputPath) -> Self {
+        value.into_inner()
+    }
+}
+
+impl PartialEq<&str> for InitrdOutputPath {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<str> for InitrdOutputPath {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl Serialize for InitrdOutputPath {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for InitrdOutputPath {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::try_new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Validated canonical relative POSIX CPIO archive entry path.
+///
+/// Rejects empty paths, leading/trailing `/`, empty segments (`//`), `.` and
+/// `..` traversal components, backslashes (`\\`), NUL bytes, and ASCII control
+/// characters.
+///
+/// Direct tuple construction and field access are forbidden because the inner
+/// `String` is private:
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::initrd::InitrdEntryPath;
+///
+/// let _ = InitrdEntryPath("../escape".to_string());
+/// ```
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::initrd::InitrdEntryPath;
+///
+/// let entry = InitrdEntryPath::parse("init").unwrap();
+/// let _ = &entry.0;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct InitrdEntryPath(String);
+
+impl InitrdEntryPath {
+    /// Validate and construct an [`InitrdEntryPath`] from a string slice.
+    pub fn parse(raw: &str) -> Result<Self, InitrdReceiptValidationError> {
+        Self::validate_str(raw)?;
+        Ok(Self(raw.to_string()))
+    }
+
+    /// Validate and construct an [`InitrdEntryPath`] from an owned or borrowed string.
+    pub fn try_new(raw: impl Into<String>) -> Result<Self, InitrdReceiptValidationError> {
+        let value = raw.into();
+        Self::validate_str(&value)?;
+        Ok(Self(value))
+    }
+
+    fn validate_str(raw: &str) -> Result<(), InitrdReceiptValidationError> {
+        if raw.is_empty()
+            || raw.starts_with('/')
+            || raw.ends_with('/')
+            || raw.contains('\\')
+            || raw.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+        {
+            return Err(InitrdReceiptValidationError::InvalidEntryPath(
+                raw.to_string(),
+            ));
+        }
+        for segment in raw.split('/') {
+            if segment.is_empty() || segment == "." || segment == ".." {
+                return Err(InitrdReceiptValidationError::InvalidEntryPath(
+                    raw.to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Borrow the validated CPIO entry path.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consume and return the validated inner `String`.
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl AsRef<str> for InitrdEntryPath {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for InitrdEntryPath {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl FromStr for InitrdEntryPath {
+    type Err = InitrdReceiptValidationError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<&str> for InitrdEntryPath {
+    type Error = InitrdReceiptValidationError;
+
+    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<String> for InitrdEntryPath {
+    type Error = InitrdReceiptValidationError;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::try_new(raw)
+    }
+}
+
+impl From<InitrdEntryPath> for String {
+    fn from(value: InitrdEntryPath) -> Self {
+        value.into_inner()
+    }
+}
+
+impl PartialEq<&str> for InitrdEntryPath {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<str> for InitrdEntryPath {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl Serialize for InitrdEntryPath {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for InitrdEntryPath {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::try_new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Validated canonical CPIO entry list emitted into an initramfs archive.
+///
+/// Enforces:
+/// - Non-empty entry list containing mandatory `"init"`
+/// - Every entry is a validated [`InitrdEntryPath`] (no `..`, leading `/`, or NUL)
+/// - All entries are unique
+/// - Entries before `"init"` (directories) are strictly sorted lexicographically
+/// - Entries after `"init"` (bundled extra files) are strictly sorted lexicographically
+///
+/// Direct tuple construction and field access are forbidden because the inner
+/// `Vec<InitrdEntryPath>` is private:
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::initrd::InitrdEntryList;
+///
+/// let _ = InitrdEntryList(vec![]);
+/// ```
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::initrd::InitrdEntryList;
+///
+/// let entries = InitrdEntryList::try_from_strings(["dev", "init"]).unwrap();
+/// let _ = &entries.0;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct InitrdEntryList(Vec<InitrdEntryPath>);
+
+impl InitrdEntryList {
+    /// Validate an owned vector of [`InitrdEntryPath`] archive entries.
+    pub fn try_new(entries: Vec<InitrdEntryPath>) -> Result<Self, InitrdReceiptValidationError> {
+        Self::validate_entries(&entries)?;
+        Ok(Self(entries))
+    }
+
+    /// Validate and construct from any iterable of entry path strings.
+    pub fn try_from_strings<I, S>(entries: I) -> Result<Self, InitrdReceiptValidationError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let parsed = entries
+            .into_iter()
+            .map(InitrdEntryPath::try_new)
+            .collect::<Result<Vec<_>, _>>()?;
+        Self::try_new(parsed)
+    }
+
+    fn validate_entries(entries: &[InitrdEntryPath]) -> Result<(), InitrdReceiptValidationError> {
+        if entries.is_empty() {
+            return Err(InitrdReceiptValidationError::EmptyEntries);
+        }
+        let mut seen = BTreeSet::new();
+        let mut init_index = None;
+        for (index, entry) in entries.iter().enumerate() {
+            if !seen.insert(entry.as_str()) {
+                return Err(InitrdReceiptValidationError::DuplicateEntry(
+                    entry.as_str().to_string(),
+                ));
+            }
+            if entry.as_str() == "init" {
+                init_index = Some(index);
+            }
+        }
+        let Some(init_pos) = init_index else {
+            return Err(InitrdReceiptValidationError::MissingInitEntry);
+        };
+        for section in [&entries[..init_pos], &entries[init_pos + 1..]] {
+            for pair in section.windows(2) {
+                if pair[0].as_str() >= pair[1].as_str() {
+                    return Err(InitrdReceiptValidationError::UnsortedEntries {
+                        previous: pair[0].as_str().to_string(),
+                        next: pair[1].as_str().to_string(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Borrow the validated archive entries as a slice.
+    #[must_use]
+    pub fn as_slice(&self) -> &[InitrdEntryPath] {
+        &self.0
+    }
+
+    /// Return the number of entries (always `>= 1`).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Always returns `false` because [`InitrdEntryList`] is non-empty by construction.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Iterate over validated archive entries.
+    pub fn iter(&self) -> std::slice::Iter<'_, InitrdEntryPath> {
+        self.0.iter()
+    }
+
+    /// Return whether `entry` is present in this archive entry list.
+    #[must_use]
+    pub fn contains(&self, entry: &str) -> bool {
+        self.0.iter().any(|item| item.as_str() == entry)
+    }
+
+    /// Borrow entries as a `Vec<&str>` in archive order.
+    #[must_use]
+    pub fn as_str_vec(&self) -> Vec<&str> {
+        self.0.iter().map(InitrdEntryPath::as_str).collect()
+    }
+
+    /// Consume and return the underlying `Vec<InitrdEntryPath>`.
+    #[must_use]
+    pub fn into_inner(self) -> Vec<InitrdEntryPath> {
+        self.0
+    }
+}
+
+impl AsRef<[InitrdEntryPath]> for InitrdEntryList {
+    fn as_ref(&self) -> &[InitrdEntryPath] {
+        self.as_slice()
+    }
+}
+
+impl Serialize for InitrdEntryList {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for InitrdEntryList {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Vec::<InitrdEntryPath>::deserialize(deserializer)?;
+        Self::try_new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Machine-readable receipt emitted by `chaoscontrol-explore pack-initrd`.
+///
+/// Every field is strongly typed and validated on construction and
+/// deserialization while preserving the exact `chaoscontrol.initrd-pack.v1`
+/// JSON wire format.
+///
+/// Raw strings and zero-capable integers cannot bypass validated field types:
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::initrd::{
+///     InitrdEntryList, InitrdOutputPath, InitrdPackReceipt, InitrdPackSchemaV1,
+/// };
+/// use chaoscontrol_explore::validated_config::{Blake3Digest, PositiveUsize};
+///
+/// let _ = InitrdPackReceipt {
+///     schema: "chaoscontrol.initrd-pack.v1".to_string(),
+///     output: InitrdOutputPath::parse("/tmp/initrd.cpio").unwrap(),
+///     guest_bin_bytes: PositiveUsize::ONE,
+///     initrd_bytes: PositiveUsize::ONE,
+///     guest_bin_blake3: Blake3Digest::from_hash(blake3::hash(b"g")),
+///     initrd_blake3: Blake3Digest::from_hash(blake3::hash(b"i")),
+///     entries: InitrdEntryList::try_from_strings(["dev", "init"]).unwrap(),
+/// };
+/// ```
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::initrd::{
+///     InitrdEntryList, InitrdOutputPath, InitrdPackReceipt, InitrdPackSchemaV1,
+/// };
+/// use chaoscontrol_explore::validated_config::Blake3Digest;
+///
+/// let _ = InitrdPackReceipt {
+///     schema: InitrdPackSchemaV1::INSTANCE,
+///     output: InitrdOutputPath::parse("/tmp/initrd.cpio").unwrap(),
+///     guest_bin_bytes: 0usize,
+///     initrd_bytes: 0usize,
+///     guest_bin_blake3: Blake3Digest::from_hash(blake3::hash(b"g")),
+///     initrd_blake3: Blake3Digest::from_hash(blake3::hash(b"i")),
+///     entries: InitrdEntryList::try_from_strings(["dev", "init"]).unwrap(),
+/// };
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InitrdPackReceipt {
-    pub schema: String,
-    pub output: String,
-    pub guest_bin_bytes: usize,
-    pub initrd_bytes: usize,
-    pub guest_bin_blake3: String,
-    pub initrd_blake3: String,
-    pub entries: Vec<String>,
+    pub schema: InitrdPackSchemaV1,
+    pub output: InitrdOutputPath,
+    pub guest_bin_bytes: PositiveUsize,
+    pub initrd_bytes: PositiveUsize,
+    pub guest_bin_blake3: Blake3Digest,
+    pub initrd_blake3: Blake3Digest,
+    pub entries: InitrdEntryList,
 }
 
 /// Validate that `bytes` is a bounded, statically linked x86_64 ELF64 binary.
@@ -265,6 +775,13 @@ pub fn build_deterministic_initrd_cpio_with_files(
         normalized_files.push((rel, *data));
     }
     normalized_files.sort_by(|a, b| a.0.cmp(&b.0));
+    for (rel, _) in &normalized_files {
+        if dirs.contains(rel) {
+            return Err(format!(
+                "bundled shared library path collides with directory entry: {rel}"
+            ));
+        }
+    }
 
     let extra_bytes: usize = normalized_files.iter().map(|(_, d)| d.len()).sum();
     let mut archive = Vec::with_capacity(
@@ -304,6 +821,9 @@ pub fn build_deterministic_initrd_cpio_with_files(
 }
 
 fn normalize_relative_cpio_path(raw: &str) -> Result<String, String> {
+    if raw.contains('\\') || raw.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+        return Err(format!("unsafe initrd entry path: {raw}"));
+    }
     let trimmed = raw.trim_start_matches('/');
     if trimmed.is_empty() {
         return Err("initrd file entry path must not be empty".to_string());
@@ -558,17 +1078,25 @@ pub fn pack_initrd_with_options(
         build_deterministic_initrd_cpio_with_files(&guest_bytes, &extra_refs, bundle_shared_libs)?;
     write_initrd_atomic(output, &initrd_bytes)?;
 
-    let guest_bin_blake3 = format!("b3:{}", blake3::hash(&guest_bytes).to_hex());
-    let initrd_blake3 = format!("b3:{}", blake3::hash(&initrd_bytes).to_hex());
+    let guest_bin_bytes =
+        PositiveUsize::try_new(guest_bytes.len()).map_err(|error| error.to_string())?;
+    let initrd_len =
+        PositiveUsize::try_new(initrd_bytes.len()).map_err(|error| error.to_string())?;
+    let output_path =
+        InitrdOutputPath::try_new(output.display().to_string()).map_err(|error| error.to_string())?;
+    let validated_entries =
+        InitrdEntryList::try_from_strings(entries).map_err(|error| error.to_string())?;
+    let guest_bin_blake3 = Blake3Digest::from_hash(blake3::hash(&guest_bytes));
+    let initrd_blake3 = Blake3Digest::from_hash(blake3::hash(&initrd_bytes));
 
     Ok(InitrdPackReceipt {
-        schema: INITRD_PACK_SCHEMA.to_string(),
-        output: output.display().to_string(),
-        guest_bin_bytes: guest_bytes.len(),
-        initrd_bytes: initrd_bytes.len(),
+        schema: InitrdPackSchemaV1::INSTANCE,
+        output: output_path,
+        guest_bin_bytes,
+        initrd_bytes: initrd_len,
         guest_bin_blake3,
         initrd_blake3,
-        entries,
+        entries: validated_entries,
     })
 }
 
@@ -728,15 +1256,16 @@ mod tests {
         let bytes_b = fs::read(&out_b).expect("read b");
         assert_eq!(bytes_a, bytes_b, "packed initrd files must be identical");
 
-        assert_eq!(receipt_a.schema, INITRD_PACK_SCHEMA);
-        assert_eq!(receipt_a.guest_bin_bytes, elf.len());
-        assert_eq!(receipt_a.initrd_bytes, bytes_a.len());
+        assert_eq!(receipt_a.schema, InitrdPackSchemaV1::INSTANCE);
+        assert_eq!(receipt_a.schema.as_str(), INITRD_PACK_SCHEMA);
+        assert_eq!(receipt_a.guest_bin_bytes.get(), elf.len());
+        assert_eq!(receipt_a.initrd_bytes.get(), bytes_a.len());
         assert_eq!(receipt_a.guest_bin_blake3, receipt_b.guest_bin_blake3);
         assert_eq!(receipt_a.initrd_blake3, receipt_b.initrd_blake3);
-        assert!(receipt_a.guest_bin_blake3.starts_with("b3:"));
-        assert!(receipt_a.initrd_blake3.starts_with("b3:"));
+        assert!(receipt_a.guest_bin_blake3.as_str().starts_with("b3:"));
+        assert!(receipt_a.initrd_blake3.as_str().starts_with("b3:"));
         assert_eq!(
-            receipt_a.entries,
+            receipt_a.entries.as_str_vec(),
             vec![
                 "dev",
                 "proc",
@@ -749,8 +1278,110 @@ mod tests {
         );
 
         let json = serde_json::to_string_pretty(&receipt_a).expect("serialize receipt");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("json value");
+        assert_eq!(value["schema"], "chaoscontrol.initrd-pack.v1");
+        assert_eq!(value["output"], out_a.display().to_string());
+        assert_eq!(value["guest_bin_bytes"], elf.len());
+        assert_eq!(value["initrd_bytes"], bytes_a.len());
+        assert_eq!(value["guest_bin_blake3"], receipt_a.guest_bin_blake3.as_str());
+        assert_eq!(value["initrd_blake3"], receipt_a.initrd_blake3.as_str());
+        assert_eq!(
+            value["entries"],
+            serde_json::json!([
+                "dev",
+                "proc",
+                "sys",
+                "sys/kernel",
+                "sys/kernel/debug",
+                "tmp",
+                "init"
+            ])
+        );
         let round_trip: InitrdPackReceipt = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(round_trip, receipt_a);
+    }
+
+    #[test]
+    fn initrd_pack_receipt_deserialize_enforces_schema_digests_counts_paths_and_denies_unknown_fields()
+    {
+        let digest_a = format!("b3:{}", "a".repeat(64));
+        let digest_b = format!("b3:{}", "b".repeat(64));
+        let base = serde_json::json!({
+            "schema": "chaoscontrol.initrd-pack.v1",
+            "output": "/tmp/out/initrd.cpio",
+            "guest_bin_bytes": 136,
+            "initrd_bytes": 1024,
+            "guest_bin_blake3": digest_a,
+            "initrd_blake3": digest_b,
+            "entries": [
+                "dev",
+                "nix",
+                "nix/store",
+                "proc",
+                "sys",
+                "sys/kernel",
+                "sys/kernel/debug",
+                "tmp",
+                "init",
+                "nix/store/ld-linux-x86-64.so.2",
+                "nix/store/libc.so.6"
+            ]
+        });
+
+        let parsed: InitrdPackReceipt =
+            serde_json::from_value(base.clone()).expect("canonical receipt must deserialize");
+        assert_eq!(serde_json::to_value(&parsed).expect("re-serialize"), base);
+
+        let mut cases: Vec<(&str, serde_json::Value)> = Vec::new();
+        for (field, bad_value) in [
+            ("schema", serde_json::json!("")),
+            ("schema", serde_json::json!("chaoscontrol.initrd-pack.v2")),
+            ("schema", serde_json::json!("chaoscontrol.run-summary.v1")),
+            ("output", serde_json::json!("")),
+            ("output", serde_json::json!("   \t")),
+            ("output", serde_json::json!("/tmp/bad\0initrd.cpio")),
+            ("guest_bin_bytes", serde_json::json!(0)),
+            ("initrd_bytes", serde_json::json!(0)),
+            ("guest_bin_blake3", serde_json::json!("")),
+            ("guest_bin_blake3", serde_json::json!("a".repeat(64))),
+            ("guest_bin_blake3", serde_json::json!(format!("sha256:{}", "a".repeat(64)))),
+            ("guest_bin_blake3", serde_json::json!("b3:short")),
+            ("guest_bin_blake3", serde_json::json!(format!("b3:{}", "A".repeat(64)))),
+            ("initrd_blake3", serde_json::json!("b3:not-hex")),
+            ("entries", serde_json::json!([])),
+            ("entries", serde_json::json!(["dev", "proc", "tmp"])),
+            ("entries", serde_json::json!(["tmp", "dev", "init"])),
+            ("entries", serde_json::json!(["dev", "dev", "init"])),
+            ("entries", serde_json::json!(["dev", "init", "z/b.so", "a/a.so"])),
+            ("entries", serde_json::json!(["dev", "init", "dev"])),
+            ("entries", serde_json::json!(["../escape", "init"])),
+            ("entries", serde_json::json!(["dev/../etc", "init"])),
+            ("entries", serde_json::json!(["./dev", "init"])),
+            ("entries", serde_json::json!(["/dev", "init"])),
+            ("entries", serde_json::json!(["dev/", "init"])),
+            ("entries", serde_json::json!(["dev//sub", "init"])),
+            ("entries", serde_json::json!(["dev\\sub", "init"])),
+            ("entries", serde_json::json!(["dev\0sub", "init"])),
+            ("entries", serde_json::json!(["", "init"])),
+        ] {
+            let mut mutated = base.clone();
+            mutated[field] = bad_value;
+            cases.push((field, mutated));
+        }
+
+        for (field, mutated) in cases {
+            assert!(
+                serde_json::from_value::<InitrdPackReceipt>(mutated.clone()).is_err(),
+                "mutated field {field} must fail Deserialize: {mutated}"
+            );
+        }
+
+        let mut with_unknown = base.clone();
+        with_unknown["forged_extra"] = serde_json::json!(true);
+        assert!(
+            serde_json::from_value::<InitrdPackReceipt>(with_unknown).is_err(),
+            "unknown field must be rejected"
+        );
     }
 
     #[test]

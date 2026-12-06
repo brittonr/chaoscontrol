@@ -5,20 +5,421 @@
 //! result under one BLAKE3 digest. It records observations, not correctness or
 //! release eligibility.
 
-use serde::{Deserialize, Serialize};
+use crate::probe_outcome::SeekOutcome;
+use crate::validated_config::{Blake3Digest, Blake3Hex};
+pub use crate::validated_config::{ProbeReceiptSchemaV1, PROBE_RECEIPT_SCHEMA_V1};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::fmt;
+use std::str::FromStr;
 
 /// Receipt schema identifier.
-pub const PROBE_RECEIPT_SCHEMA: &str = "chaoscontrol.restore-probe-receipt.v1";
+pub const PROBE_RECEIPT_SCHEMA: &str = PROBE_RECEIPT_SCHEMA_V1;
+
+/// Minimum allowed repeat run count in a [`ProbeReceipt`].
+pub const MIN_PROBE_REPEAT_RUNS: u64 = 1;
+/// Maximum allowed repeat run count in a [`ProbeReceipt`].
+pub const MAX_PROBE_REPEAT_RUNS: u64 = 3;
+
+/// Validated non-empty, NUL-free candidate source revision.
+///
+/// Direct tuple construction and field access are forbidden because the inner
+/// `String` is private:
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::probe_receipt::CandidateRevision;
+///
+/// let _ = CandidateRevision(String::new());
+/// ```
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::probe_receipt::CandidateRevision;
+///
+/// let rev = CandidateRevision::parse("abc123").unwrap();
+/// let _ = &rev.0;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CandidateRevision(String);
+
+impl CandidateRevision {
+    /// Validate and construct a [`CandidateRevision`].
+    pub fn parse(raw: &str) -> Result<Self, ProbeReceiptError> {
+        Self::validate_str(raw)?;
+        Ok(Self(raw.to_string()))
+    }
+
+    /// Validate and construct a [`CandidateRevision`] from an owned string.
+    pub fn try_new(raw: impl Into<String>) -> Result<Self, ProbeReceiptError> {
+        let value = raw.into();
+        Self::validate_str(&value)?;
+        Ok(Self(value))
+    }
+
+    fn validate_str(raw: &str) -> Result<(), ProbeReceiptError> {
+        if raw.trim().is_empty() || raw.contains('\0') {
+            return Err(ProbeReceiptError::MissingRevision);
+        }
+        Ok(())
+    }
+
+    /// Borrow the validated candidate revision string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consume and return the validated inner `String`.
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl AsRef<str> for CandidateRevision {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for CandidateRevision {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl FromStr for CandidateRevision {
+    type Err = ProbeReceiptError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
+    }
+}
+
+impl PartialEq<&str> for CandidateRevision {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl Serialize for CandidateRevision {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for CandidateRevision {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::try_new(raw)
+            .map_err(|_| serde::de::Error::custom("candidate_revision must be non-empty and NUL-free"))
+    }
+}
+
+/// Validated non-empty, NUL-free failure artifact name bound into a [`ProbeReceipt`].
+///
+/// Direct tuple construction and field access are forbidden because the inner
+/// `String` is private:
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::probe_receipt::FailureArtifactName;
+///
+/// let _ = FailureArtifactName(String::new());
+/// ```
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::probe_receipt::FailureArtifactName;
+///
+/// let name = FailureArtifactName::parse("bug_0.json").unwrap();
+/// let _ = &name.0;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FailureArtifactName(String);
+
+impl FailureArtifactName {
+    /// Validate and construct a [`FailureArtifactName`].
+    pub fn parse(raw: &str) -> Result<Self, ProbeReceiptError> {
+        Self::validate_str(raw)?;
+        Ok(Self(raw.to_string()))
+    }
+
+    /// Validate and construct a [`FailureArtifactName`] from an owned string.
+    pub fn try_new(raw: impl Into<String>) -> Result<Self, ProbeReceiptError> {
+        let value = raw.into();
+        Self::validate_str(&value)?;
+        Ok(Self(value))
+    }
+
+    fn validate_str(raw: &str) -> Result<(), ProbeReceiptError> {
+        if raw.trim().is_empty() || raw.contains('\0') {
+            return Err(ProbeReceiptError::MissingFailureArtifact);
+        }
+        Ok(())
+    }
+
+    /// Borrow the validated artifact name.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consume and return the validated inner `String`.
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl AsRef<str> for FailureArtifactName {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for FailureArtifactName {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl PartialEq<&str> for FailureArtifactName {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl Serialize for FailureArtifactName {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for FailureArtifactName {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::try_new(raw)
+            .map_err(|_| serde::de::Error::custom("failure_artifact must be non-empty and NUL-free"))
+    }
+}
+
+/// Validated probe repeat-run count (`1..=3`).
+///
+/// Direct tuple construction and field access are forbidden because the inner
+/// `u64` is private:
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::probe_receipt::ProbeRepeatCount;
+///
+/// let _ = ProbeRepeatCount(0);
+/// ```
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::probe_receipt::ProbeRepeatCount;
+///
+/// let count = ProbeRepeatCount::try_new(2).unwrap();
+/// let _ = count.0;
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ProbeRepeatCount(u64);
+
+impl ProbeRepeatCount {
+    /// Minimum allowed repeat run count (`1`).
+    pub const MIN: u64 = MIN_PROBE_REPEAT_RUNS;
+    /// Maximum allowed repeat run count (`3`).
+    pub const MAX: u64 = MAX_PROBE_REPEAT_RUNS;
+
+    /// Validate and construct a repeat count in `1..=3`.
+    pub const fn try_new(value: u64) -> Result<Self, ProbeReceiptError> {
+        if value < Self::MIN || value > Self::MAX {
+            return Err(ProbeReceiptError::InvalidRepeatCount);
+        }
+        Ok(Self(value))
+    }
+
+    /// Return the validated repeat count.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for ProbeRepeatCount {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
+}
+
+impl PartialEq<u64> for ProbeRepeatCount {
+    fn eq(&self, other: &u64) -> bool {
+        self.0 == *other
+    }
+}
+
+impl From<ProbeRepeatCount> for u64 {
+    fn from(value: ProbeRepeatCount) -> Self {
+        value.get()
+    }
+}
+
+impl Serialize for ProbeRepeatCount {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ProbeRepeatCount {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = u64::deserialize(deserializer)?;
+        Self::try_new(raw).map_err(|_| {
+            serde::de::Error::custom(format!(
+                "repeat_runs ({raw}) must be within {MIN_PROBE_REPEAT_RUNS}..={MAX_PROBE_REPEAT_RUNS}"
+            ))
+        })
+    }
+}
+
+/// Closed bounded verdict recorded in a [`ProbeReceipt`].
+///
+/// Raw strings cannot be passed where a [`ProbeVerdict`] is required, and
+/// matches must be exhaustive:
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::probe_receipt::ProbeVerdict;
+///
+/// fn takes_verdict(_verdict: ProbeVerdict) {}
+/// takes_verdict("pass");
+/// ```
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::probe_receipt::ProbeVerdict;
+///
+/// fn incomplete(verdict: ProbeVerdict) -> &'static str {
+///     match verdict {
+///         ProbeVerdict::Pass => "pass",
+///     }
+/// }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeVerdict {
+    /// No drift, expectation matched (if checked), and target reached (if requested).
+    Pass,
+    /// Drift detected, expectation failed, or target tick was not reached.
+    Fail,
+}
+
+impl ProbeVerdict {
+    /// Canonical lowercase wire string (`"pass"` or `"fail"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+        }
+    }
+}
+
+impl fmt::Display for ProbeVerdict {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl PartialEq<&str> for ProbeVerdict {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+/// Validated sorted, duplicate-free list of linked `b3:<64 hex>` diagnostic digests.
+///
+/// Direct tuple construction and field access are forbidden because the inner
+/// `Vec<Blake3Digest>` is private:
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::probe_receipt::DiagnosticDigestList;
+///
+/// let _ = DiagnosticDigestList(vec![]);
+/// ```
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::probe_receipt::DiagnosticDigestList;
+///
+/// let list = DiagnosticDigestList::empty();
+/// let _ = &list.0;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct DiagnosticDigestList(Vec<Blake3Digest>);
+
+impl DiagnosticDigestList {
+    /// Construct an empty [`DiagnosticDigestList`].
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self(Vec::new())
+    }
+
+    /// Canonicalize (sort and deduplicate) validated [`Blake3Digest`] items.
+    #[must_use]
+    pub fn from_unsorted(mut digests: Vec<Blake3Digest>) -> Self {
+        digests.sort();
+        digests.dedup();
+        Self(digests)
+    }
+
+    /// Validate that `digests` is already strictly sorted and duplicate-free.
+    pub fn try_new(digests: Vec<Blake3Digest>) -> Result<Self, ProbeReceiptError> {
+        for pair in digests.windows(2) {
+            if pair[0] >= pair[1] {
+                return Err(ProbeReceiptError::InvalidDiagnosticDigest);
+            }
+        }
+        Ok(Self(digests))
+    }
+
+    /// Borrow the validated digests slice.
+    #[must_use]
+    pub fn as_slice(&self) -> &[Blake3Digest] {
+        &self.0
+    }
+
+    /// Return the digests as `&str` slices.
+    #[must_use]
+    pub fn as_str_vec(&self) -> Vec<&str> {
+        self.0.iter().map(Blake3Digest::as_str).collect()
+    }
+}
+
+impl AsRef<[Blake3Digest]> for DiagnosticDigestList {
+    fn as_ref(&self) -> &[Blake3Digest] {
+        self.as_slice()
+    }
+}
+
+impl Serialize for DiagnosticDigestList {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for DiagnosticDigestList {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Vec::<Blake3Digest>::deserialize(deserializer)?;
+        Self::try_new(raw).map_err(|_| {
+            serde::de::Error::custom(
+                "diagnostic_receipt_digests must be strictly sorted and duplicate-free b3:<64 hex> digests",
+            )
+        })
+    }
+}
 
 /// Facts bound into a probe receipt.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ProbeReceiptBody {
-    /// Receipt schema identifier.
-    pub schema: String,
+    /// Receipt schema identifier (`"chaoscontrol.restore-probe-receipt.v1"`).
+    pub schema: ProbeReceiptSchemaV1,
     /// Exact source revision under test.
-    pub candidate_revision: String,
-    /// BLAKE3 identity of the checkpoint file bytes (lower hex).
-    pub checkpoint_digest: String,
+    pub candidate_revision: CandidateRevision,
+    /// BLAKE3 identity of the checkpoint file bytes (64 lowercase hex).
+    pub checkpoint_digest: Blake3Hex,
     /// Deterministic branch identity of the inspected moment, when bound.
     pub branch_id: Option<String>,
     /// Requested target tick, when a seek target was supplied.
@@ -27,14 +428,14 @@ pub struct ProbeReceiptBody {
     pub seek_reached: bool,
     // r[impl chaoscontrol.agent_investigation.receipt_seek_intervention_facts]
     /// Classified seek stop reason.
-    pub seek_outcome: String,
+    pub seek_outcome: SeekOutcome,
     /// Number of executed seek rounds.
     pub rounds_run: u64,
     /// Number of register interventions applied to the branch.
     pub intervention_count: u64,
     /// Bug artifact name, when failure identity is bound.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub failure_artifact: Option<String>,
+    pub failure_artifact: Option<FailureArtifactName>,
     /// Recorded bug id, when failure identity is bound.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure_bug_id: Option<u64>,
@@ -45,26 +446,83 @@ pub struct ProbeReceiptBody {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure_tick: Option<u64>,
     // r[impl chaoscontrol.agent_investigation.receipt_diagnostic_links]
-    /// Sorted digests of diagnostic receipts linked to this candidate.
-    pub diagnostic_receipt_digests: Vec<String>,
-    /// Number of probe runs compared.
-    pub repeat_runs: u64,
+    /// Sorted unique `b3:` digests of diagnostic receipts linked to this candidate.
+    pub diagnostic_receipt_digests: DiagnosticDigestList,
+    /// Number of probe runs compared (`1..=3`).
+    pub repeat_runs: ProbeRepeatCount,
     /// Whether compared runs drifted; `None` when only one run executed.
     pub drift: Option<bool>,
     /// Whether the expected register matched; `None` when not checked.
     pub expectation_matched: Option<bool>,
     /// Bounded verdict: `pass` or `fail`.
-    pub verdict: String,
+    pub verdict: ProbeVerdict,
 }
 
 /// Receipt with its canonical identity.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ProbeReceipt {
     /// Bound facts.
     #[serde(flatten)]
     pub body: ProbeReceiptBody,
-    /// BLAKE3 identity of the canonical body encoding (lower hex).
-    pub receipt_digest: String,
+    /// BLAKE3 identity of the canonical body encoding (64 lowercase hex).
+    pub receipt_digest: Blake3Hex,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProbeReceipt {
+    schema: ProbeReceiptSchemaV1,
+    candidate_revision: CandidateRevision,
+    checkpoint_digest: Blake3Hex,
+    branch_id: Option<String>,
+    target_tick: Option<u64>,
+    seek_reached: bool,
+    seek_outcome: SeekOutcome,
+    rounds_run: u64,
+    intervention_count: u64,
+    #[serde(default)]
+    failure_artifact: Option<FailureArtifactName>,
+    #[serde(default)]
+    failure_bug_id: Option<u64>,
+    #[serde(default)]
+    failure_dedup_key: Option<u64>,
+    #[serde(default)]
+    failure_tick: Option<u64>,
+    diagnostic_receipt_digests: DiagnosticDigestList,
+    repeat_runs: ProbeRepeatCount,
+    drift: Option<bool>,
+    expectation_matched: Option<bool>,
+    verdict: ProbeVerdict,
+    receipt_digest: Blake3Hex,
+}
+
+impl<'de> Deserialize<'de> for ProbeReceipt {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawProbeReceipt::deserialize(deserializer)?;
+        Ok(Self {
+            body: ProbeReceiptBody {
+                schema: raw.schema,
+                candidate_revision: raw.candidate_revision,
+                checkpoint_digest: raw.checkpoint_digest,
+                branch_id: raw.branch_id,
+                target_tick: raw.target_tick,
+                seek_reached: raw.seek_reached,
+                seek_outcome: raw.seek_outcome,
+                rounds_run: raw.rounds_run,
+                intervention_count: raw.intervention_count,
+                failure_artifact: raw.failure_artifact,
+                failure_bug_id: raw.failure_bug_id,
+                failure_dedup_key: raw.failure_dedup_key,
+                failure_tick: raw.failure_tick,
+                diagnostic_receipt_digests: raw.diagnostic_receipt_digests,
+                repeat_runs: raw.repeat_runs,
+                drift: raw.drift,
+                expectation_matched: raw.expectation_matched,
+                verdict: raw.verdict,
+            },
+            receipt_digest: raw.receipt_digest,
+        })
+    }
 }
 
 /// Rejection for a receipt that cannot bind the supplied facts.
@@ -86,13 +544,6 @@ pub enum ProbeReceiptError {
     MissingFailureArtifact,
 }
 
-fn valid_hex_digest(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
 impl ProbeReceipt {
     // r[impl chaoscontrol.agent_investigation.restore_candidate_receipt]
     /// Bind the supplied facts and compute the canonical receipt digest.
@@ -111,49 +562,35 @@ impl ProbeReceipt {
         drift: Option<bool>,
         expectation_matched: Option<bool>,
     ) -> Result<Self, ProbeReceiptError> {
-        if candidate_revision.trim().is_empty() {
-            return Err(ProbeReceiptError::MissingRevision);
-        }
-        if !valid_hex_digest(checkpoint_digest) {
-            return Err(ProbeReceiptError::InvalidCheckpointDigest);
-        }
-        if !(1..=3).contains(&repeat_runs) {
-            return Err(ProbeReceiptError::InvalidRepeatCount);
-        }
-        if !matches!(
-            seek_outcome,
-            "reached" | "no_target" | "round_cap" | "all_vms_stopped"
-        ) {
-            return Err(ProbeReceiptError::InvalidSeekOutcome);
-        }
-        if diagnostic_receipt_digests.iter().any(|digest| {
-            !digest.starts_with("b3:")
-                || digest.len() != 67
-                || !digest[3..]
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        }) {
-            return Err(ProbeReceiptError::InvalidDiagnosticDigest);
-        }
-        let mut linked = diagnostic_receipt_digests.to_vec();
-        linked.sort();
-        linked.dedup();
+        let candidate_revision = CandidateRevision::parse(candidate_revision)?;
+        let checkpoint_digest = Blake3Hex::parse(checkpoint_digest)
+            .map_err(|_| ProbeReceiptError::InvalidCheckpointDigest)?;
+        let repeat_runs = ProbeRepeatCount::try_new(repeat_runs)?;
+        let seek_outcome =
+            SeekOutcome::parse(seek_outcome).ok_or(ProbeReceiptError::InvalidSeekOutcome)?;
+        let parsed_digests = diagnostic_receipt_digests
+            .iter()
+            .map(|digest| {
+                Blake3Digest::parse(digest).map_err(|_| ProbeReceiptError::InvalidDiagnosticDigest)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let linked = DiagnosticDigestList::from_unsorted(parsed_digests);
         let verdict = if drift == Some(true)
             || expectation_matched == Some(false)
             || (target_tick.is_some() && !seek_reached)
         {
-            "fail"
+            ProbeVerdict::Fail
         } else {
-            "pass"
+            ProbeVerdict::Pass
         };
         let body = ProbeReceiptBody {
-            schema: PROBE_RECEIPT_SCHEMA.to_string(),
-            candidate_revision: candidate_revision.to_string(),
-            checkpoint_digest: checkpoint_digest.to_string(),
+            schema: ProbeReceiptSchemaV1::INSTANCE,
+            candidate_revision,
+            checkpoint_digest,
             branch_id: branch_id.map(str::to_string),
             target_tick,
             seek_reached,
-            seek_outcome: seek_outcome.to_string(),
+            seek_outcome,
             rounds_run,
             intervention_count,
             diagnostic_receipt_digests: linked,
@@ -164,7 +601,7 @@ impl ProbeReceipt {
             repeat_runs,
             drift,
             expectation_matched,
-            verdict: verdict.to_string(),
+            verdict,
         };
         let receipt_digest = body_digest(&body)?;
         Ok(Self {
@@ -182,10 +619,8 @@ impl ProbeReceipt {
         dedup_key: Option<u64>,
         tick: u64,
     ) -> Result<Self, ProbeReceiptError> {
-        if artifact.trim().is_empty() {
-            return Err(ProbeReceiptError::MissingFailureArtifact);
-        }
-        self.body.failure_artifact = Some(artifact.to_string());
+        let artifact = FailureArtifactName::parse(artifact)?;
+        self.body.failure_artifact = Some(artifact);
         self.body.failure_bug_id = Some(bug_id);
         self.body.failure_dedup_key = dedup_key;
         self.body.failure_tick = Some(tick);
@@ -213,9 +648,9 @@ impl ProbeReceipt {
     }
 }
 
-fn body_digest(body: &ProbeReceiptBody) -> Result<String, ProbeReceiptError> {
+fn body_digest(body: &ProbeReceiptBody) -> Result<Blake3Hex, ProbeReceiptError> {
     let encoded = serde_json::to_vec(body).map_err(|_| ProbeReceiptError::DigestMismatch)?;
-    Ok(blake3::hash(&encoded).to_hex().to_string())
+    Ok(Blake3Hex::from_hash(blake3::hash(&encoded)))
 }
 
 #[cfg(test)]
@@ -358,7 +793,10 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(receipt.body.diagnostic_receipt_digests, vec![first, second]);
+        assert_eq!(
+            receipt.body.diagnostic_receipt_digests.as_str_vec(),
+            vec![first.as_str(), second.as_str()]
+        );
         assert_eq!(
             ProbeReceipt::build(
                 "rev",
@@ -436,7 +874,70 @@ mod tests {
     #[test]
     fn tampered_digest_is_rejected() {
         let mut receipt = receipt();
-        receipt.receipt_digest = "0".repeat(64);
+        receipt.receipt_digest = Blake3Hex::parse(&"0".repeat(64)).unwrap();
         assert_eq!(receipt.verify(), Err(ProbeReceiptError::DigestMismatch));
+    }
+
+    #[test]
+    fn probe_receipt_deserialize_rejects_forged_schema_digests_enums_bounds_and_unknown_fields() {
+        let receipt = receipt()
+            .with_failure("bug_0.json", 7, Some(9), 1181)
+            .expect("bind failure");
+        let base: serde_json::Value =
+            serde_json::from_str(&receipt.to_json().expect("serialize")).expect("json value");
+
+        assert_eq!(base["schema"], "chaoscontrol.restore-probe-receipt.v1");
+        assert_eq!(base["seek_outcome"], "reached");
+        assert_eq!(base["verdict"], "pass");
+        assert_eq!(base["repeat_runs"], 2);
+        assert_eq!(base["failure_artifact"], "bug_0.json");
+
+        let round_trip: ProbeReceipt =
+            serde_json::from_value(base.clone()).expect("canonical receipt must deserialize");
+        assert_eq!(round_trip, receipt);
+        round_trip.verify().expect("round-tripped receipt verifies");
+
+        let d1 = format!("b3:{}", "a".repeat(64));
+        let d2 = format!("b3:{}", "b".repeat(64));
+        for (field, bad_value) in [
+            ("schema", serde_json::json!("")),
+            ("schema", serde_json::json!("chaoscontrol.restore-probe-receipt.v2")),
+            ("schema", serde_json::json!("chaoscontrol.initrd-pack.v1")),
+            ("candidate_revision", serde_json::json!("")),
+            ("candidate_revision", serde_json::json!("   ")),
+            ("candidate_revision", serde_json::json!("rev\0bad")),
+            ("checkpoint_digest", serde_json::json!("abcd")),
+            ("checkpoint_digest", serde_json::json!(format!("b3:{DIGEST}"))),
+            ("checkpoint_digest", serde_json::json!("A".repeat(64))),
+            ("seek_outcome", serde_json::json!("bogus")),
+            ("seek_outcome", serde_json::json!("")),
+            ("failure_artifact", serde_json::json!("")),
+            ("failure_artifact", serde_json::json!("   ")),
+            ("failure_artifact", serde_json::json!("bug\0.json")),
+            ("diagnostic_receipt_digests", serde_json::json!(["sha256:dead"])),
+            ("diagnostic_receipt_digests", serde_json::json!([DIGEST])),
+            ("diagnostic_receipt_digests", serde_json::json!([d2.clone(), d1.clone()])),
+            ("diagnostic_receipt_digests", serde_json::json!([d1.clone(), d1.clone()])),
+            ("repeat_runs", serde_json::json!(0)),
+            ("repeat_runs", serde_json::json!(4)),
+            ("verdict", serde_json::json!("maybe")),
+            ("verdict", serde_json::json!("PASS")),
+            ("receipt_digest", serde_json::json!("not-hex")),
+            ("receipt_digest", serde_json::json!(format!("b3:{DIGEST}"))),
+        ] {
+            let mut mutated = base.clone();
+            mutated[field] = bad_value;
+            assert!(
+                serde_json::from_value::<ProbeReceipt>(mutated.clone()).is_err(),
+                "mutated field {field} must fail Deserialize: {mutated}"
+            );
+        }
+
+        let mut with_unknown = base.clone();
+        with_unknown["forged_extra"] = serde_json::json!("bypass");
+        assert!(
+            serde_json::from_value::<ProbeReceipt>(with_unknown).is_err(),
+            "unknown top-level field must fail Deserialize"
+        );
     }
 }

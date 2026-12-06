@@ -3,8 +3,35 @@
 //! The classification is descriptive: it names why the seek stopped. It is not a
 //! replay verdict and does not imply the guest reached a failure.
 
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::str::FromStr;
+
 /// Why a seek stopped.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Raw strings cannot be passed where a [`SeekOutcome`] is required, and
+/// matches must be exhaustive:
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::probe_outcome::SeekOutcome;
+///
+/// fn takes_outcome(_outcome: SeekOutcome) {}
+/// takes_outcome("reached");
+/// ```
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::probe_outcome::SeekOutcome;
+///
+/// fn incomplete(outcome: SeekOutcome) -> &'static str {
+///     match outcome {
+///         SeekOutcome::NoTarget => "no_target",
+///         SeekOutcome::Reached => "reached",
+///         SeekOutcome::RoundCap => "round_cap",
+///     }
+/// }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SeekOutcome {
     /// No target tick was requested; only the requested rounds ran.
     NoTarget,
@@ -17,14 +44,41 @@ pub enum SeekOutcome {
 }
 
 impl SeekOutcome {
+    /// Parse an exact snake_case seek outcome label.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "no_target" => Some(Self::NoTarget),
+            "reached" => Some(Self::Reached),
+            "round_cap" => Some(Self::RoundCap),
+            "all_vms_stopped" => Some(Self::AllVmsStopped),
+            _ => None,
+        }
+    }
+
     /// Stable lower-snake-case label.
-    pub fn as_str(self) -> &'static str {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::NoTarget => "no_target",
             Self::Reached => "reached",
             Self::RoundCap => "round_cap",
             Self::AllVmsStopped => "all_vms_stopped",
         }
+    }
+}
+
+impl fmt::Display for SeekOutcome {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SeekOutcome {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw).ok_or_else(|| format!("invalid seek outcome {raw:?}"))
     }
 }
 

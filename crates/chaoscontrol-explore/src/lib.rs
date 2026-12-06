@@ -172,6 +172,7 @@ pub use frontier::{Frontier, FrontierEntry};
 pub use input_tree::{alternatives_to_overrides, select_alternatives, ChoiceAlternative};
 pub use minimizer::{MinimizeConfig, MinimizeResult, Minimizer};
 pub use mutator::{MutationConfig, ScheduleMutator};
+pub use initrd::{InitrdPackReceipt, InitrdPackSchemaV1, INITRD_PACK_SCHEMA};
 pub use run_summary::{
     CampaignSummarySchemaV1, CampaignSummaryV1, RunOutcome, RunSummarySchemaV1, RunSummaryV1,
     CAMPAIGN_SUMMARY_SCHEMA, RUN_SUMMARY_SCHEMA,

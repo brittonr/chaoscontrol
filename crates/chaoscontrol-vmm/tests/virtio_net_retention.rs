@@ -6,8 +6,9 @@ use chaoscontrol_vmm::devices::virtio_mmio::{VirtioMmioDevice, VIRTIO_MMIO_INTER
 use chaoscontrol_vmm::devices::virtio_net::VirtioNet;
 use chaoscontrol_vmm::devices::virtio_request::NET_HEADER_BYTES;
 use chaoscontrol_vmm::devices::virtio_types::{ResourceViolation, VirtioFailure, VirtioLimits};
+use chaoscontrol_vmm::memory::TrackedGuestMemory;
 use virtio_support::*;
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use vm_memory::{Bytes, GuestAddress};
 
 const TEST_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 1];
 const TX_QUEUE: u32 = 1;
@@ -22,7 +23,7 @@ const VRING_INTERRUPT: u32 = 1;
 const PACKET_FILL: u8 = 0x5A;
 const PACKET_ADDRESSES: [u64; 3] = [DATA_ADDRESS, SECOND_DATA_ADDRESS, THIRD_DATA_ADDRESS];
 
-fn retained_device(limits: VirtioLimits) -> (GuestMemoryMmap, VirtioMmioDevice) {
+fn retained_device(limits: VirtioLimits) -> (TrackedGuestMemory, VirtioMmioDevice) {
     let mem = memory();
     let net = VirtioNet::new(DeterministicNet::new(TEST_MAC));
     let mut device = VirtioMmioDevice::with_limits(DEVICE_BASE, DEVICE_IRQ, Box::new(net), limits);
@@ -32,7 +33,7 @@ fn retained_device(limits: VirtioLimits) -> (GuestMemoryMmap, VirtioMmioDevice) 
     (mem, device)
 }
 
-fn write_packet(mem: &GuestMemoryMmap, descriptor: u16, packet_bytes: usize) {
+fn write_packet(mem: &TrackedGuestMemory, descriptor: u16, packet_bytes: usize) {
     let address = PACKET_ADDRESSES[usize::from(descriptor)];
     let header_bytes = usize::try_from(NET_HEADER_BYTES).expect("header bytes");
     mem.write_slice(&[0u8; NET_HEADER_BYTES as usize], GuestAddress(address))
@@ -58,7 +59,7 @@ fn write_packet(mem: &GuestMemoryMmap, descriptor: u16, packet_bytes: usize) {
 }
 
 fn submit_packet(
-    mem: &GuestMemoryMmap,
+    mem: &TrackedGuestMemory,
     device: &mut VirtioMmioDevice,
     slot: u16,
     packet_bytes: usize,
@@ -69,7 +70,7 @@ fn submit_packet(
     notify(device, mem, TX_QUEUE)
 }
 
-fn acknowledge(device: &mut VirtioMmioDevice, mem: &GuestMemoryMmap) {
+fn acknowledge(device: &mut VirtioMmioDevice, mem: &TrackedGuestMemory) {
     register(device, mem, VIRTIO_MMIO_INTERRUPT_ACK, VRING_INTERRUPT)
         .expect("interrupt acknowledgement");
 }
@@ -83,7 +84,7 @@ fn net(device: &VirtioMmioDevice) -> &DeterministicNet {
         .net()
 }
 
-fn fill_exact_limit(mem: &GuestMemoryMmap, device: &mut VirtioMmioDevice) {
+fn fill_exact_limit(mem: &TrackedGuestMemory, device: &mut VirtioMmioDevice) {
     assert!(submit_packet(mem, device, 0, FULL_PACKET_BYTES));
     acknowledge(device, mem);
     assert!(submit_packet(
@@ -101,7 +102,7 @@ fn fill_exact_limit(mem: &GuestMemoryMmap, device: &mut VirtioMmioDevice) {
 }
 
 fn assert_limit_rejection(
-    mem: &GuestMemoryMmap,
+    mem: &TrackedGuestMemory,
     device: &VirtioMmioDevice,
     expected: ResourceViolation,
 ) {

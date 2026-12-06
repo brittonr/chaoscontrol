@@ -9,10 +9,10 @@ use chaoscontrol_vmm::devices::virtio_mmio::{
 use chaoscontrol_vmm::devices::virtio_types::{
     QueueViolation, TransportViolation, VirtioFailure, MAX_QUEUE_SIZE,
 };
+use chaoscontrol_vmm::memory::TrackedGuestMemory;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use virtio_support::*;
-use vm_memory::GuestMemoryMmap;
 
 const DUMMY_DEVICE_ID: u32 = 99;
 const ONE_QUEUE: usize = 1;
@@ -48,7 +48,7 @@ impl VirtioBackend for DummyBackend {
         &mut self,
         _queue_idx: usize,
         _queue: &mut VirtQueue,
-        _mem: &GuestMemoryMmap,
+        _mem: &TrackedGuestMemory,
     ) -> Result<bool, VirtioFailure> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(false)
@@ -86,7 +86,7 @@ impl VirtioBackend for CompletingBackend {
         &mut self,
         _queue_idx: usize,
         queue: &mut VirtQueue,
-        mem: &GuestMemoryMmap,
+        mem: &TrackedGuestMemory,
     ) -> Result<bool, VirtioFailure> {
         let Some(available) = queue.plan_next(mem)? else {
             return Ok(false);

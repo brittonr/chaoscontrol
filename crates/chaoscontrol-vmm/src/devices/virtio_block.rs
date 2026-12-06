@@ -13,7 +13,8 @@ use super::virtio_request::{
     plan_block_failure, plan_block_request, plan_chunked_scratch, BlockFailurePlan, BlockOperation,
 };
 use super::virtio_types::{ResourceViolation, VirtioFailure};
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use crate::memory::TrackedGuestMemory;
+use vm_memory::{Bytes, GuestAddress};
 
 const VIRTIO_BLK_DEVICE_ID: u32 = 2;
 const VIRTIO_BLK_F_SIZE_MAX: u64 = 1 << 1;
@@ -70,7 +71,7 @@ impl VirtioBlock {
     fn process_one(
         &mut self,
         queue: &mut VirtQueue,
-        mem: &GuestMemoryMmap,
+        mem: &TrackedGuestMemory,
     ) -> Result<bool, VirtioFailure> {
         let Some(available) = queue.plan_next(mem)? else {
             return Ok(false);
@@ -114,7 +115,7 @@ impl VirtioBlock {
     fn complete_flush(
         &mut self,
         queue: &mut VirtQueue,
-        mem: &GuestMemoryMmap,
+        mem: &TrackedGuestMemory,
         head_index: u16,
         status_address: u64,
     ) -> Result<bool, VirtioFailure> {
@@ -129,7 +130,7 @@ impl VirtioBlock {
     fn complete_transfer(
         &mut self,
         queue: &mut VirtQueue,
-        mem: &GuestMemoryMmap,
+        mem: &TrackedGuestMemory,
         available: super::virtio_mmio::PlannedAvail,
         plan: super::virtio_request::BlockRequestPlan,
     ) -> Result<bool, VirtioFailure> {
@@ -170,7 +171,7 @@ impl VirtioBlock {
     fn complete_request_error(
         &mut self,
         queue: &mut VirtQueue,
-        mem: &GuestMemoryMmap,
+        mem: &TrackedGuestMemory,
         available: super::virtio_mmio::PlannedAvail,
         failure: VirtioFailure,
     ) -> Result<bool, VirtioFailure> {
@@ -209,7 +210,7 @@ impl VirtioBackend for VirtioBlock {
         &mut self,
         _queue_idx: usize,
         queue: &mut VirtQueue,
-        mem: &GuestMemoryMmap,
+        mem: &TrackedGuestMemory,
     ) -> Result<bool, VirtioFailure> {
         let mut completed = false;
         while self.process_one(queue, mem)? {

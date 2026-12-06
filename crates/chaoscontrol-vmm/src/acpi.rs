@@ -11,7 +11,7 @@
 //! The tables are placed in guest memory below 1 MB so the kernel's
 //! early ACPI scanner can find them.
 
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use vm_memory::{Bytes, GuestAddress, GuestMemory};
 
 /// Base address for ACPI tables in guest memory.
 ///
@@ -65,8 +65,8 @@ pub enum AcpiError {
 ///
 /// Returns the address of the RSDP, which should be referenced by the
 /// EBDA pointer at 0x40E.
-pub fn write_acpi_tables(
-    guest_memory: &GuestMemoryMmap,
+pub fn write_acpi_tables<M: GuestMemory>(
+    guest_memory: &M,
     num_cpus: usize,
 ) -> Result<u64, AcpiError> {
     if num_cpus > 128 {

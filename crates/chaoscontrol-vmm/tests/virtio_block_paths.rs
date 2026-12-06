@@ -11,8 +11,9 @@ use chaoscontrol_vmm::devices::virtio_request::{
 use chaoscontrol_vmm::devices::virtio_types::{
     LastRequestLiveOutcome, ResourceViolation, UsedWriteFailurePoint, VirtioFailure,
 };
+use chaoscontrol_vmm::memory::TrackedGuestMemory;
 use virtio_support::*;
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use vm_memory::{Bytes, GuestAddress};
 
 const DISK_BYTES: usize = 64 * 1024;
 const TRANSFER_BYTES: usize = BLOCK_SECTOR_BYTES as usize;
@@ -33,13 +34,13 @@ fn block_device(block: VirtioBlock) -> VirtioMmioDevice {
     VirtioMmioDevice::new(DEVICE_BASE, DEVICE_IRQ, Box::new(block))
 }
 
-fn configure(device: &mut VirtioMmioDevice, mem: &GuestMemoryMmap) {
+fn configure(device: &mut VirtioMmioDevice, mem: &TrackedGuestMemory) {
     negotiate_features(device, mem);
     configure_queue(device, mem, 0);
     finish_driver(device, mem);
 }
 
-fn write_request(mem: &GuestMemoryMmap, data_flags: u16, sector: u64) {
+fn write_request(mem: &TrackedGuestMemory, data_flags: u16, sector: u64) {
     mem.write_obj(VIRTIO_BLK_T_OUT, GuestAddress(HEADER_ADDRESS))
         .expect("operation");
     mem.write_obj(0u32, GuestAddress(HEADER_ADDRESS + HEADER_RESERVED_OFFSET))
@@ -81,7 +82,7 @@ fn write_request(mem: &GuestMemoryMmap, data_flags: u16, sector: u64) {
     publish_head(mem, 0, FIRST_AVAILABLE_INDEX);
 }
 
-fn flush_request(mem: &GuestMemoryMmap) {
+fn flush_request(mem: &TrackedGuestMemory) {
     mem.write_obj(VIRTIO_BLK_T_FLUSH, GuestAddress(HEADER_ADDRESS))
         .expect("operation");
     mem.write_obj(0u32, GuestAddress(HEADER_ADDRESS + HEADER_RESERVED_OFFSET))

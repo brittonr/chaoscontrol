@@ -6,6 +6,7 @@
 //! CLI subcommands and library entry points.
 
 use crate::explorer::ExplorationMode;
+use chaoscontrol_fault::scenario::ScenarioFamily;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -106,6 +107,14 @@ pub enum ConfigValidationError {
     InvalidRunSummarySchema(String),
     /// A campaign summary schema identifier did not equal [`CAMPAIGN_SUMMARY_SCHEMA_V1`].
     InvalidCampaignSummarySchema(String),
+    /// A disk image path was empty or whitespace-only.
+    EmptyDiskImagePath,
+    /// A disk image path had leading or trailing whitespace.
+    DiskImagePathEdgeWhitespace(String),
+    /// A disk image path contained an embedded NUL byte.
+    DiskImagePathContainsNul,
+    /// A helical scenario family string was not one of the built-in families.
+    InvalidScenarioFamily(String),
 }
 
 impl fmt::Display for ConfigValidationError {
@@ -177,6 +186,20 @@ impl fmt::Display for ConfigValidationError {
             Self::InvalidCampaignSummarySchema(raw) => write!(
                 formatter,
                 "invalid campaign summary schema {raw:?} (expected {CAMPAIGN_SUMMARY_SCHEMA_V1:?})"
+            ),
+            Self::EmptyDiskImagePath => {
+                write!(formatter, "disk_image must be non-empty and non-whitespace")
+            }
+            Self::DiskImagePathEdgeWhitespace(raw) => write!(
+                formatter,
+                "disk_image {raw:?} must not have leading or trailing whitespace"
+            ),
+            Self::DiskImagePathContainsNul => {
+                write!(formatter, "disk_image must not contain NUL bytes")
+            }
+            Self::InvalidScenarioFamily(raw) => write!(
+                formatter,
+                "unknown scenario family {raw:?} (expected one of: network-ring, volatile-write-ring, degraded-io-ring)"
             ),
         }
     }
@@ -1816,6 +1839,142 @@ impl<'de> Deserialize<'de> for CampaignSummarySchemaV1 {
     }
 }
 
+/// Validated non-empty, whitespace-trimmed, NUL-free disk image path.
+///
+/// Direct tuple construction and field access are forbidden because the inner
+/// `String` is private:
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::DiskImagePath;
+///
+/// let _ = DiskImagePath(String::new());
+/// ```
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::DiskImagePath;
+///
+/// let path = DiskImagePath::parse("/tmp/disk.ext4").unwrap();
+/// let _ = &path.0;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DiskImagePath(String);
+
+impl DiskImagePath {
+    /// Validate and construct a [`DiskImagePath`] from a string slice.
+    pub fn parse(raw: &str) -> Result<Self, ConfigValidationError> {
+        Self::validate_str(raw)?;
+        Ok(Self(raw.to_string()))
+    }
+
+    /// Validate and construct a [`DiskImagePath`] from an owned or borrowed string.
+    pub fn try_new(raw: impl Into<String>) -> Result<Self, ConfigValidationError> {
+        let value = raw.into();
+        Self::validate_str(&value)?;
+        Ok(Self(value))
+    }
+
+    fn validate_str(raw: &str) -> Result<(), ConfigValidationError> {
+        if raw.contains('\0') {
+            return Err(ConfigValidationError::DiskImagePathContainsNul);
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(ConfigValidationError::EmptyDiskImagePath);
+        }
+        if trimmed.len() != raw.len() {
+            return Err(ConfigValidationError::DiskImagePathEdgeWhitespace(
+                raw.to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Borrow the validated disk image path string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Borrow the validated disk image path as a [`Path`].
+    #[must_use]
+    pub fn as_path(&self) -> &Path {
+        Path::new(&self.0)
+    }
+
+    /// Consume and return the validated inner `String`.
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl AsRef<str> for DiskImagePath {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<Path> for DiskImagePath {
+    fn as_ref(&self) -> &Path {
+        self.as_path()
+    }
+}
+
+impl fmt::Display for DiskImagePath {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl FromStr for DiskImagePath {
+    type Err = ConfigValidationError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<&str> for DiskImagePath {
+    type Error = ConfigValidationError;
+
+    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<String> for DiskImagePath {
+    type Error = ConfigValidationError;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::try_new(raw)
+    }
+}
+
+impl From<DiskImagePath> for String {
+    fn from(value: DiskImagePath) -> Self {
+        value.into_inner()
+    }
+}
+
+impl Serialize for DiskImagePath {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for DiskImagePath {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::try_new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Parse a built-in helical [`ScenarioFamily`] using [`ScenarioFamily::from_str_loose`].
+pub fn parse_scenario_family(raw: &str) -> Result<ScenarioFamily, ConfigValidationError> {
+    ScenarioFamily::from_str_loose(raw)
+        .ok_or_else(|| ConfigValidationError::InvalidScenarioFamily(raw.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2284,6 +2443,81 @@ mod tests {
             assert!(
                 serde_json::from_str::<CampaignSummarySchemaV1>(&bad_json).is_err(),
                 "schema {bad:?} must fail Deserialize"
+            );
+        }
+    }
+
+    #[test]
+    fn disk_image_path_validates_and_round_trips_serde() {
+        for good in [
+            "/tmp/workday-chaos-storage.ext4",
+            "relative/disk.img",
+            "/tmp/my disk image.ext4",
+        ] {
+            let parsed = DiskImagePath::parse(good).expect("valid disk image path");
+            assert_eq!(parsed.as_str(), good);
+            assert_eq!(parsed.as_path(), Path::new(good));
+            let json = serde_json::to_string(&parsed).expect("serialize");
+            assert_eq!(
+                serde_json::from_str::<DiskImagePath>(&json).expect("deserialize"),
+                parsed
+            );
+        }
+
+        assert_eq!(
+            DiskImagePath::parse(""),
+            Err(ConfigValidationError::EmptyDiskImagePath)
+        );
+        assert_eq!(
+            DiskImagePath::parse("   \t\n "),
+            Err(ConfigValidationError::EmptyDiskImagePath)
+        );
+        assert!(matches!(
+            DiskImagePath::parse(" /tmp/disk.ext4"),
+            Err(ConfigValidationError::DiskImagePathEdgeWhitespace(_))
+        ));
+        assert!(matches!(
+            DiskImagePath::parse("/tmp/disk.ext4\n"),
+            Err(ConfigValidationError::DiskImagePathEdgeWhitespace(_))
+        ));
+        assert_eq!(
+            DiskImagePath::parse("/tmp/disk\0.ext4"),
+            Err(ConfigValidationError::DiskImagePathContainsNul)
+        );
+
+        for bad in ["", "   ", "\t", " /tmp/a.ext4", "/tmp/a.ext4 ", "/tmp/a\0.ext4"] {
+            let bad_json = serde_json::to_string(bad).expect("json");
+            assert!(
+                serde_json::from_str::<DiskImagePath>(&bad_json).is_err(),
+                "disk_image {bad:?} must fail Deserialize"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_scenario_family_accepts_canonical_and_loose_and_rejects_unknown() {
+        for (raw, expected) in [
+            ("network-ring", ScenarioFamily::NetworkRing),
+            ("network_ring", ScenarioFamily::NetworkRing),
+            ("NetworkRing", ScenarioFamily::NetworkRing),
+            ("volatile-write-ring", ScenarioFamily::VolatileWriteRing),
+            ("volatile_write_ring", ScenarioFamily::VolatileWriteRing),
+            ("VolatileWriteRing", ScenarioFamily::VolatileWriteRing),
+            ("degraded-io-ring", ScenarioFamily::DegradedIoRing),
+            ("degraded_io_ring", ScenarioFamily::DegradedIoRing),
+            ("DegradedIoRing", ScenarioFamily::DegradedIoRing),
+        ] {
+            let parsed = parse_scenario_family(raw).expect("valid scenario family");
+            assert_eq!(parsed, expected);
+        }
+
+        for bad in ["", "   ", "network", "disk-ring", "network-ring ", "unknown"] {
+            assert!(
+                matches!(
+                    parse_scenario_family(bad),
+                    Err(ConfigValidationError::InvalidScenarioFamily(_))
+                ),
+                "scenario {bad:?} must be rejected"
             );
         }
     }

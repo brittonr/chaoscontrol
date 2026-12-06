@@ -10,10 +10,11 @@ use crate::checkpoint::load_checkpoint;
 use crate::explorer::RoundHistory;
 use crate::repeatability::{compare, RepeatabilityVerdict};
 use crate::validated_config::{
-    DistinctOutputPair, GateMode, MemoryMb, PositiveU64, PositiveUsize, WorkloadName,
+    DiskImagePath, DistinctOutputPair, GateMode, MemoryMb, PositiveU64, PositiveUsize, WorkloadName,
 };
+use chaoscontrol_fault::scenario::ScenarioFamily;
 use chaoscontrol_vmm::controller::DEFAULT_RANDOM_FAULTS;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -57,11 +58,12 @@ pub const NON_CLAIMS: [&str; 4] = [
 
 /// One bounded exploration configuration.
 ///
-/// Per-field positivity, workload safety, mode closure, and per-VM memory
-/// byte-size bounds are enforced by the field types themselves at construction
-/// and JSON deserialization time.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Per-field positivity, workload safety, mode closure, disk image path
+/// hygiene, scenario closure, and per-VM memory byte-size bounds are enforced
+/// by the field types themselves at construction and JSON deserialization time;
+/// cross-field invariants (aggregate VM memory overflow and scenario option
+/// pairing) are enforced both during deserialization and in [`validate_config`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GateConfig {
     /// Kernel path.
     pub kernel: String,
@@ -98,6 +100,80 @@ pub struct GateConfig {
     /// Optional maximum frontier size (uses `run` default when `None`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_frontier: Option<PositiveUsize>,
+    /// Optional disk image path for the virtio-blk device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_image: Option<DiskImagePath>,
+    /// Optional named helical scenario family (`network-ring`, `volatile-write-ring`, `degraded-io-ring`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scenario: Option<ScenarioFamily>,
+    /// Optional phase duration in virtual nanoseconds for helical scenarios (requires `scenario`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scenario_phase_ticks: Option<PositiveU64>,
+    /// Optional number of helical turns for helical scenarios (requires `scenario`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scenario_turns: Option<PositiveUsize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGateConfig {
+    kernel: String,
+    initrd: String,
+    workload: WorkloadName,
+    extra_cmdline: String,
+    seed: u64,
+    rounds: PositiveU64,
+    branches: PositiveUsize,
+    ticks: PositiveU64,
+    bootstrap_budget: PositiveU64,
+    vms: PositiveUsize,
+    #[serde(default = "default_quantum")]
+    quantum: PositiveU64,
+    #[serde(default = "default_mode")]
+    mode: GateMode,
+    #[serde(default = "default_random_faults")]
+    random_faults: bool,
+    #[serde(default)]
+    memory_mb: Option<MemoryMb>,
+    #[serde(default)]
+    max_frontier: Option<PositiveUsize>,
+    #[serde(default)]
+    disk_image: Option<DiskImagePath>,
+    #[serde(default)]
+    scenario: Option<ScenarioFamily>,
+    #[serde(default)]
+    scenario_phase_ticks: Option<PositiveU64>,
+    #[serde(default)]
+    scenario_turns: Option<PositiveUsize>,
+}
+
+impl<'de> Deserialize<'de> for GateConfig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawGateConfig::deserialize(deserializer)?;
+        let config = Self {
+            kernel: raw.kernel,
+            initrd: raw.initrd,
+            workload: raw.workload,
+            extra_cmdline: raw.extra_cmdline,
+            seed: raw.seed,
+            rounds: raw.rounds,
+            branches: raw.branches,
+            ticks: raw.ticks,
+            bootstrap_budget: raw.bootstrap_budget,
+            vms: raw.vms,
+            quantum: raw.quantum,
+            mode: raw.mode,
+            random_faults: raw.random_faults,
+            memory_mb: raw.memory_mb,
+            max_frontier: raw.max_frontier,
+            disk_image: raw.disk_image,
+            scenario: raw.scenario,
+            scenario_phase_ticks: raw.scenario_phase_ticks,
+            scenario_turns: raw.scenario_turns,
+        };
+        validate_config(&config).map_err(serde::de::Error::custom)?;
+        Ok(config)
+    }
 }
 
 /// Facts retained for one run of the gate.
@@ -196,8 +272,9 @@ pub fn validate_workload(workload: &str) -> Result<WorkloadName, GateError> {
     WorkloadName::parse(workload).map_err(|error| GateError::Run(error.to_string()))
 }
 
-/// Validate cross-field `GateConfig` invariants (aggregate VM memory overflow)
-/// before creating output directories or spawning explorer subprocesses.
+/// Validate cross-field `GateConfig` invariants (aggregate VM memory overflow
+/// and helical scenario option pairing) before creating output directories or
+/// spawning explorer subprocesses.
 pub fn validate_config(config: &GateConfig) -> Result<(), GateError> {
     if let Some(memory_mb) = config.memory_mb {
         if memory_mb.aggregate_mb(config.vms).is_none() {
@@ -205,6 +282,18 @@ pub fn validate_config(config: &GateConfig) -> Result<(), GateError> {
                 "aggregate VM memory ({} * {} MiB) overflows",
                 config.vms, memory_mb
             )));
+        }
+    }
+    if config.scenario.is_none() {
+        if config.scenario_phase_ticks.is_some() {
+            return Err(GateError::Run(
+                "scenario_phase_ticks requires scenario to be set".to_string(),
+            ));
+        }
+        if config.scenario_turns.is_some() {
+            return Err(GateError::Run(
+                "scenario_turns requires scenario to be set".to_string(),
+            ));
         }
     }
     Ok(())
@@ -255,6 +344,22 @@ fn command(explorer: &Path, config: &GateConfig, output: &Path) -> Command {
     }
     if let Some(max_frontier) = config.max_frontier {
         command.arg("--max-frontier").arg(max_frontier.to_string());
+    }
+    if let Some(ref disk_image) = config.disk_image {
+        command.arg("--disk-image").arg(disk_image.as_str());
+    }
+    if let Some(scenario) = config.scenario {
+        command.arg("--scenario").arg(scenario.name());
+    }
+    if let Some(scenario_phase_ticks) = config.scenario_phase_ticks {
+        command
+            .arg("--scenario-phase-ticks")
+            .arg(scenario_phase_ticks.to_string());
+    }
+    if let Some(scenario_turns) = config.scenario_turns {
+        command
+            .arg("--scenario-turns")
+            .arg(scenario_turns.to_string());
     }
     if !config.extra_cmdline.is_empty() {
         command.arg("--extra-cmdline").arg(&config.extra_cmdline);
@@ -448,6 +553,10 @@ mod tests {
             random_faults: DEFAULT_RANDOM_FAULTS,
             memory_mb: None,
             max_frontier: None,
+            disk_image: None,
+            scenario: None,
+            scenario_phase_ticks: None,
+            scenario_turns: None,
         }
     }
 
@@ -472,6 +581,10 @@ mod tests {
         assert_eq!(legacy.random_faults, DEFAULT_RANDOM_FAULTS);
         assert_eq!(legacy.memory_mb, None);
         assert_eq!(legacy.max_frontier, None);
+        assert_eq!(legacy.disk_image, None);
+        assert_eq!(legacy.scenario, None);
+        assert_eq!(legacy.scenario_phase_ticks, None);
+        assert_eq!(legacy.scenario_turns, None);
 
         let legacy_serialized =
             serde_json::to_value(&legacy).expect("legacy GateConfig must serialize");
@@ -480,14 +593,19 @@ mod tests {
             legacy_serialized["mode"],
             serde_json::json!("fault-schedule")
         );
-        assert!(
-            legacy_serialized.get("memory_mb").is_none(),
-            "memory_mb must be omitted when None"
-        );
-        assert!(
-            legacy_serialized.get("max_frontier").is_none(),
-            "max_frontier must be omitted when None"
-        );
+        for omitted in [
+            "memory_mb",
+            "max_frontier",
+            "disk_image",
+            "scenario",
+            "scenario_phase_ticks",
+            "scenario_turns",
+        ] {
+            assert!(
+                legacy_serialized.get(omitted).is_none(),
+                "{omitted} must be omitted when None"
+            );
+        }
 
         let full_json = r#"{
             "kernel": "vmlinux",
@@ -504,7 +622,11 @@ mod tests {
             "mode": "hybrid",
             "random_faults": false,
             "memory_mb": 512,
-            "max_frontier": 16
+            "max_frontier": 16,
+            "disk_image": "/tmp/workday-chaos-storage.ext4",
+            "scenario": "volatile-write-ring",
+            "scenario_phase_ticks": 250,
+            "scenario_turns": 4
         }"#;
         let full: GateConfig =
             serde_json::from_str(full_json).expect("full GateConfig JSON must deserialize");
@@ -514,12 +636,46 @@ mod tests {
         assert_eq!(full.extra_cmdline, "raft_bug=none");
         assert_eq!(full.memory_mb.map(MemoryMb::get), Some(512));
         assert_eq!(full.max_frontier.map(PositiveUsize::get), Some(16));
+        assert_eq!(
+            full.disk_image.as_ref().map(DiskImagePath::as_str),
+            Some("/tmp/workday-chaos-storage.ext4")
+        );
+        assert_eq!(full.scenario, Some(ScenarioFamily::VolatileWriteRing));
+        assert_eq!(full.scenario_phase_ticks.map(PositiveU64::get), Some(250));
+        assert_eq!(full.scenario_turns.map(PositiveUsize::get), Some(4));
 
         let full_serialized = serde_json::to_value(&full).expect("full GateConfig must serialize");
         assert_eq!(full_serialized["memory_mb"], serde_json::json!(512));
         assert_eq!(full_serialized["max_frontier"], serde_json::json!(16));
         assert_eq!(full_serialized["mode"], serde_json::json!("hybrid"));
         assert_eq!(full_serialized["workload"], serde_json::json!("workday"));
+        assert_eq!(
+            full_serialized["disk_image"],
+            serde_json::json!("/tmp/workday-chaos-storage.ext4")
+        );
+        assert_eq!(
+            full_serialized["scenario"],
+            serde_json::json!("volatile-write-ring")
+        );
+        assert_eq!(
+            full_serialized["scenario_phase_ticks"],
+            serde_json::json!(250)
+        );
+        assert_eq!(full_serialized["scenario_turns"], serde_json::json!(4));
+
+        for (family, wire) in [
+            (ScenarioFamily::NetworkRing, "network-ring"),
+            (ScenarioFamily::VolatileWriteRing, "volatile-write-ring"),
+            (ScenarioFamily::DegradedIoRing, "degraded-io-ring"),
+        ] {
+            let mut mutated = full_serialized.clone();
+            mutated["scenario"] = serde_json::json!(wire);
+            let decoded: GateConfig =
+                serde_json::from_value(mutated).expect("canonical scenario must deserialize");
+            assert_eq!(decoded.scenario, Some(family));
+            let reencoded = serde_json::to_value(&decoded).expect("re-serialize");
+            assert_eq!(reencoded["scenario"], serde_json::json!(wire));
+        }
 
         let unknown_field_json = r#"{
             "kernel": "vmlinux",
@@ -552,6 +708,14 @@ mod tests {
             ("memory_mb", serde_json::json!(0)),
             ("memory_mb", serde_json::json!(usize::MAX)),
             ("max_frontier", serde_json::json!(0)),
+            ("disk_image", serde_json::json!("")),
+            ("disk_image", serde_json::json!("   ")),
+            ("disk_image", serde_json::json!(" /tmp/disk.ext4")),
+            ("disk_image", serde_json::json!("/tmp/disk\0.ext4")),
+            ("scenario", serde_json::json!("unknown-scenario")),
+            ("scenario", serde_json::json!("")),
+            ("scenario_phase_ticks", serde_json::json!(0)),
+            ("scenario_turns", serde_json::json!(0)),
         ];
         for (field, bad_value) in invalid_overrides {
             let mut mutated = full_serialized.clone();
@@ -559,6 +723,16 @@ mod tests {
             assert!(
                 serde_json::from_value::<GateConfig>(mutated).is_err(),
                 "GateConfig deserialization must reject {field}={bad_value}"
+            );
+        }
+
+        // Cross-field invariant: scenario_phase_ticks or scenario_turns without scenario must fail.
+        for orphan_field in ["scenario_phase_ticks", "scenario_turns"] {
+            let mut mutated = legacy_serialized.clone();
+            mutated[orphan_field] = serde_json::json!(5);
+            assert!(
+                serde_json::from_value::<GateConfig>(mutated).is_err(),
+                "GateConfig deserialization must reject {orphan_field} without scenario"
             );
         }
     }
@@ -610,8 +784,19 @@ mod tests {
                 "--json",
             ]
         );
-        assert!(!args_without_extra.iter().any(|arg| arg == "--memory-mb"));
-        assert!(!args_without_extra.iter().any(|arg| arg == "--max-frontier"));
+        for omitted_flag in [
+            "--memory-mb",
+            "--max-frontier",
+            "--disk-image",
+            "--scenario",
+            "--scenario-phase-ticks",
+            "--scenario-turns",
+        ] {
+            assert!(
+                !args_without_extra.iter().any(|arg| arg == omitted_flag),
+                "{omitted_flag} must be omitted when None"
+            );
+        }
 
         config.extra_cmdline = "raft_bug=fig8".into();
         let with_extra = command(
@@ -653,16 +838,70 @@ mod tests {
             "--extra-cmdline".to_string(),
             "raft_bug=fig8".to_string(),
         ]));
+
+        config.disk_image =
+            Some(DiskImagePath::parse("/tmp/workday-chaos-storage.ext4").expect("valid disk"));
+        config.scenario = Some(ScenarioFamily::DegradedIoRing);
+        config.scenario_phase_ticks = Some(PositiveU64::try_new(250).expect("positive"));
+        config.scenario_turns = Some(PositiveUsize::try_new(4).expect("positive"));
+        let with_disk_and_scenario = command(
+            Path::new("/usr/bin/chaoscontrol-explore"),
+            &config,
+            Path::new("/tmp/out-fourth"),
+        );
+        let args_with_disk_and_scenario: Vec<String> = with_disk_and_scenario
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args_with_disk_and_scenario.ends_with(&[
+            "--output".to_string(),
+            "/tmp/out-fourth".to_string(),
+            "--json".to_string(),
+            "--memory-mb".to_string(),
+            "512".to_string(),
+            "--max-frontier".to_string(),
+            "16".to_string(),
+            "--disk-image".to_string(),
+            "/tmp/workday-chaos-storage.ext4".to_string(),
+            "--scenario".to_string(),
+            "degraded-io-ring".to_string(),
+            "--scenario-phase-ticks".to_string(),
+            "250".to_string(),
+            "--scenario-turns".to_string(),
+            "4".to_string(),
+            "--extra-cmdline".to_string(),
+            "raft_bug=fig8".to_string(),
+        ]));
     }
 
     #[test]
-    fn validate_config_rejects_aggregate_memory_overflow() {
+    fn validate_config_rejects_aggregate_memory_overflow_and_orphan_scenario_options() {
         let mut config = sample_config();
         assert!(validate_config(&config).is_ok());
 
         config.memory_mb = Some(MemoryMb::try_new(512).expect("valid"));
         config.max_frontier = Some(PositiveUsize::try_new(16).expect("valid"));
+        config.disk_image =
+            Some(DiskImagePath::parse("/tmp/workday-chaos-storage.ext4").expect("valid"));
         assert!(validate_config(&config).is_ok());
+
+        config.scenario = Some(ScenarioFamily::NetworkRing);
+        assert!(validate_config(&config).is_ok());
+        config.scenario_phase_ticks = Some(PositiveU64::try_new(500).expect("valid"));
+        config.scenario_turns = Some(PositiveUsize::try_new(3).expect("valid"));
+        assert!(validate_config(&config).is_ok());
+
+        let mut orphan_phase_ticks = sample_config();
+        orphan_phase_ticks.scenario_phase_ticks = Some(PositiveU64::try_new(500).expect("valid"));
+        let err = validate_config(&orphan_phase_ticks)
+            .expect_err("scenario_phase_ticks without scenario must fail");
+        assert!(err.to_string().contains("scenario_phase_ticks"));
+
+        let mut orphan_turns = sample_config();
+        orphan_turns.scenario_turns = Some(PositiveUsize::try_new(3).expect("valid"));
+        let err = validate_config(&orphan_turns)
+            .expect_err("scenario_turns without scenario must fail");
+        assert!(err.to_string().contains("scenario_turns"));
 
         let mut overflow_aggregate = sample_config();
         overflow_aggregate.memory_mb = Some(MemoryMb::try_new(MAX_MEMORY_MB).expect("max valid"));

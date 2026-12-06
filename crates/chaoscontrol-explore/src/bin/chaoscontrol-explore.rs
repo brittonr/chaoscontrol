@@ -65,11 +65,12 @@ use chaoscontrol_explore::report::{
     format_campaign_report, format_report, min_assertion_exercise_failures,
 };
 use chaoscontrol_explore::validated_config::{
-    Blake3Digest, Blake3Hex, CampaignSeedCount, GateMode, MemoryMb, PositiveU64, PositiveUsize,
-    ValidatedSeedSet, WorkloadName,
+    parse_scenario_family, Blake3Digest, Blake3Hex, CampaignSeedCount, DiskImagePath, GateMode,
+    MemoryMb, PositiveU64, PositiveUsize, ValidatedSeedSet, WorkloadName,
 };
 #[cfg(test)]
 use chaoscontrol_explore::validated_config::BYTES_PER_MIB;
+use chaoscontrol_fault::scenario::ScenarioFamily;
 use chaoscontrol_fault::schedule::FaultSchedule;
 use chaoscontrol_protocol::COVERAGE_BITMAP_ADDR;
 use chaoscontrol_vmm::controller::DEFAULT_RANDOM_FAULTS;
@@ -1301,6 +1302,18 @@ enum Commands {
         /// Optional maximum frontier size (falls back to `run` default when omitted).
         #[arg(long)]
         max_frontier: Option<PositiveUsize>,
+        /// Optional disk image path for the virtio-blk device.
+        #[arg(long)]
+        disk_image: Option<DiskImagePath>,
+        /// Optional named helical scenario family (`network-ring`, `volatile-write-ring`, `degraded-io-ring`).
+        #[arg(long, value_parser = parse_scenario_family)]
+        scenario: Option<ScenarioFamily>,
+        /// Optional phase duration in virtual nanoseconds for helical scenarios (requires `--scenario`).
+        #[arg(long, requires = "scenario")]
+        scenario_phase_ticks: Option<PositiveU64>,
+        /// Optional number of helical turns for helical scenarios (requires `--scenario`).
+        #[arg(long, requires = "scenario")]
+        scenario_turns: Option<PositiveUsize>,
         /// Root directory for both run outputs.
         #[arg(long)]
         output_root: String,
@@ -1811,6 +1824,10 @@ fn main() {
             vms,
             memory_mb,
             max_frontier,
+            disk_image,
+            scenario,
+            scenario_phase_ticks,
+            scenario_turns,
             output_root,
             receipt,
             json,
@@ -1831,6 +1848,10 @@ fn main() {
                 random_faults,
                 memory_mb,
                 max_frontier,
+                disk_image,
+                scenario,
+                scenario_phase_ticks,
+                scenario_turns,
             },
             output_root,
             receipt,
@@ -6465,6 +6486,10 @@ mod tests {
                 random_faults,
                 memory_mb,
                 max_frontier,
+                disk_image,
+                scenario,
+                scenario_phase_ticks,
+                scenario_turns,
                 json,
                 ..
             } => {
@@ -6473,6 +6498,10 @@ mod tests {
                 assert_eq!(random_faults, DEFAULT_RANDOM_FAULTS);
                 assert_eq!(memory_mb, None);
                 assert_eq!(max_frontier, None);
+                assert_eq!(disk_image, None);
+                assert_eq!(scenario, None);
+                assert_eq!(scenario_phase_ticks, None);
+                assert_eq!(scenario_turns, None);
                 assert!(!json);
             }
             _ => panic!("expected repeatability-gate"),
@@ -6490,6 +6519,14 @@ mod tests {
             "512",
             "--max-frontier",
             "16",
+            "--disk-image",
+            "/tmp/workday-chaos-storage.ext4",
+            "--scenario",
+            "volatile_write_ring",
+            "--scenario-phase-ticks",
+            "250",
+            "--scenario-turns",
+            "4",
             "--json",
         ]);
         match parse(&explicit)
@@ -6502,6 +6539,10 @@ mod tests {
                 random_faults,
                 memory_mb,
                 max_frontier,
+                disk_image,
+                scenario,
+                scenario_phase_ticks,
+                scenario_turns,
                 json,
                 ..
             } => {
@@ -6510,21 +6551,75 @@ mod tests {
                 assert!(!random_faults);
                 assert_eq!(memory_mb.map(MemoryMb::get), Some(512));
                 assert_eq!(max_frontier.map(PositiveUsize::get), Some(16));
+                assert_eq!(
+                    disk_image.as_ref().map(DiskImagePath::as_str),
+                    Some("/tmp/workday-chaos-storage.ext4")
+                );
+                assert_eq!(scenario, Some(ScenarioFamily::VolatileWriteRing));
+                assert_eq!(scenario_phase_ticks.map(PositiveU64::get), Some(250));
+                assert_eq!(scenario_turns.map(PositiveUsize::get), Some(4));
                 assert!(json);
             }
             _ => panic!("expected repeatability-gate"),
+        }
+
+        for (raw_scenario, expected) in [
+            ("network-ring", ScenarioFamily::NetworkRing),
+            ("NetworkRing", ScenarioFamily::NetworkRing),
+            ("volatile-write-ring", ScenarioFamily::VolatileWriteRing),
+            ("degraded-io-ring", ScenarioFamily::DegradedIoRing),
+            ("degraded_io_ring", ScenarioFamily::DegradedIoRing),
+        ] {
+            let mut args = base.to_vec();
+            args.extend(["--scenario", raw_scenario]);
+            match parse(&args).expect("scenario family parses").command {
+                Commands::RepeatabilityGate { scenario, .. } => {
+                    assert_eq!(scenario, Some(expected));
+                }
+                _ => panic!("expected repeatability-gate"),
+            }
+        }
+
+        for orphan in [
+            ["--scenario-phase-ticks", "250"],
+            ["--scenario-turns", "4"],
+        ] {
+            let mut args = base.to_vec();
+            args.extend(orphan);
+            let error = parse(&args)
+                .err()
+                .unwrap_or_else(|| panic!("{orphan:?} without --scenario must fail"));
+            assert_eq!(error.kind(), clap::error::ErrorKind::MissingRequiredArgument);
         }
 
         for invalid in [
             ["--memory-mb", "0"],
             ["--memory-mb", "18446744073709551615"],
             ["--max-frontier", "0"],
+            ["--disk-image", ""],
+            ["--disk-image", "   "],
+            ["--disk-image", " /tmp/disk.ext4"],
+            ["--disk-image", "/tmp/disk.ext4 "],
+            ["--scenario", ""],
+            ["--scenario", "unknown-scenario"],
         ] {
             let mut args = base.to_vec();
             args.extend(invalid);
             let error = parse(&args)
                 .err()
-                .expect("invalid optional bound must fail");
+                .unwrap_or_else(|| panic!("invalid optional arg {invalid:?} must fail"));
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+        }
+
+        for invalid_scenario_bound in [
+            ["--scenario", "network-ring", "--scenario-phase-ticks", "0"],
+            ["--scenario", "network-ring", "--scenario-turns", "0"],
+        ] {
+            let mut args = base.to_vec();
+            args.extend(invalid_scenario_bound);
+            let error = parse(&args)
+                .err()
+                .unwrap_or_else(|| panic!("invalid bound {invalid_scenario_bound:?} must fail"));
             assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
         }
 

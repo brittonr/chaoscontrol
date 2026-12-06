@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use vm_memory::{Address, Bytes, GuestAddress, GuestMemory, GuestMemoryMmap};
+use vm_memory::{Address, Bytes, GuestAddress, GuestMemory};
 
 /// Page size for dirty tracking granularity (4 KiB).
 pub const PAGE_SIZE: usize = 4096;
@@ -189,10 +189,10 @@ impl SnapshotMemory {
     /// `dirty_bitmap` is the KVM dirty log: each bit represents one
     /// 4 KB page. Bit N of element `N/64` (bit position `N%64`) is set
     /// if page N was written by the guest.
-    pub fn from_dirty(
+    pub fn from_dirty<M: GuestMemory>(
         base: &Arc<Vec<u8>>,
         dirty_bitmap: &[u64],
-        guest_memory: &GuestMemoryMmap,
+        guest_memory: &M,
     ) -> Self {
         let mem_size = base.len();
         let total_pages = mem_size / PAGE_SIZE;
@@ -243,7 +243,7 @@ impl SnapshotMemory {
     /// the dirty pages. The caller is responsible for ensuring the base
     /// content is already present in guest memory (via a prior full
     /// restore or by reverting the previous branch's dirty pages).
-    pub fn write_to_guest(&self, guest_memory: &GuestMemoryMmap) -> Result<(), SnapshotError> {
+    pub fn write_to_guest<M: GuestMemory>(&self, guest_memory: &M) -> Result<(), SnapshotError> {
         match self {
             Self::Full(data) => {
                 guest_memory
@@ -267,10 +267,10 @@ impl SnapshotMemory {
     /// Used between branches in the same round: revert the previous
     /// branch's dirty pages from the base, so the next branch starts
     /// from a clean base state.
-    pub fn revert_pages_from_base(
+    pub fn revert_pages_from_base<M: GuestMemory>(
         base: &[u8],
         page_indices: impl Iterator<Item = usize>,
-        guest_memory: &GuestMemoryMmap,
+        guest_memory: &M,
     ) -> Result<(), SnapshotError> {
         for page_idx in page_indices {
             let offset = page_idx * PAGE_SIZE;
@@ -2732,10 +2732,10 @@ impl VmSnapshot {
     }
 
     /// Capture the complete state of a running VM.
-    pub fn capture(
+    pub fn capture<M: GuestMemory>(
         vcpus: &[VcpuFd],
         vm: &VmFd,
-        guest_memory: &GuestMemoryMmap,
+        guest_memory: &M,
         params: CaptureParams,
     ) -> Result<Self, SnapshotError> {
         let vcpu_count = u32::try_from(vcpus.len()).map_err(|_| SnapshotError::Topology {
@@ -2897,11 +2897,11 @@ impl VmSnapshot {
     }
 
     /// Restore VM state from this snapshot.
-    pub fn restore(
+    pub fn restore<M: GuestMemory>(
         &self,
         vcpus: &[VcpuFd],
         vm: &VmFd,
-        guest_memory: &GuestMemoryMmap,
+        guest_memory: &M,
     ) -> Result<(), SnapshotError> {
         self.validate_kernel_restore(vcpus.len())?;
         self.memory
@@ -2913,11 +2913,11 @@ impl VmSnapshot {
 
     /// Caller has completed pure preflight and installed CPUID as its first
     /// admitted mutation. A later failure must poison/discard that runner.
-    pub(crate) fn restore_after_cpuid(
+    pub(crate) fn restore_after_cpuid<M: GuestMemory>(
         &self,
         vcpus: &[VcpuFd],
         vm: &VmFd,
-        guest_memory: &GuestMemoryMmap,
+        guest_memory: &M,
     ) -> Result<(), SnapshotError> {
         if let SnapshotMemory::Overlay { base, .. } = &self.memory {
             guest_memory
@@ -3235,7 +3235,8 @@ mod tests {
         // Create a GuestMemoryMmap with known content
         let mem_size = PAGE_SIZE * 4;
         let regions = vec![(GuestAddress(0), mem_size)];
-        let guest_mem = GuestMemoryMmap::from_ranges(&regions).unwrap();
+        let guest_mem: vm_memory::GuestMemoryMmap =
+            vm_memory::GuestMemoryMmap::from_ranges(&regions).unwrap();
 
         // Write recognizable patterns to each page
         for page in 0..4 {

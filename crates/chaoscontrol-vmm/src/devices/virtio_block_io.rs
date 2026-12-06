@@ -4,12 +4,13 @@ use super::block::DeterministicBlock;
 use super::virtio_chain::{DescriptorBuffer, DescriptorChainPlan};
 use super::virtio_request::{BlockRequestHeader, BLOCK_HEADER_BYTES};
 use super::virtio_types::{RequestViolation, VirtioFailure};
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use crate::memory::TrackedGuestMemory;
+use vm_memory::{Bytes, GuestAddress};
 
 const HEADER_SECTOR_OFFSET: u64 = 8;
 
 pub(super) fn read_header(
-    mem: &GuestMemoryMmap,
+    mem: &TrackedGuestMemory,
     chain: &DescriptorChainPlan,
 ) -> Result<BlockRequestHeader, VirtioFailure> {
     let header = chain
@@ -40,7 +41,7 @@ pub(super) fn block_data_buffers(
 }
 
 pub(super) fn preflight_guest_reads(
-    mem: &GuestMemoryMmap,
+    mem: &TrackedGuestMemory,
     buffers: &[DescriptorBuffer],
     scratch: &mut [u8],
 ) -> Result<(), VirtioFailure> {
@@ -54,7 +55,7 @@ pub(super) fn preflight_guest_reads(
 }
 
 pub(super) fn transfer_guest_to_disk(
-    mem: &GuestMemoryMmap,
+    mem: &TrackedGuestMemory,
     disk: &mut DeterministicBlock,
     buffers: &[DescriptorBuffer],
     mut disk_offset: u64,
@@ -74,7 +75,7 @@ pub(super) fn transfer_guest_to_disk(
 }
 
 pub(super) fn transfer_disk_to_guest(
-    mem: &GuestMemoryMmap,
+    mem: &TrackedGuestMemory,
     disk: &mut DeterministicBlock,
     buffers: &[DescriptorBuffer],
     mut disk_offset: u64,
@@ -119,7 +120,7 @@ fn checked_advance(
 }
 
 fn read_field<T: vm_memory::ByteValued>(
-    mem: &GuestMemoryMmap,
+    mem: &TrackedGuestMemory,
     address: u64,
 ) -> Result<T, VirtioFailure> {
     mem.read_obj(GuestAddress(address))
@@ -127,7 +128,7 @@ fn read_field<T: vm_memory::ByteValued>(
 }
 
 fn read_field_at<T: vm_memory::ByteValued>(
-    mem: &GuestMemoryMmap,
+    mem: &TrackedGuestMemory,
     address: u64,
     offset: u64,
 ) -> Result<T, VirtioFailure> {

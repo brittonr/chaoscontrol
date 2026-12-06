@@ -172,7 +172,7 @@ fn from_dirty_round_trips_through_guest_memory() {
         let num_pages = tc.usize(1, 32);
         let size = num_pages * PAGE_SIZE;
 
-        let guest_mem =
+        let guest_mem: GuestMemoryMmap =
             GuestMemoryMmap::from_ranges(&[(GuestAddress(0), size)]).expect("create guest memory");
 
         let mut page_fills = Vec::with_capacity(num_pages);
@@ -250,7 +250,7 @@ fn write_to_guest_then_read_back_matches_materialize() {
         };
 
         let expected = snap.materialize();
-        let guest_mem =
+        let guest_mem: GuestMemoryMmap =
             GuestMemoryMmap::from_ranges(&[(GuestAddress(0), size)]).expect("create guest memory");
         guest_mem
             .write_slice(&base, GuestAddress(0))

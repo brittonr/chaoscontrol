@@ -139,9 +139,10 @@ mod reached_shell_corpus {
         LastRequestLiveOutcome, VirtioFailure, VirtioLimits,
     };
     use chaoscontrol_vmm::devices::virtio_validation::MemoryRegion;
+    use chaoscontrol_vmm::memory::TrackedGuestMemory;
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
-    use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+    use vm_memory::{Bytes, GuestAddress};
 
     const SEEDS: usize = 32;
     const SCRATCH_BYTES: usize = 256;
@@ -262,8 +263,8 @@ mod reached_shell_corpus {
                         continue;
                     }
                     let memory_bytes = BASE_MEMORY_BYTES + seed * PAGE_BYTES;
-                    let mem =
-                        GuestMemoryMmap::from_ranges(&[(GuestAddress(0), memory_bytes)]).unwrap();
+                    let mem = TrackedGuestMemory::from_ranges(&[(GuestAddress(0), memory_bytes)])
+                        .unwrap();
                     let limits = VirtioLimits {
                         scratch_bytes: SCRATCH_BYTES,
                         max_block_transfer_bytes: 1024,

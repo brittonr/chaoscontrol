@@ -16,7 +16,8 @@ use super::virtio_validation::{
     validate_status_transition, MemoryRegion, RawQueueConfig, ValidatedQueueConfig,
     VIRTIO_F_VERSION_1, VIRTIO_STATUS_DEVICE_NEEDS_RESET, VIRTIO_STATUS_FEATURES_OK,
 };
-use vm_memory::{Address, Bytes, GuestAddress, GuestMemory, GuestMemoryMmap, GuestMemoryRegion};
+use crate::memory::TrackedGuestMemory;
+use vm_memory::{Address, Bytes, GuestAddress, GuestMemory, GuestMemoryRegion};
 
 pub const VIRTIO_MMIO_MAGIC_VALUE: u64 = 0x000;
 pub const VIRTIO_MMIO_VERSION: u64 = 0x004;
@@ -195,7 +196,7 @@ impl VirtQueue {
         self.raw
     }
 
-    pub fn activate(&mut self, mem: &GuestMemoryMmap) -> Result<(), VirtioFailure> {
+    pub fn activate(&mut self, mem: &TrackedGuestMemory) -> Result<(), VirtioFailure> {
         validate_queue_mutation(self.ready, QueueMutation::Activate)
             .map_err(VirtioFailure::Transport)?;
         let (regions, count) = guest_memory_regions(mem)?;
@@ -213,7 +214,10 @@ impl VirtQueue {
         Ok(())
     }
 
-    pub fn plan_next(&self, mem: &GuestMemoryMmap) -> Result<Option<PlannedAvail>, VirtioFailure> {
+    pub fn plan_next(
+        &self,
+        mem: &TrackedGuestMemory,
+    ) -> Result<Option<PlannedAvail>, VirtioFailure> {
         // A staged request must be completed or reset, never run through the backend twice.
         if self.pending_completion.is_some() {
             return Err(VirtioFailure::CompletionState);
@@ -290,7 +294,7 @@ impl VirtQueue {
 
     pub fn complete(
         &mut self,
-        mem: &GuestMemoryMmap,
+        mem: &TrackedGuestMemory,
         head_index: u16,
         written_length: u32,
     ) -> Result<(), VirtioFailure> {
@@ -304,7 +308,7 @@ impl VirtQueue {
 
     pub fn complete_rejected(
         &mut self,
-        mem: &GuestMemoryMmap,
+        mem: &TrackedGuestMemory,
         head_index: u16,
         written_length: u32,
         failure: VirtioFailure,
@@ -323,7 +327,7 @@ impl VirtQueue {
 
     fn publish_completion(
         &mut self,
-        mem: &GuestMemoryMmap,
+        mem: &TrackedGuestMemory,
         head_index: u16,
         written_length: u32,
     ) -> Result<(), VirtioFailure> {
@@ -487,7 +491,7 @@ impl VirtQueue {
 
     fn read_descriptor_table(
         &self,
-        mem: &GuestMemoryMmap,
+        mem: &TrackedGuestMemory,
         config: ValidatedQueueConfig,
     ) -> Result<[VirtqDesc; MAX_QUEUE_SIZE_USIZE], VirtioFailure> {
         let mut descriptors = [VirtqDesc::default(); MAX_QUEUE_SIZE_USIZE];
@@ -513,7 +517,7 @@ pub trait VirtioBackend: Send {
         &mut self,
         queue_idx: usize,
         queue: &mut VirtQueue,
-        mem: &GuestMemoryMmap,
+        mem: &TrackedGuestMemory,
     ) -> Result<bool, VirtioFailure>;
     fn read_config(&self, offset: u64, data: &mut [u8]);
     fn write_config(&mut self, offset: u64, data: &[u8]);
@@ -648,7 +652,7 @@ impl VirtioMmioDevice {
     pub fn validate_snapshot(
         &self,
         snapshot: &VirtioMmioSnapshot,
-        mem: &GuestMemoryMmap,
+        mem: &TrackedGuestMemory,
     ) -> Result<(), VirtioFailure> {
         let (regions, count) = guest_memory_regions(mem)?;
         self.validate_snapshot_facts(snapshot, &regions[..count], |address| {
@@ -730,7 +734,7 @@ impl VirtioMmioDevice {
     pub fn restore_snapshot(
         &mut self,
         snapshot: &VirtioMmioSnapshot,
-        mem: &GuestMemoryMmap,
+        mem: &TrackedGuestMemory,
     ) -> Result<(), VirtioFailure> {
         self.validate_snapshot(snapshot, mem)?;
         let (regions, count) = guest_memory_regions(mem)?;
@@ -804,7 +808,7 @@ impl VirtioMmioDevice {
         &mut self,
         address: u64,
         data: &[u8],
-        mem: &GuestMemoryMmap,
+        mem: &TrackedGuestMemory,
     ) -> Result<MmioWriteEffect, VirtioFailure> {
         let offset = address
             .checked_sub(self.base_addr)
@@ -823,7 +827,7 @@ impl VirtioMmioDevice {
         &mut self,
         offset: u64,
         data: &[u8],
-        mem: &GuestMemoryMmap,
+        mem: &TrackedGuestMemory,
     ) -> Result<MmioWriteEffect, VirtioFailure> {
         if offset >= VIRTIO_MMIO_CONFIG {
             self.backend.write_config(offset - VIRTIO_MMIO_CONFIG, data);
@@ -843,7 +847,7 @@ impl VirtioMmioDevice {
         result
     }
 
-    pub fn process_queue(&mut self, queue_index: usize, mem: &GuestMemoryMmap) -> bool {
+    pub fn process_queue(&mut self, queue_index: usize, mem: &TrackedGuestMemory) -> bool {
         if !self
             .queues
             .get(queue_index)
@@ -869,7 +873,7 @@ impl VirtioMmioDevice {
         }
     }
 
-    pub fn process_queues(&mut self, mem: &GuestMemoryMmap) -> bool {
+    pub fn process_queues(&mut self, mem: &TrackedGuestMemory) -> bool {
         let mut completed = false;
         for queue_index in 0..self.queues.len() {
             completed |= self.process_queue(queue_index, mem);
@@ -885,7 +889,7 @@ impl VirtioMmioDevice {
         &mut self,
         offset: u64,
         value: u32,
-        mem: &GuestMemoryMmap,
+        mem: &TrackedGuestMemory,
     ) -> Result<MmioWriteEffect, VirtioFailure> {
         match offset {
             VIRTIO_MMIO_DEVICE_FEATURES_SEL => self.device_features_sel = value,
@@ -947,7 +951,7 @@ impl VirtioMmioDevice {
     fn write_queue_ready(
         &mut self,
         value: u32,
-        mem: &GuestMemoryMmap,
+        mem: &TrackedGuestMemory,
     ) -> Result<(), VirtioFailure> {
         validate_queue_activation(self.status, value).map_err(VirtioFailure::Transport)?;
         self.selected_queue_mut()?.activate(mem)
@@ -1087,7 +1091,7 @@ fn join_high(current: u64, value: u32) -> u64 {
 }
 
 fn guest_memory_regions(
-    mem: &GuestMemoryMmap,
+    mem: &TrackedGuestMemory,
 ) -> Result<([MemoryRegion; MAX_GUEST_MEMORY_REGIONS], usize), VirtioFailure> {
     let count = mem.num_regions();
     if count > MAX_GUEST_MEMORY_REGIONS {
@@ -1107,7 +1111,7 @@ fn guest_memory_regions(
 }
 
 fn read_at<T: vm_memory::ByteValued>(
-    mem: &GuestMemoryMmap,
+    mem: &TrackedGuestMemory,
     address: u64,
 ) -> Result<T, VirtioFailure> {
     mem.read_obj(GuestAddress(address))
@@ -1115,7 +1119,7 @@ fn read_at<T: vm_memory::ByteValued>(
 }
 
 fn read_at_offset<T: vm_memory::ByteValued>(
-    mem: &GuestMemoryMmap,
+    mem: &TrackedGuestMemory,
     address: u64,
     offset: u64,
 ) -> Result<T, VirtioFailure> {

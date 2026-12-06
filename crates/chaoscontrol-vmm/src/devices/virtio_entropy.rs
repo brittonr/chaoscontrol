@@ -8,7 +8,8 @@ use super::virtio_chain::DescriptorBuffer;
 use super::virtio_mmio::{VirtQueue, VirtioBackend};
 use super::virtio_request::{plan_chunked_scratch, plan_entropy_request};
 use super::virtio_types::{ResourceViolation, VirtioFailure};
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use crate::memory::TrackedGuestMemory;
+use vm_memory::{Bytes, GuestAddress};
 
 const VIRTIO_ENTROPY_DEVICE_ID: u32 = 4;
 const VIRTIO_ENTROPY_QUEUE_COUNT: usize = 1;
@@ -62,7 +63,7 @@ impl VirtioEntropy {
     fn process_one(
         &mut self,
         queue: &mut VirtQueue,
-        mem: &GuestMemoryMmap,
+        mem: &TrackedGuestMemory,
     ) -> Result<bool, VirtioFailure> {
         let Some(available) = queue.plan_next(mem)? else {
             return Ok(false);
@@ -111,7 +112,7 @@ impl VirtioBackend for VirtioEntropy {
         &mut self,
         _queue_idx: usize,
         queue: &mut VirtQueue,
-        mem: &GuestMemoryMmap,
+        mem: &TrackedGuestMemory,
     ) -> Result<bool, VirtioFailure> {
         let mut completed = false;
         while self.process_one(queue, mem)? {
@@ -136,7 +137,7 @@ impl VirtioBackend for VirtioEntropy {
 }
 
 fn fill_guest_transactionally(
-    mem: &GuestMemoryMmap,
+    mem: &TrackedGuestMemory,
     buffers: &[DescriptorBuffer],
     scratch: &mut [u8],
     entropy: &mut DeterministicEntropy,

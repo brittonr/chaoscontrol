@@ -8,7 +8,8 @@ use chaoscontrol_vmm::devices::virtio_mmio::{
     VIRTIO_MMIO_QUEUE_DRIVER_LOW, VIRTIO_MMIO_QUEUE_NOTIFY, VIRTIO_MMIO_QUEUE_NUM,
     VIRTIO_MMIO_QUEUE_READY, VIRTIO_MMIO_QUEUE_SEL, VIRTIO_MMIO_STATUS,
 };
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use chaoscontrol_vmm::memory::TrackedGuestMemory;
+use vm_memory::{Bytes, GuestAddress};
 
 pub const MEMORY_BYTES: usize = 1024 * 1024;
 pub const QUEUE_SIZE: u16 = 8;
@@ -36,20 +37,20 @@ const AVAILABLE_RING_ADDRESS: u64 = AVAILABLE_ADDRESS + 4;
 const AVAILABLE_RING_ELEMENT_BYTES: u64 = 2;
 const USED_INDEX_ADDRESS: u64 = USED_ADDRESS + 2;
 
-pub fn memory() -> GuestMemoryMmap {
-    GuestMemoryMmap::from_ranges(&[(GuestAddress(0), MEMORY_BYTES)]).expect("guest memory")
+pub fn memory() -> TrackedGuestMemory {
+    TrackedGuestMemory::from_ranges(&[(GuestAddress(0), MEMORY_BYTES)]).expect("guest memory")
 }
 
 pub fn register(
     device: &mut VirtioMmioDevice,
-    mem: &GuestMemoryMmap,
+    mem: &TrackedGuestMemory,
     offset: u64,
     value: u32,
 ) -> Result<MmioWriteEffect, chaoscontrol_vmm::devices::virtio_types::VirtioFailure> {
     device.write(offset, &value.to_le_bytes(), mem)
 }
 
-pub fn negotiate_features(device: &mut VirtioMmioDevice, mem: &GuestMemoryMmap) {
+pub fn negotiate_features(device: &mut VirtioMmioDevice, mem: &TrackedGuestMemory) {
     register(device, mem, VIRTIO_MMIO_STATUS, STATUS_ACKNOWLEDGE).expect("acknowledge");
     register(device, mem, VIRTIO_MMIO_STATUS, STATUS_ACKNOWLEDGE_DRIVER).expect("driver");
     register(
@@ -69,7 +70,7 @@ pub fn negotiate_features(device: &mut VirtioMmioDevice, mem: &GuestMemoryMmap) 
     register(device, mem, VIRTIO_MMIO_STATUS, STATUS_FEATURES_OK).expect("features ok");
 }
 
-pub fn configure_queue(device: &mut VirtioMmioDevice, mem: &GuestMemoryMmap, queue: u32) {
+pub fn configure_queue(device: &mut VirtioMmioDevice, mem: &TrackedGuestMemory, queue: u32) {
     register(device, mem, VIRTIO_MMIO_QUEUE_SEL, queue).expect("queue select");
     register(device, mem, VIRTIO_MMIO_QUEUE_NUM, u32::from(QUEUE_SIZE)).expect("queue size");
     write_address(
@@ -96,15 +97,15 @@ pub fn configure_queue(device: &mut VirtioMmioDevice, mem: &GuestMemoryMmap, que
     register(device, mem, VIRTIO_MMIO_QUEUE_READY, 1).expect("queue ready");
 }
 
-pub fn finish_driver(device: &mut VirtioMmioDevice, mem: &GuestMemoryMmap) {
+pub fn finish_driver(device: &mut VirtioMmioDevice, mem: &TrackedGuestMemory) {
     register(device, mem, VIRTIO_MMIO_STATUS, STATUS_DRIVER_OK).expect("driver ok");
 }
 
-pub fn publish_head(mem: &GuestMemoryMmap, head: u16, available_index: u16) {
+pub fn publish_head(mem: &TrackedGuestMemory, head: u16, available_index: u16) {
     publish_head_at(mem, 0, head, available_index);
 }
 
-pub fn publish_head_at(mem: &GuestMemoryMmap, slot: u16, head: u16, available_index: u16) {
+pub fn publish_head_at(mem: &TrackedGuestMemory, slot: u16, head: u16, available_index: u16) {
     let slot_offset = u64::from(slot) * AVAILABLE_RING_ELEMENT_BYTES;
     mem.write_obj(head, GuestAddress(AVAILABLE_RING_ADDRESS + slot_offset))
         .expect("available head");
@@ -112,7 +113,7 @@ pub fn publish_head_at(mem: &GuestMemoryMmap, slot: u16, head: u16, available_in
         .expect("available index");
 }
 
-pub fn write_descriptor(mem: &GuestMemoryMmap, index: u16, descriptor: VirtqDesc) {
+pub fn write_descriptor(mem: &TrackedGuestMemory, index: u16, descriptor: VirtqDesc) {
     let address = DESCRIPTOR_ADDRESS + u64::from(index) * DESCRIPTOR_BYTES;
     mem.write_obj(descriptor.addr, GuestAddress(address))
         .expect("descriptor address");
@@ -133,7 +134,7 @@ pub fn write_descriptor(mem: &GuestMemoryMmap, index: u16, descriptor: VirtqDesc
     .expect("descriptor next");
 }
 
-pub fn notify(device: &mut VirtioMmioDevice, mem: &GuestMemoryMmap, queue: u32) -> bool {
+pub fn notify(device: &mut VirtioMmioDevice, mem: &TrackedGuestMemory, queue: u32) -> bool {
     let effect = register(device, mem, VIRTIO_MMIO_QUEUE_NOTIFY, queue).expect("queue notify");
     let MmioWriteEffect::NotifyQueue(queue_index) = effect else {
         panic!("expected notify effect");
@@ -141,14 +142,14 @@ pub fn notify(device: &mut VirtioMmioDevice, mem: &GuestMemoryMmap, queue: u32) 
     device.process_queue(queue_index, mem)
 }
 
-pub fn used_index(mem: &GuestMemoryMmap) -> u16 {
+pub fn used_index(mem: &TrackedGuestMemory) -> u16 {
     mem.read_obj(GuestAddress(USED_INDEX_ADDRESS))
         .expect("used index")
 }
 
 fn write_address(
     device: &mut VirtioMmioDevice,
-    mem: &GuestMemoryMmap,
+    mem: &TrackedGuestMemory,
     low_register: u64,
     high_register: u64,
     address: u64,

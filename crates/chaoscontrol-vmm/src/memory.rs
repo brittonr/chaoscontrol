@@ -52,7 +52,162 @@
 use kvm_bindings::kvm_segment;
 use log::info;
 use snafu::Snafu;
-use vm_memory::{Bytes, GuestAddress, GuestMemory, GuestMemoryMmap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use vm_memory::bitmap::{Bitmap, BitmapSlice, NewBitmap, WithBitmapSlice};
+use vm_memory::{Bytes, GuestAddress, GuestMemory, GuestMemoryMmap, GuestMemoryRegion};
+
+const HOST_DIRTY_PAGE_SIZE: usize = crate::snapshot::PAGE_SIZE;
+const HOST_DIRTY_WORD_BITS: usize = u64::BITS as usize;
+
+/// Page-level dirty bitmap tracking host-side writes (DMA, virtio rings,
+/// hypercall responses, fault gates) into guest physical memory.
+///
+/// KVM's `KVM_GET_DIRTY_LOG` ioctl only observes guest vCPU writes; host-side
+/// writes into the guest RAM mmap bypass KVM's hardware dirty logging.
+/// Attaching `HostDirtyBitmap` to [`GuestMemoryMmap`] ensures every host write
+/// through `vm-memory` (`write_slice`, `write_obj`, `store`, etc.) marks all
+/// touched 4 KiB pages dirty without any possibility of bypass.
+#[derive(Debug, Default)]
+pub struct HostDirtyBitmap {
+    words: Vec<AtomicU64>,
+    page_count: usize,
+}
+
+impl HostDirtyBitmap {
+    /// Create a zero-initialized dirty bitmap covering `byte_size` bytes at
+    /// 4 KiB page granularity.
+    pub fn new(byte_size: usize) -> Self {
+        let page_count = byte_size.div_ceil(HOST_DIRTY_PAGE_SIZE);
+        let word_count = page_count.div_ceil(HOST_DIRTY_WORD_BITS);
+        let words = (0..word_count).map(|_| AtomicU64::new(0)).collect();
+        Self { words, page_count }
+    }
+
+    /// Number of 4 KiB pages tracked by this bitmap.
+    #[inline]
+    pub fn page_count(&self) -> usize {
+        self.page_count
+    }
+
+    /// Return whether 4 KiB page `page` is currently marked dirty.
+    pub fn is_page_dirty(&self, page: usize) -> bool {
+        if page >= self.page_count {
+            return false;
+        }
+        (self.words[page / HOST_DIRTY_WORD_BITS].load(Ordering::Acquire)
+            & (1u64 << (page % HOST_DIRTY_WORD_BITS)))
+            != 0
+    }
+
+    /// Atomically drain and reset all dirty page bits, returning a packed
+    /// `Vec<u64>` using the same bit layout as KVM's `KVM_GET_DIRTY_LOG`.
+    pub fn drain_dirty_bitmap(&self) -> Vec<u64> {
+        self.words
+            .iter()
+            .map(|word| {
+                if word.load(Ordering::Relaxed) != 0 {
+                    word.swap(0, Ordering::AcqRel)
+                } else {
+                    0
+                }
+            })
+            .collect()
+    }
+
+    /// Clear all pending dirty page bits without returning them.
+    pub fn clear(&self) {
+        for word in &self.words {
+            if word.load(Ordering::Relaxed) != 0 {
+                word.store(0, Ordering::Release);
+            }
+        }
+    }
+}
+
+/// Borrowed slice view into a [`HostDirtyBitmap`] starting at `base_offset`.
+#[derive(Clone, Copy, Debug)]
+pub struct HostDirtyBitmapSlice<'a> {
+    bitmap: &'a HostDirtyBitmap,
+    base_offset: usize,
+}
+
+impl<'a> HostDirtyBitmapSlice<'a> {
+    /// Access the underlying region-wide [`HostDirtyBitmap`].
+    #[inline]
+    pub fn host_bitmap(&self) -> &'a HostDirtyBitmap {
+        self.bitmap
+    }
+}
+
+impl<'a> WithBitmapSlice<'a> for HostDirtyBitmap {
+    type S = HostDirtyBitmapSlice<'a>;
+}
+
+impl Bitmap for HostDirtyBitmap {
+    fn mark_dirty(&self, offset: usize, len: usize) {
+        if len == 0 || self.page_count == 0 {
+            return;
+        }
+        let first_page = offset / HOST_DIRTY_PAGE_SIZE;
+        if first_page >= self.page_count {
+            return;
+        }
+        let last_page = offset.saturating_add(len - 1) / HOST_DIRTY_PAGE_SIZE;
+        let end_page = last_page.min(self.page_count - 1);
+        for page in first_page..=end_page {
+            self.words[page / HOST_DIRTY_WORD_BITS]
+                .fetch_or(1u64 << (page % HOST_DIRTY_WORD_BITS), Ordering::Release);
+        }
+    }
+
+    fn dirty_at(&self, offset: usize) -> bool {
+        self.is_page_dirty(offset / HOST_DIRTY_PAGE_SIZE)
+    }
+
+    fn slice_at(&self, offset: usize) -> HostDirtyBitmapSlice<'_> {
+        HostDirtyBitmapSlice {
+            bitmap: self,
+            base_offset: offset,
+        }
+    }
+}
+
+impl NewBitmap for HostDirtyBitmap {
+    fn with_len(len: usize) -> Self {
+        Self::new(len)
+    }
+}
+
+impl WithBitmapSlice<'_> for HostDirtyBitmapSlice<'_> {
+    type S = Self;
+}
+
+impl BitmapSlice for HostDirtyBitmapSlice<'_> {}
+
+impl Bitmap for HostDirtyBitmapSlice<'_> {
+    fn mark_dirty(&self, offset: usize, len: usize) {
+        if let Some(abs_offset) = self.base_offset.checked_add(offset) {
+            self.bitmap.mark_dirty(abs_offset, len);
+        }
+    }
+
+    fn dirty_at(&self, offset: usize) -> bool {
+        self.base_offset
+            .checked_add(offset)
+            .is_some_and(|abs_offset| self.bitmap.dirty_at(abs_offset))
+    }
+
+    fn slice_at(&self, offset: usize) -> Self {
+        Self {
+            bitmap: self.bitmap,
+            base_offset: self.base_offset.saturating_add(offset),
+        }
+    }
+}
+
+/// Guest physical memory backed by `mmap` with automatic 4 KiB host-write
+/// dirty page tracking.
+pub type TrackedGuestMemory = GuestMemoryMmap<HostDirtyBitmap>;
 
 // ═══════════════════════════════════════════════════════════════════════
 //  Memory layout constants
@@ -322,8 +477,8 @@ pub enum MemoryError {
 /// mgr.restore(&snapshot).unwrap();
 /// ```
 pub struct GuestMemoryManager {
-    /// The underlying mmap-backed guest memory.
-    memory: GuestMemoryMmap,
+    /// The underlying mmap-backed guest memory with host dirty tracking.
+    memory: TrackedGuestMemory,
     /// Total size of the guest memory in bytes.
     size: usize,
 }
@@ -342,7 +497,7 @@ impl GuestMemoryManager {
     pub fn new(size: usize) -> Result<Self, MemoryError> {
         let regions = vec![(GuestAddress(0), size)];
         let memory =
-            GuestMemoryMmap::from_ranges(&regions).map_err(|_| CreateSnafu { size }.build())?;
+            TrackedGuestMemory::from_ranges(&regions).map_err(|_| CreateSnafu { size }.build())?;
 
         info!(
             "Guest memory created: {} MB ({} bytes)",
@@ -558,14 +713,55 @@ impl GuestMemoryManager {
         Ok(())
     }
 
-    /// Get a reference to the underlying [`GuestMemoryMmap`].
+    /// Get a reference to the underlying [`TrackedGuestMemory`].
     ///
-    /// Use this when passing memory to `linux-loader`, the snapshot
-    /// module, or other components that work directly with the
-    /// `vm-memory` types.
+    /// Use this when passing memory to `linux-loader`, virtio devices, the
+    /// snapshot module, or other components that work directly with the
+    /// `vm-memory` types. Every host-side write through this reference
+    /// automatically records touched 4 KiB pages in the host dirty bitmap.
     #[inline]
-    pub fn inner(&self) -> &GuestMemoryMmap {
+    pub fn inner(&self) -> &TrackedGuestMemory {
         &self.memory
+    }
+
+    /// Atomically drain and reset the host-side dirty page bitmap.
+    ///
+    /// Returns a 4 KiB page-indexed `Vec<u64>` with the same layout as KVM's
+    /// `KVM_GET_DIRTY_LOG` ioctl so host-side DMA and VMM writes can be
+    /// unioned directly with guest vCPU dirty pages.
+    pub fn take_host_dirty_bitmap(&self) -> Vec<u64> {
+        let page_count = self.size.div_ceil(HOST_DIRTY_PAGE_SIZE);
+        let mut bitmap = vec![0u64; page_count.div_ceil(HOST_DIRTY_WORD_BITS)];
+        for region in self.memory.iter() {
+            let start_page =
+                usize::try_from(region.start_addr().0).unwrap_or(usize::MAX) / HOST_DIRTY_PAGE_SIZE;
+            let region_bitmap = region.bitmap().host_bitmap().drain_dirty_bitmap();
+            if start_page == 0 {
+                for (dst, src) in bitmap.iter_mut().zip(region_bitmap) {
+                    *dst |= src;
+                }
+            } else {
+                for (word_idx, mut word) in region_bitmap.into_iter().enumerate() {
+                    while word != 0 {
+                        let bit = word.trailing_zeros() as usize;
+                        word &= word - 1;
+                        let page = start_page.saturating_add(word_idx * HOST_DIRTY_WORD_BITS + bit);
+                        if page < page_count {
+                            bitmap[page / HOST_DIRTY_WORD_BITS] |=
+                                1u64 << (page % HOST_DIRTY_WORD_BITS);
+                        }
+                    }
+                }
+            }
+        }
+        bitmap
+    }
+
+    /// Clear all pending host-side dirty page bits without returning them.
+    pub fn clear_host_dirty_bitmap(&self) {
+        for region in self.memory.iter() {
+            region.bitmap().host_bitmap().clear();
+        }
     }
 
     /// Get the host virtual address of the start of guest memory.
@@ -1123,5 +1319,67 @@ mod tests {
         let mgr = GuestMemoryManager::new(2 * 1024 * 1024).unwrap();
         let data = mgr.dump();
         assert_eq!(data.len(), mgr.size());
+    }
+
+    #[test]
+    fn host_dirty_bitmap_tracks_single_and_boundary_spanning_writes() {
+        let mgr = GuestMemoryManager::new(16 * HOST_DIRTY_PAGE_SIZE).unwrap();
+        let dirty_pages = |bitmap: &[u64]| -> Vec<usize> {
+            (0..16)
+                .filter(|&page| (bitmap[page / 64] & (1u64 << (page % 64))) != 0)
+                .collect()
+        };
+
+        // Starts completely clean.
+        assert!(dirty_pages(&mgr.take_host_dirty_bitmap()).is_empty());
+
+        // Zero-length write marks nothing.
+        mgr.inner().write_slice(&[], GuestAddress(0)).unwrap();
+        assert!(dirty_pages(&mgr.take_host_dirty_bitmap()).is_empty());
+
+        // Single byte at the last offset of page 0 marks only page 0.
+        mgr.inner()
+            .write_obj(0x5Au8, GuestAddress((HOST_DIRTY_PAGE_SIZE - 1) as u64))
+            .unwrap();
+        assert_eq!(dirty_pages(&mgr.take_host_dirty_bitmap()), vec![0]);
+        // Second drain is empty (atomic reset).
+        assert!(dirty_pages(&mgr.take_host_dirty_bitmap()).is_empty());
+
+        // Two-byte write straddling the page 0 / page 1 boundary marks both pages.
+        mgr.inner()
+            .write_slice(
+                &[0x11, 0x22],
+                GuestAddress((HOST_DIRTY_PAGE_SIZE - 1) as u64),
+            )
+            .unwrap();
+        assert_eq!(dirty_pages(&mgr.take_host_dirty_bitmap()), vec![0, 1]);
+
+        // Multi-page write starting mid-page 2 spanning into pages 3 and 4 marks all three.
+        let payload = vec![0xABu8; 2 * HOST_DIRTY_PAGE_SIZE];
+        mgr.inner()
+            .write_slice(
+                &payload,
+                GuestAddress((2 * HOST_DIRTY_PAGE_SIZE + 512) as u64),
+            )
+            .unwrap();
+        assert_eq!(dirty_pages(&mgr.take_host_dirty_bitmap()), vec![2, 3, 4]);
+
+        // Atomic store marks its page, and clear_host_dirty_bitmap discards it.
+        mgr.inner()
+            .store(
+                0xDEAD_BEEFu64,
+                GuestAddress((7 * HOST_DIRTY_PAGE_SIZE + 16) as u64),
+                Ordering::Relaxed,
+            )
+            .unwrap();
+        assert!(mgr
+            .inner()
+            .iter()
+            .next()
+            .unwrap()
+            .bitmap()
+            .dirty_at(7 * HOST_DIRTY_PAGE_SIZE));
+        mgr.clear_host_dirty_bitmap();
+        assert!(dirty_pages(&mgr.take_host_dirty_bitmap()).is_empty());
     }
 }

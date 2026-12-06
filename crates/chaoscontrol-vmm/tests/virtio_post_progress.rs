@@ -12,8 +12,9 @@ use chaoscontrol_vmm::devices::virtio_request::{
     BLOCK_HEADER_BYTES, BLOCK_SECTOR_BYTES, NET_HEADER_BYTES, VIRTIO_BLK_T_OUT,
 };
 use chaoscontrol_vmm::devices::virtio_types::{UsedWriteFailurePoint, VirtioFailure};
+use chaoscontrol_vmm::memory::TrackedGuestMemory;
 use virtio_support::*;
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use vm_memory::{Bytes, GuestAddress};
 
 const DISK_BYTES: usize = 64 * 1024;
 const BLOCK_TRANSFER_BYTES: usize = BLOCK_SECTOR_BYTES as usize;
@@ -33,7 +34,7 @@ const ENTROPY_QUEUE: u32 = 0;
 const NET_RX_QUEUE: u32 = 0;
 const NET_TX_QUEUE: u32 = 1;
 
-fn configure(device: &mut VirtioMmioDevice, mem: &GuestMemoryMmap, queue: u32) {
+fn configure(device: &mut VirtioMmioDevice, mem: &TrackedGuestMemory, queue: u32) {
     negotiate_features(device, mem);
     configure_queue(device, mem, queue);
     finish_driver(device, mem);
@@ -52,7 +53,7 @@ fn assert_poisoned(device: &VirtioMmioDevice, queue_index: usize, failure: Virti
     assert!(!device.interrupt_pending());
 }
 
-fn write_block_request(mem: &GuestMemoryMmap) {
+fn write_block_request(mem: &TrackedGuestMemory) {
     mem.write_obj(VIRTIO_BLK_T_OUT, GuestAddress(HEADER_ADDRESS))
         .expect("operation");
     mem.write_obj(0u32, GuestAddress(HEADER_ADDRESS + HEADER_RESERVED_OFFSET))
@@ -125,7 +126,7 @@ fn block_torn_write_poison_is_observable_without_completion() {
     assert_poisoned(&device, BLOCK_QUEUE as usize, VirtioFailure::BackendWrite);
 }
 
-fn write_net_packet(mem: &GuestMemoryMmap) {
+fn write_net_packet(mem: &TrackedGuestMemory) {
     mem.write_slice(&[0; NET_HEADER_BYTES_USIZE], GuestAddress(DATA_ADDRESS))
         .expect("net header");
     mem.write_slice(
@@ -205,7 +206,7 @@ fn net_rx_used_ring_failure_retains_post_progress_state() {
     assert_poisoned(&device, NET_RX_QUEUE as usize, VirtioFailure::UsedRingWrite);
 }
 
-fn entropy_device() -> (GuestMemoryMmap, VirtioMmioDevice) {
+fn entropy_device() -> (TrackedGuestMemory, VirtioMmioDevice) {
     let mem = memory();
     let entropy = VirtioEntropy::new(DeterministicEntropy::new(0));
     let mut device = VirtioMmioDevice::new(DEVICE_BASE, DEVICE_IRQ, Box::new(entropy));

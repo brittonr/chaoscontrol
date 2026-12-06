@@ -8,7 +8,8 @@ use super::virtio_chain::DescriptorChainPlan;
 use super::virtio_mmio::{VirtQueue, VirtioBackend};
 use super::virtio_request::{plan_net_request, NetDirection, NET_HEADER_BYTES};
 use super::virtio_types::{ResourceViolation, VirtioFailure};
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use crate::memory::TrackedGuestMemory;
+use vm_memory::{Bytes, GuestAddress};
 
 const VIRTIO_NET_DEVICE_ID: u32 = 1;
 const VIRTIO_NET_F_MAC: u64 = 1 << 5;
@@ -59,7 +60,7 @@ impl VirtioNet {
     fn process_tx_one(
         &mut self,
         queue: &mut VirtQueue,
-        mem: &GuestMemoryMmap,
+        mem: &TrackedGuestMemory,
     ) -> Result<bool, VirtioFailure> {
         let Some(available) = queue.plan_next(mem)? else {
             return Ok(false);
@@ -97,7 +98,7 @@ impl VirtioNet {
     fn process_rx_one(
         &mut self,
         queue: &mut VirtQueue,
-        mem: &GuestMemoryMmap,
+        mem: &TrackedGuestMemory,
     ) -> Result<bool, VirtioFailure> {
         let Some(packet) = self.net.peek_rx() else {
             return Ok(false);
@@ -141,7 +142,7 @@ impl VirtioBackend for VirtioNet {
         &mut self,
         queue_index: usize,
         queue: &mut VirtQueue,
-        mem: &GuestMemoryMmap,
+        mem: &TrackedGuestMemory,
     ) -> Result<bool, VirtioFailure> {
         let mut completed = false;
         match queue_index {
@@ -203,7 +204,7 @@ fn map_queue_error(error: NetQueueError, packet_bytes: usize) -> VirtioFailure {
 }
 
 fn read_tx_packet(
-    mem: &GuestMemoryMmap,
+    mem: &TrackedGuestMemory,
     chain: &DescriptorChainPlan,
     packet: &mut [u8],
 ) -> Result<(), VirtioFailure> {
@@ -238,7 +239,7 @@ fn read_tx_packet(
 }
 
 fn write_rx_packet(
-    mem: &GuestMemoryMmap,
+    mem: &TrackedGuestMemory,
     chain: &DescriptorChainPlan,
     packet: &[u8],
 ) -> Result<(), VirtioFailure> {

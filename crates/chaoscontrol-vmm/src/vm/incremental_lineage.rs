@@ -362,3 +362,289 @@ fn multiple_mid_branch_incremental_snapshots_preserve_all_earlier_dirty_pages() 
     let restored_cp2 = vm.snapshot().expect("capture restored checkpoint 2");
     assert!(restored_cp2.memory.materialize() == expected_cp2.memory.materialize());
 }
+
+#[test]
+fn host_dma_multipage_writes_are_captured_and_reverted_across_incremental_branches() {
+    let (mut vm, mut parent, base) = harness();
+    parent.memory = SnapshotMemory::Overlay {
+        base: Arc::clone(&base),
+        dirty_pages: BTreeMap::new(),
+    };
+    vm.restore_incremental(&parent, &base)
+        .expect("restore clean overlay parent");
+
+    // Host write starting near the end of page 10 and spanning pages 10, 11, and 12.
+    const START_PAGE: usize = 10;
+    let start_addr = (START_PAGE * PAGE_SIZE + 3072) as u64;
+    let payload = vec![0x5Du8; 2 * PAGE_SIZE];
+    vm.write_guest_memory(start_addr, &payload)
+        .expect("host write spanning three pages");
+
+    let dirty = vm
+        .get_dirty_bitmap()
+        .expect("dirty bitmap includes host writes");
+    let dirty_indices: Vec<usize> = crate::vm_core::dirty_page_indices(&dirty).collect();
+    assert_eq!(
+        dirty_indices,
+        vec![START_PAGE, START_PAGE + 1, START_PAGE + 2],
+        "multi-page host write must mark every touched 4 KiB page dirty"
+    );
+
+    let full = vm.snapshot().expect("capture full reference");
+    let (incremental, _) = vm
+        .snapshot_incremental(&base)
+        .expect("capture incremental snapshot with host writes");
+    assert!(
+        incremental.memory.materialize() == full.memory.materialize(),
+        "incremental snapshot omitted host-written pages"
+    );
+
+    // Sibling restore back to clean parent must revert all host-written pages.
+    vm.restore_incremental(&parent, &base)
+        .expect("restore sibling parent");
+    assert!(
+        vm.snapshot()
+            .expect("capture reverted sibling")
+            .memory
+            .materialize()
+            == *base,
+        "sibling restore retained host-written pages outside parent overlay"
+    );
+}
+
+#[test]
+fn virtio_block_dma_used_ring_survives_multi_round_incremental_snapshot_restore() {
+    use crate::devices::virtio_block::VirtioBlock;
+    use crate::devices::virtio_chain::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
+    use crate::devices::virtio_mmio::{
+        VIRTIO_MMIO_DRIVER_FEATURES, VIRTIO_MMIO_DRIVER_FEATURES_SEL, VIRTIO_MMIO_QUEUE_DESC_HIGH,
+        VIRTIO_MMIO_QUEUE_DESC_LOW, VIRTIO_MMIO_QUEUE_DEVICE_HIGH, VIRTIO_MMIO_QUEUE_DEVICE_LOW,
+        VIRTIO_MMIO_QUEUE_DRIVER_HIGH, VIRTIO_MMIO_QUEUE_DRIVER_LOW, VIRTIO_MMIO_QUEUE_NUM,
+        VIRTIO_MMIO_QUEUE_READY, VIRTIO_MMIO_QUEUE_SEL, VIRTIO_MMIO_STATUS,
+    };
+    use crate::devices::virtio_request::{BLOCK_HEADER_BYTES, VIRTIO_BLK_T_IN};
+
+    const QUEUE_SIZE: u32 = 8;
+    const DESC_ADDR: u64 = 16 * PAGE_SIZE as u64;
+    const AVAIL_ADDR: u64 = 17 * PAGE_SIZE as u64;
+    const USED_ADDR: u64 = 18 * PAGE_SIZE as u64;
+    const HEADER_ADDR: u64 = 19 * PAGE_SIZE as u64;
+    // Start at offset +3072 on page 20 so a 6144-byte read crosses pages 20, 21, and 22.
+    const DATA_ADDR: u64 = 20 * PAGE_SIZE as u64 + 3072;
+    const DATA_LEN: usize = 6144;
+    const STATUS_ADDR: u64 = 23 * PAGE_SIZE as u64;
+
+    let (mut vm, _, _) = harness();
+
+    // Populate two distinct multi-page regions on the virtio-blk disk.
+    let disk_pattern_a: Vec<u8> = (0..DATA_LEN)
+        .map(|i| ((i * 3 + 0x11) & 0xFF) as u8)
+        .collect();
+    let disk_pattern_b: Vec<u8> = (0..DATA_LEN)
+        .map(|i| ((i * 7 + 0xA5) & 0xFF) as u8)
+        .collect();
+    {
+        let block = vm.virtio_devices[0]
+            .backend_mut()
+            .as_any_mut()
+            .downcast_mut::<VirtioBlock>()
+            .expect("device 0 is virtio-blk");
+        block
+            .disk_mut()
+            .write(0, &disk_pattern_a)
+            .expect("seed sector 0..12");
+        block
+            .disk_mut()
+            .write(DATA_LEN as u64, &disk_pattern_b)
+            .expect("seed sector 12..24");
+    }
+
+    // Configure and activate virtio-blk queue 0 through MMIO registers.
+    let write_mmio = |vm: &mut DeterministicVm, offset: u64, value: u32| {
+        let mem = vm.memory.inner();
+        vm.virtio_devices[0]
+            .write(offset, &value.to_le_bytes(), mem)
+            .expect("virtio mmio register write");
+    };
+    write_mmio(&mut vm, VIRTIO_MMIO_STATUS, 1); // ACKNOWLEDGE
+    write_mmio(&mut vm, VIRTIO_MMIO_STATUS, 3); // DRIVER
+    write_mmio(&mut vm, VIRTIO_MMIO_DRIVER_FEATURES_SEL, 0);
+    write_mmio(&mut vm, VIRTIO_MMIO_DRIVER_FEATURES, 0);
+    write_mmio(&mut vm, VIRTIO_MMIO_DRIVER_FEATURES_SEL, 1);
+    write_mmio(&mut vm, VIRTIO_MMIO_DRIVER_FEATURES, 1); // VIRTIO_F_VERSION_1
+    write_mmio(&mut vm, VIRTIO_MMIO_STATUS, 11); // FEATURES_OK
+    write_mmio(&mut vm, VIRTIO_MMIO_QUEUE_SEL, 0);
+    write_mmio(&mut vm, VIRTIO_MMIO_QUEUE_NUM, QUEUE_SIZE);
+    write_mmio(&mut vm, VIRTIO_MMIO_QUEUE_DESC_LOW, DESC_ADDR as u32);
+    write_mmio(
+        &mut vm,
+        VIRTIO_MMIO_QUEUE_DESC_HIGH,
+        (DESC_ADDR >> 32) as u32,
+    );
+    write_mmio(&mut vm, VIRTIO_MMIO_QUEUE_DRIVER_LOW, AVAIL_ADDR as u32);
+    write_mmio(
+        &mut vm,
+        VIRTIO_MMIO_QUEUE_DRIVER_HIGH,
+        (AVAIL_ADDR >> 32) as u32,
+    );
+    write_mmio(&mut vm, VIRTIO_MMIO_QUEUE_DEVICE_LOW, USED_ADDR as u32);
+    write_mmio(
+        &mut vm,
+        VIRTIO_MMIO_QUEUE_DEVICE_HIGH,
+        (USED_ADDR >> 32) as u32,
+    );
+    write_mmio(&mut vm, VIRTIO_MMIO_QUEUE_READY, 1);
+    write_mmio(&mut vm, VIRTIO_MMIO_STATUS, 15); // DRIVER_OK
+
+    // Install descriptor chain: 0 = header (RO) -> 1 = data buffer (WO, 6144 B) -> 2 = status (WO).
+    let write_desc =
+        |vm: &DeterministicVm, idx: u64, addr: u64, len: u32, flags: u16, next: u16| {
+            let base = DESC_ADDR + idx * 16;
+            let mem = vm.memory.inner();
+            mem.write_obj(addr, GuestAddress(base)).unwrap();
+            mem.write_obj(len, GuestAddress(base + 8)).unwrap();
+            mem.write_obj(flags, GuestAddress(base + 12)).unwrap();
+            mem.write_obj(next, GuestAddress(base + 14)).unwrap();
+        };
+    write_desc(
+        &vm,
+        0,
+        HEADER_ADDR,
+        BLOCK_HEADER_BYTES,
+        VIRTQ_DESC_F_NEXT,
+        1,
+    );
+    write_desc(
+        &vm,
+        1,
+        DATA_ADDR,
+        DATA_LEN as u32,
+        VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT,
+        2,
+    );
+    write_desc(&vm, 2, STATUS_ADDR, 1, VIRTQ_DESC_F_WRITE, 0);
+
+    let submit_block_read = |vm: &mut DeterministicVm, sector: u64, next_avail_idx: u16| {
+        {
+            let mem = vm.memory.inner();
+            mem.write_obj(VIRTIO_BLK_T_IN, GuestAddress(HEADER_ADDR))
+                .unwrap();
+            mem.write_obj(0u32, GuestAddress(HEADER_ADDR + 4)).unwrap();
+            mem.write_obj(sector, GuestAddress(HEADER_ADDR + 8))
+                .unwrap();
+            mem.write_obj(0xFFu8, GuestAddress(STATUS_ADDR)).unwrap();
+            let ring_slot = u64::from((next_avail_idx - 1) % (QUEUE_SIZE as u16));
+            mem.write_obj(0u16, GuestAddress(AVAIL_ADDR + 4 + ring_slot * 2))
+                .unwrap();
+            mem.write_obj(next_avail_idx, GuestAddress(AVAIL_ADDR + 2))
+                .unwrap();
+        }
+        let completed = vm.virtio_devices[0].process_queue(0, vm.memory.inner());
+        assert!(completed, "virtio-blk read must complete");
+        let status: u8 = vm
+            .memory
+            .inner()
+            .read_obj(GuestAddress(STATUS_ADDR))
+            .unwrap();
+        assert_eq!(status, 0, "virtio-blk status must be VIRTIO_BLK_S_OK");
+    };
+
+    // Bootstrap with one completed DMA read (used->idx == 1), then establish `base`.
+    submit_block_read(&mut vm, 0, 1);
+    let bootstrap = vm
+        .snapshot()
+        .expect("capture bootstrap with active virtio-blk");
+    let base = Arc::new(bootstrap.memory.materialize());
+    let mut round0 = bootstrap;
+    round0.memory = SnapshotMemory::Overlay {
+        base: Arc::clone(&base),
+        dirty_pages: BTreeMap::new(),
+    };
+
+    // Restore overlay round0 (sets incremental_base_needs_reconcile = false,
+    // matching multi-round exploration after Round 1).
+    vm.restore_incremental(&round0, &base)
+        .expect("restore overlay round0");
+
+    // Round 1: host DMA reads pattern B across pages 20..=22 and advances used->idx to 2.
+    submit_block_read(&mut vm, (DATA_LEN / 512) as u64, 2);
+    let full_round1 = vm.snapshot().expect("capture full reference for round1");
+    let (round1, _) = vm
+        .snapshot_incremental(&base)
+        .expect("capture incremental round1 after virtio-blk DMA");
+    assert!(
+        round1.memory.materialize() == full_round1.memory.materialize(),
+        "round1 incremental snapshot diverged from full snapshot after virtio-blk DMA"
+    );
+
+    // Round 2: another host DMA read advances used->idx to 3 and writes pattern A back.
+    submit_block_read(&mut vm, 0, 3);
+    let (round2, _) = vm
+        .snapshot_incremental(&base)
+        .expect("capture incremental round2 after second virtio-blk DMA");
+
+    // Restoring round1 must NOT fail with SnapshotUsedIndexMismatch and must restore
+    // both used->idx == 2 and the multi-page DMA buffer bytes (pattern B).
+    vm.restore_incremental(&round1, &base)
+        .expect("restore incremental round1 must match VirtQueue used->idx");
+    let used_idx_r1: u16 = vm
+        .memory
+        .inner()
+        .read_obj(GuestAddress(USED_ADDR + 2))
+        .unwrap();
+    assert_eq!(used_idx_r1, 2);
+    assert_eq!(
+        vm.read_guest_memory(DATA_ADDR, DATA_LEN).unwrap(),
+        disk_pattern_b
+    );
+
+    // Restoring round2 must advance cleanly to used->idx == 3 and pattern A.
+    vm.restore_incremental(&round2, &base)
+        .expect("restore incremental round2 must match VirtQueue used->idx");
+    let used_idx_r2: u16 = vm
+        .memory
+        .inner()
+        .read_obj(GuestAddress(USED_ADDR + 2))
+        .unwrap();
+    assert_eq!(used_idx_r2, 3);
+    assert_eq!(
+        vm.read_guest_memory(DATA_ADDR, DATA_LEN).unwrap(),
+        disk_pattern_a
+    );
+
+    // Restoring round0 after round1 (pattern B) and after an uncaptured host-DMA
+    // mutation must revert both used->idx and all multi-page DMA buffer pages.
+    vm.restore_incremental(&round1, &base)
+        .expect("restore round1 before sibling revert");
+    vm.restore_incremental(&round0, &base)
+        .expect("restore incremental round0 sibling from round1");
+    let used_idx_r0: u16 = vm
+        .memory
+        .inner()
+        .read_obj(GuestAddress(USED_ADDR + 2))
+        .unwrap();
+    assert_eq!(used_idx_r0, 1);
+    assert_eq!(
+        vm.read_guest_memory(DATA_ADDR, DATA_LEN).unwrap(),
+        disk_pattern_a
+    );
+
+    // Uncaptured host-DMA mutation (no intervening snapshot_incremental).
+    submit_block_read(&mut vm, (DATA_LEN / 512) as u64, 2);
+    assert_eq!(
+        vm.read_guest_memory(DATA_ADDR, DATA_LEN).unwrap(),
+        disk_pattern_b
+    );
+    vm.restore_incremental(&round0, &base)
+        .expect("restore round0 must revert uncaptured host-DMA pages");
+    let used_idx_reverted: u16 = vm
+        .memory
+        .inner()
+        .read_obj(GuestAddress(USED_ADDR + 2))
+        .unwrap();
+    assert_eq!(used_idx_reverted, 1);
+    assert_eq!(
+        vm.read_guest_memory(DATA_ADDR, DATA_LEN).unwrap(),
+        disk_pattern_a
+    );
+}

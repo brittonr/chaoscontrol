@@ -2393,13 +2393,14 @@ impl DeterministicVm {
         self.forced_stalled_vcpus.contains(&vcpu)
     }
 
-    /// Get the KVM dirty page bitmap and atomically reset it.
+    /// Get the combined guest + host-DMA dirty page bitmap and atomically reset it.
     ///
     /// Returns a bitmap where each bit represents a 4 KB page. Bit N is
-    /// set if the guest wrote to page N since the last call. The bitmap
-    /// is packed as `Vec<u64>` — bit 0 of element 0 covers page 0, bit
-    /// 63 of element 0 covers page 63, bit 0 of element 1 covers page
-    /// 64, and so on.
+    /// set if either the guest vCPU (via KVM's dirty log) or the host VMM
+    /// (via DMA, virtio rings, hypercall responses, or fault gates) wrote to
+    /// page N since the last call. The bitmap is packed as `Vec<u64>` — bit 0
+    /// of element 0 covers page 0, bit 63 of element 0 covers page 63, bit 0
+    /// of element 1 covers page 64, and so on.
     /// Observed pages remain tracked for later incremental capture and restore.
     ///
     /// Requires `KVM_MEM_LOG_DIRTY_PAGES` on the memory slot (enabled
@@ -2418,9 +2419,18 @@ impl DeterministicVm {
     }
 
     fn read_guest_dirty_bitmap(&self) -> Result<Vec<u64>, VmError> {
-        self.vm
+        let mut bitmap = self
+            .vm
             .get_dirty_log(0, self.memory.size())
-            .context(GetDirtyLogSnafu)
+            .context(GetDirtyLogSnafu)?;
+        let host_dirty = self.memory.take_host_dirty_bitmap();
+        let page_count = self.memory.size().div_ceil(crate::snapshot::PAGE_SIZE);
+        crate::vm_core::merge_dirty_pages(&mut bitmap, &host_dirty, page_count).map_err(
+            |error| VmError::Snapshot {
+                message: format!("merge host dirty pages: {error:?}"),
+            },
+        )?;
+        Ok(bitmap)
     }
 
     /// Returns whether dirty page logging is enabled.
@@ -3195,6 +3205,7 @@ impl DeterministicVm {
                     1u64 << (index % u64::BITS as usize);
             }
         }
+        self.memory.clear_host_dirty_bitmap();
         self.incremental_base_needs_reconcile = false;
         Ok(())
     }
@@ -3586,7 +3597,7 @@ impl DeterministicVm {
             ),
             crate::snapshot::SnapshotMemory::Full(_) => None,
         };
-        // Drain guest writes before the full host-side memory replacement.
+        // Drain guest and host writes before the full host-side memory replacement.
         let _ = self.read_guest_dirty_bitmap()?;
         *phase = SnapshotRestorePhase::MemoryAndKernelState;
         snapshot
@@ -3597,6 +3608,7 @@ impl DeterministicVm {
                 }
                 .build()
             })?;
+        self.memory.clear_host_dirty_bitmap();
 
         *phase = SnapshotRestorePhase::Determinism;
         // Restore deterministic entropy PRNG state
@@ -3791,6 +3803,7 @@ impl DeterministicVm {
             .map_err(|error| VmError::Snapshot {
                 message: format!("write incremental snapshot memory: {error}"),
             })?;
+        self.memory.clear_host_dirty_bitmap();
         self.pages_differing_from_base = page_plan.next;
         self.incremental_base_needs_reconcile = matches!(snapshot.memory, SnapshotMemory::Full(_));
 
@@ -6101,7 +6114,7 @@ mod tests {
         };
         use crate::devices::virtio_net::{VirtioNet, RX_QUEUE_INDEX};
         use crate::devices::virtio_request::NET_HEADER_BYTES;
-        use vm_memory::GuestMemoryMmap;
+        use crate::memory::TrackedGuestMemory;
 
         const NET_DEVICE_INDEX: usize = 1;
         const QUEUE_SIZE: u32 = 8;
@@ -6160,7 +6173,7 @@ mod tests {
             u32::from_le_bytes(bytes)
         };
         let used_index =
-            |mem: &GuestMemoryMmap| -> u16 { mem.read_obj(GuestAddress(USED + 2)).unwrap() };
+            |mem: &TrackedGuestMemory| -> u16 { mem.read_obj(GuestAddress(USED + 2)).unwrap() };
         let pending_rx = |vm: &mut DeterministicVm| {
             vm.virtio_devices[NET_DEVICE_INDEX]
                 .backend_mut()

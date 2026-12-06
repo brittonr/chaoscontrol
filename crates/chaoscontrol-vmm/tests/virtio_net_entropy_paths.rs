@@ -9,6 +9,7 @@ use chaoscontrol_vmm::devices::virtio_mmio::{VirtioMmioDevice, VIRTIO_MMIO_CONFI
 use chaoscontrol_vmm::devices::virtio_net::VirtioNet;
 use chaoscontrol_vmm::devices::virtio_request::NET_HEADER_BYTES;
 use chaoscontrol_vmm::devices::virtio_types::{ResourceViolation, VirtioFailure, VirtioLimits};
+use chaoscontrol_vmm::memory::TrackedGuestMemory;
 use virtio_support::*;
 use vm_memory::{Bytes, GuestAddress};
 
@@ -25,7 +26,7 @@ const MAC_LAST_BYTE_INDEX: usize = 5;
 const WIDE_CONFIG_BYTES: usize = 4;
 const INITIAL_CONFIG_BYTE: u8 = 0xA5;
 
-fn configure(device: &mut VirtioMmioDevice, mem: &vm_memory::GuestMemoryMmap, queue: u32) {
+fn configure(device: &mut VirtioMmioDevice, mem: &TrackedGuestMemory, queue: u32) {
     negotiate_features(device, mem);
     configure_queue(device, mem, queue);
     finish_driver(device, mem);
@@ -47,7 +48,7 @@ fn net_backend_mut(device: &mut VirtioMmioDevice) -> &mut VirtioNet {
         .expect("net backend")
 }
 
-fn entropy_descriptor(mem: &vm_memory::GuestMemoryMmap, flags: u16) {
+fn entropy_descriptor(mem: &TrackedGuestMemory, flags: u16) {
     write_descriptor(
         mem,
         0,

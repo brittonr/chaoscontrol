@@ -783,7 +783,8 @@ pub fn generate_seeds(
             | ConfigValidationError::AliasedOutputDirs
             | ConfigValidationError::InvalidBlake3Hex { .. }
             | ConfigValidationError::InvalidBlake3Digest(_)
-            | ConfigValidationError::InvalidRunSummarySchema(_) => {
+            | ConfigValidationError::InvalidRunSummarySchema(_)
+            | ConfigValidationError::InvalidCampaignSummarySchema(_) => {
                 "campaign seed configuration is invalid"
             }
         })

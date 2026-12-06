@@ -66,8 +66,10 @@ use chaoscontrol_explore::report::{
 };
 use chaoscontrol_explore::validated_config::{
     Blake3Digest, Blake3Hex, CampaignSeedCount, GateMode, MemoryMb, PositiveU64, PositiveUsize,
-    ValidatedSeedSet, WorkloadName, BYTES_PER_MIB,
+    ValidatedSeedSet, WorkloadName,
 };
+#[cfg(test)]
+use chaoscontrol_explore::validated_config::BYTES_PER_MIB;
 use chaoscontrol_fault::schedule::FaultSchedule;
 use chaoscontrol_protocol::COVERAGE_BITMAP_ADDR;
 use chaoscontrol_vmm::controller::DEFAULT_RANDOM_FAULTS;
@@ -600,6 +602,9 @@ enum Commands {
     /// Launches N independent explorations with different seeds in parallel,
     /// then aggregates bugs, coverage, and assertion verdicts into a unified
     /// report. Each seed runs in its own thread with its own KVM VMs.
+    ///
+    /// Exit statuses: 0 clean, 1 bugs found, 2 operational failure,
+    /// 3 assertion-exercise floor failure.
     Campaign {
         /// Path to kernel (vmlinux or bzImage).
         #[arg(short, long)]
@@ -708,6 +713,10 @@ enum Commands {
         #[arg(long)]
         strict_memory: bool,
 
+        /// Guest memory size per VM in MiB.
+        #[arg(long, default_value_t = MemoryMb::DEFAULT)]
+        memory_mb: MemoryMb,
+
         /// Run delta-debugging minimizer on each bug after campaign.
         #[arg(long)]
         auto_minimize: bool,
@@ -754,6 +763,11 @@ enum Commands {
         /// record the value.
         #[arg(long, default_value_t = DEFAULT_RANDOM_FAULTS, action = ArgAction::Set)]
         random_faults: bool,
+
+        /// Emit a machine-readable JSON campaign summary (`chaoscontrol.campaign-summary.v1`)
+        /// on stdout instead of the human-readable report.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Resume a multi-seed campaign from checkpoint.
@@ -1484,6 +1498,7 @@ fn main() {
             havoc_mutations,
             stale_round_limit,
             strict_memory,
+            memory_mb,
             auto_minimize,
             dashboard,
             dashboard_port,
@@ -1494,6 +1509,7 @@ fn main() {
             min_assertion_exercise,
             frontier_policy,
             random_faults,
+            json,
         } => cmd_campaign(
             kernel,
             initrd,
@@ -1522,6 +1538,7 @@ fn main() {
             havoc_mutations,
             stale_round_limit,
             strict_memory,
+            memory_mb,
             auto_minimize,
             dashboard,
             dashboard_port,
@@ -1532,6 +1549,7 @@ fn main() {
             min_assertion_exercise,
             frontier_policy,
             random_faults,
+            json,
         ),
         Commands::CampaignResume {
             corpus,
@@ -3512,6 +3530,7 @@ fn cmd_campaign(
     havoc_mutations: Vec<u32>,
     stale_round_limit: u64,
     strict_memory: bool,
+    memory_mb: MemoryMb,
     auto_minimize: bool,
     dashboard: bool,
     #[cfg_attr(not(feature = "dashboard"), allow(unused_variables))] dashboard_port: u16,
@@ -3522,16 +3541,24 @@ fn cmd_campaign(
     min_assertion_exercise: usize,
     frontier_policy: FrontierPolicy,
     random_faults: bool,
+    json: bool,
 ) {
     let (smp_progress_mode, smp_progress_budget) = smp_progress.resolve_or_exit(vcpus.get());
     eprintln!("SMP progress: {smp_progress_mode:?}, budget {smp_progress_budget:?}");
     let scheduling_strategy = scheduling_strategy(&scheduling, smp_progress_budget);
+    let memory_size = memory_mb.bytes();
     let mut vm_config = VmConfig {
+        memory_size,
         num_vcpus: vcpus.get(),
         smp_progress_mode,
         smp_progress_budget,
         scheduling_strategy,
         extra_cmdline,
+        serial_mirror: if json {
+            chaoscontrol_vmm::vm::SerialMirrorTarget::Stderr
+        } else {
+            chaoscontrol_vmm::vm::SerialMirrorTarget::Stdout
+        },
         ..VmConfig::default()
     };
     apply_declared_smp_profile(&mut vm_config);
@@ -3577,6 +3604,34 @@ fn cmd_campaign(
         }
     }
 
+    let kernel_blake3 = match file_digest(Path::new(&kernel)) {
+        Ok(hex) => Blake3Digest::from_hex(&hex),
+        Err(error) => {
+            eprintln!("Error: failed to hash kernel {}: {error}", kernel);
+            std::process::exit(EXIT_ERROR);
+        }
+    };
+    let initrd_blake3 = match initrd.as_deref() {
+        Some(path) => match file_digest(Path::new(path)) {
+            Ok(hex) => Some(Blake3Digest::from_hex(&hex)),
+            Err(error) => {
+                eprintln!("Error: failed to hash initrd {}: {error}", path);
+                std::process::exit(EXIT_ERROR);
+            }
+        },
+        None => None,
+    };
+    let disk_image_blake3 = match disk_image.as_deref() {
+        Some(path) => match file_digest(Path::new(path)) {
+            Ok(hex) => Some(Blake3Digest::from_hex(&hex)),
+            Err(error) => {
+                eprintln!("Error: failed to hash disk image {}: {error}", path);
+                std::process::exit(EXIT_ERROR);
+            }
+        },
+        None => None,
+    };
+
     if workers > 1 {
         eprintln!("Warning: --workers ignored in campaign mode, use --workers-per-seed instead");
     }
@@ -3612,13 +3667,11 @@ fn cmd_campaign(
     };
 
     // Memory check
-    let vm_memory_mb =
-        MemoryMb::try_new(vm_config.memory_size / BYTES_PER_MIB).unwrap_or(MemoryMb::DEFAULT);
-    let estimated_mb = vm_memory_mb
+    let estimated_mb = memory_mb
         .campaign_aggregate_mb(seed_list_len, vms)
         .unwrap_or_else(|| {
             eprintln!(
-                "Error: estimated campaign memory overflows ({seed_list_len} seeds * {vms} VMs * {vm_memory_mb} MiB exceeds usize::MAX)"
+                "Error: estimated campaign memory overflows ({seed_list_len} seeds * {vms} VMs * {memory_mb} MiB exceeds usize::MAX)"
             );
             std::process::exit(EXIT_ERROR);
         });
@@ -3669,6 +3722,7 @@ fn cmd_campaign(
     };
 
     let base_config_for_minimize = base_config.clone();
+    let validated_seeds_for_summary = validated_seeds.clone();
     let campaign_config =
         CampaignConfig::from_validated_seeds(validated_seeds, base_config, output.clone());
 
@@ -3682,8 +3736,29 @@ fn cmd_campaign(
                     std::process::exit(EXIT_ERROR);
                 }
             };
-            println!("{}\n", prepared.formatted);
-            if let Err(error) = persist_campaign_outputs(&output, &prepared) {
+            let floor_failures =
+                min_assertion_exercise_failures(&report.assertion_details, min_assertion_exercise);
+            let campaign_summary =
+                chaoscontrol_explore::run_summary::CampaignSummaryV1::from_campaign(
+                    &report,
+                    &base_config_for_minimize,
+                    &validated_seeds_for_summary,
+                    min_assertion_exercise,
+                    floor_failures,
+                    kernel_blake3,
+                    initrd_blake3,
+                    disk_image_blake3,
+                );
+            let campaign_summary_json = match serde_json::to_string_pretty(&campaign_summary) {
+                Ok(serialized) => serialized,
+                Err(error) => {
+                    eprintln!("Campaign summary serialization failed: {error}");
+                    std::process::exit(EXIT_ERROR);
+                }
+            };
+            if let Err(error) = persist_campaign_outputs(&output, &prepared)
+                .and_then(|()| persist_campaign_summary(&output, &campaign_summary_json))
+            {
                 eprintln!("Error writing campaign evidence: {error}");
                 std::process::exit(EXIT_ERROR);
             }
@@ -3708,19 +3783,22 @@ fn cmd_campaign(
                 }
             }
 
-            let floor_failures =
-                min_assertion_exercise_failures(&report.assertion_details, min_assertion_exercise);
+            if json {
+                println!("{campaign_summary_json}");
+            } else {
+                println!("{}\n", prepared.formatted);
+            }
+
             if floor_failures > 0 {
                 eprintln!(
                     "Assertion exercise floor failed: {} guest/category group(s) below {} exercised assertions",
                     floor_failures, min_assertion_exercise
                 );
-                std::process::exit(3);
             }
 
-            // Exit code: 0 = bugs found, 1 = no bugs
-            if report.bugs.is_empty() {
-                std::process::exit(EXIT_ERROR);
+            let exit_code = campaign_summary.outcome.exit_code();
+            if exit_code != 0 {
+                std::process::exit(exit_code);
             }
         }
         Err(e) => {
@@ -3728,7 +3806,7 @@ fn cmd_campaign(
                 "Campaign failed: {}",
                 chaoscontrol_explore::outcomes::format_error_chain(&e)
             );
-            std::process::exit(2);
+            std::process::exit(EXIT_ERROR);
         }
     }
 }
@@ -3790,6 +3868,11 @@ fn persist_marker_coverage(
 fn persist_run_summary(output: &str, run_summary_json: &str) -> Result<(), String> {
     let path = std::path::Path::new(output).join("run_summary.json");
     write_atomic_replacing(&path, run_summary_json.as_bytes())
+}
+
+fn persist_campaign_summary(output: &str, campaign_summary_json: &str) -> Result<(), String> {
+    let path = std::path::Path::new(output).join("campaign_summary.json");
+    write_atomic_replacing(&path, campaign_summary_json.as_bytes())
 }
 
 fn cmd_pack_initrd(guest_bin: String, output: String, bundle_shared_libs: bool, json: bool) {
@@ -6495,6 +6578,7 @@ mod tests {
     fn memory_mb_rejects_zero_and_overflow_across_subcommands() {
         let subcommands: &[&[&str]] = &[
             &["run", "--kernel", "vmlinux"],
+            &["campaign", "--kernel", "vmlinux", "--output", "/tmp/out"],
             &["minimize", "--kernel", "vmlinux", "--bug", "bug.json"],
             &["reproduce", "--kernel", "vmlinux", "--bug", "bug.json"],
         ];
@@ -6703,5 +6787,44 @@ mod tests {
             }
             _ => panic!("expected campaign"),
         }
+    }
+
+    #[test]
+    fn campaign_cli_parses_memory_mb_and_json_flags() {
+        let base = ["campaign", "--kernel", "vmlinux", "--output", "/tmp/out"];
+
+        match parse(&base).expect("campaign defaults parse").command {
+            Commands::Campaign {
+                memory_mb, json, ..
+            } => {
+                assert_eq!(memory_mb, MemoryMb::DEFAULT);
+                assert_eq!(memory_mb.get(), 256);
+                assert!(!json);
+            }
+            _ => panic!("expected campaign"),
+        }
+
+        let mut explicit = base.to_vec();
+        explicit.extend(["--memory-mb", "128", "--json"]);
+        match parse(&explicit)
+            .expect("campaign --memory-mb 128 --json parses")
+            .command
+        {
+            Commands::Campaign {
+                memory_mb, json, ..
+            } => {
+                assert_eq!(memory_mb.get(), 128);
+                assert_eq!(memory_mb.bytes(), 128 * BYTES_PER_MIB);
+                assert!(json);
+            }
+            _ => panic!("expected campaign"),
+        }
+
+        let mut zero_memory = base.to_vec();
+        zero_memory.extend(["--memory-mb", "0"]);
+        let error = parse(&zero_memory)
+            .err()
+            .expect("campaign --memory-mb 0 must fail");
+        assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
     }
 }

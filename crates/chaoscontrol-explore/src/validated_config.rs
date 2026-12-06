@@ -34,6 +34,9 @@ pub const BLAKE3_PREFIX: &str = "b3:";
 /// Canonical schema identifier for `chaoscontrol.run-summary.v1`.
 pub const RUN_SUMMARY_SCHEMA_V1: &str = "chaoscontrol.run-summary.v1";
 
+/// Canonical schema identifier for `chaoscontrol.campaign-summary.v1`.
+pub const CAMPAIGN_SUMMARY_SCHEMA_V1: &str = "chaoscontrol.campaign-summary.v1";
+
 /// Validation error returned when constructing or parsing a validated config type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigValidationError {
@@ -101,6 +104,8 @@ pub enum ConfigValidationError {
     InvalidBlake3Digest(String),
     /// A run summary schema identifier did not equal [`RUN_SUMMARY_SCHEMA_V1`].
     InvalidRunSummarySchema(String),
+    /// A campaign summary schema identifier did not equal [`CAMPAIGN_SUMMARY_SCHEMA_V1`].
+    InvalidCampaignSummarySchema(String),
 }
 
 impl fmt::Display for ConfigValidationError {
@@ -168,6 +173,10 @@ impl fmt::Display for ConfigValidationError {
             Self::InvalidRunSummarySchema(raw) => write!(
                 formatter,
                 "invalid run summary schema {raw:?} (expected {RUN_SUMMARY_SCHEMA_V1:?})"
+            ),
+            Self::InvalidCampaignSummarySchema(raw) => write!(
+                formatter,
+                "invalid campaign summary schema {raw:?} (expected {CAMPAIGN_SUMMARY_SCHEMA_V1:?})"
             ),
         }
     }
@@ -1717,6 +1726,96 @@ impl<'de> Deserialize<'de> for RunSummarySchemaV1 {
     }
 }
 
+/// Exact schema witness for `"chaoscontrol.campaign-summary.v1"`.
+///
+/// Serializes as `"chaoscontrol.campaign-summary.v1"` and rejects any other
+/// schema string during deserialization. Direct tuple construction and field
+/// access are forbidden because the inner unit field is private:
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::CampaignSummarySchemaV1;
+///
+/// let _ = CampaignSummarySchemaV1(());
+/// ```
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::CampaignSummarySchemaV1;
+///
+/// let schema = CampaignSummarySchemaV1::new();
+/// let _ = schema.0;
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct CampaignSummarySchemaV1(());
+
+impl CampaignSummarySchemaV1 {
+    /// Canonical singleton instance.
+    pub const INSTANCE: Self = Self(());
+
+    /// Construct the validated `chaoscontrol.campaign-summary.v1` schema witness.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(())
+    }
+
+    /// Parse and validate that `raw` equals `"chaoscontrol.campaign-summary.v1"`.
+    pub fn parse(raw: &str) -> Result<Self, ConfigValidationError> {
+        if raw == CAMPAIGN_SUMMARY_SCHEMA_V1 {
+            Ok(Self(()))
+        } else {
+            Err(ConfigValidationError::InvalidCampaignSummarySchema(
+                raw.to_string(),
+            ))
+        }
+    }
+
+    /// Return the exact schema identifier string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        CAMPAIGN_SUMMARY_SCHEMA_V1
+    }
+}
+
+impl AsRef<str> for CampaignSummarySchemaV1 {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for CampaignSummarySchemaV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for CampaignSummarySchemaV1 {
+    type Err = ConfigValidationError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<&str> for CampaignSummarySchemaV1 {
+    type Error = ConfigValidationError;
+
+    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+        Self::parse(raw)
+    }
+}
+
+impl Serialize for CampaignSummarySchemaV1 {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(CAMPAIGN_SUMMARY_SCHEMA_V1)
+    }
+}
+
+impl<'de> Deserialize<'de> for CampaignSummarySchemaV1 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2150,6 +2249,40 @@ mod tests {
             let bad_json = serde_json::to_string(bad).expect("json");
             assert!(
                 serde_json::from_str::<RunSummarySchemaV1>(&bad_json).is_err(),
+                "schema {bad:?} must fail Deserialize"
+            );
+        }
+    }
+
+    #[test]
+    fn campaign_summary_schema_v1_validates_exact_identifier_and_serde() {
+        let schema =
+            CampaignSummarySchemaV1::parse(CAMPAIGN_SUMMARY_SCHEMA_V1).expect("exact schema");
+        assert_eq!(schema, CampaignSummarySchemaV1::INSTANCE);
+        assert_eq!(schema.as_str(), "chaoscontrol.campaign-summary.v1");
+
+        let json = serde_json::to_string(&schema).expect("serialize");
+        assert_eq!(json, "\"chaoscontrol.campaign-summary.v1\"");
+        assert_eq!(
+            serde_json::from_str::<CampaignSummarySchemaV1>(&json).expect("deserialize"),
+            schema
+        );
+
+        for bad in [
+            "",
+            "chaoscontrol.run-summary.v1",
+            "chaoscontrol.campaign-summary.v0",
+            "chaoscontrol.campaign-summary.v2",
+            "chaoscontrol.campaign-summary.v1 ",
+            "CHAOSCONTROL.CAMPAIGN-SUMMARY.V1",
+        ] {
+            assert!(
+                CampaignSummarySchemaV1::parse(bad).is_err(),
+                "schema {bad:?} must fail"
+            );
+            let bad_json = serde_json::to_string(bad).expect("json");
+            assert!(
+                serde_json::from_str::<CampaignSummarySchemaV1>(&bad_json).is_err(),
                 "schema {bad:?} must fail Deserialize"
             );
         }

@@ -12,7 +12,7 @@ use chaoscontrol_protocol::diagnostic::{
     decode_receipt, encode_request, DiagnosticReceipt, DiagnosticReceiptStatus, DiagnosticRequest,
     DIAGNOSTIC_PROTOCOL_VERSION,
 };
-use chaoscontrol_vmm::controller::{SimulationConfig, SimulationController};
+use chaoscontrol_vmm::controller::SimulationConfig;
 use chaoscontrol_vmm::vm::VmConfig;
 use serde::{Deserialize, Serialize};
 
@@ -237,7 +237,7 @@ pub fn run_session(
         dlog_dir: None,
         random_faults: false,
     };
-    let mut controller = SimulationController::new(simulation)
+    let mut controller = crate::new_thread_bound_controller(simulation)
         .map_err(|error| DiagnosticSessionError::Vm(error.to_string()))?;
     controller
         .run_until_setup_complete(config.bootstrap_budget)

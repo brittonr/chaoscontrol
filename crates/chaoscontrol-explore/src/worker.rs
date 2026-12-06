@@ -82,7 +82,10 @@ impl WorkerPool {
                     let bootstrap_budget = config.bootstrap_budget;
                     s.spawn(
                         move || -> Result<SimulationController, chaoscontrol_vmm::vm::VmError> {
-                            let mut ctrl = SimulationController::new(sim_config)?;
+                            // Bind per-thread POSIX timers before bootstrap so
+                            // parallel worker threads never clobber process-wide
+                            // ITIMER_REAL while booting in kvm_vcpu_block.
+                            let mut ctrl = crate::new_thread_bound_controller(sim_config)?;
                             ctrl.set_schedule(FaultSchedule::new())?;
                             ctrl.clear_all_coverage();
                             ctrl.run_until_setup_complete(bootstrap_budget)?;
@@ -291,6 +294,9 @@ struct WorkerRecovery<'a> {
 fn worker_simulation_config(config: &ExplorerConfig) -> SimulationConfig {
     let mut vm_config = config.vm_config.clone();
     vm_config.scheduling_strategy = config.scheduling_strategy;
+    // Match Explorer::simulation_config so worker controllers satisfy the
+    // bootstrap snapshot's ExecutionDescriptor (hide_tsc / DeterministicJiffies).
+    crate::explorer::admit_guest_determinism_policy(&mut vm_config);
 
     SimulationConfig {
         num_vms: config.num_vms,
@@ -303,7 +309,7 @@ fn worker_simulation_config(config: &ExplorerConfig) -> SimulationConfig {
         disk_image_path: config.disk_image_path.clone(),
         base_core: None,
         dlog_dir: None,
-        bootstrap_budget: None,
+        bootstrap_budget: Some(config.bootstrap_budget),
         random_faults: config.random_faults,
     }
 }
@@ -566,5 +572,16 @@ mod tests {
                 random_faults
             );
         }
+    }
+
+    #[test]
+    fn worker_simulation_config_admits_guest_determinism_policy() {
+        let config = ExplorerConfig::default();
+        let sim = worker_simulation_config(&config);
+        assert!(
+            sim.vm_config.cpu.hide_tsc,
+            "worker controllers must set hide_tsc to match bootstrap snapshot ExecutionDescriptor"
+        );
+        assert_eq!(sim.bootstrap_budget, Some(config.bootstrap_budget));
     }
 }

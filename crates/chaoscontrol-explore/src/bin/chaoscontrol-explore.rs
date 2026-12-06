@@ -2232,7 +2232,7 @@ fn run_probe_record(request: ProbeRunRequest<'_>) -> Result<(serde_json::Value, 
         dlog_dir: None,
         random_faults: checkpoint.config.random_faults,
     };
-    let mut controller = match chaoscontrol_vmm::controller::SimulationController::new(config) {
+    let mut controller = match chaoscontrol_explore::new_thread_bound_controller(config) {
         Ok(controller) => controller,
         Err(error) => {
             return Err(error.to_string());
@@ -3652,19 +3652,22 @@ fn cmd_campaign(
 
     // Compute effective workers per seed.
     let seed_list_len = validated_seeds.len();
-    let effective_workers_per_seed = if workers_per_seed == 0 {
-        let cores = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1);
-        let auto = (cores / seed_list_len.saturating_mul(vms.get()).max(1)).max(1);
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let effective_workers_per_seed = chaoscontrol_explore::campaign::resolve_workers_per_seed(
+        workers_per_seed,
+        cores,
+        seed_list_len,
+        vms.get(),
+        branches.get(),
+    );
+    if workers_per_seed == 0 {
         eprintln!(
-            "Auto workers-per-seed: {} ({} cores / ({} seeds × {} VMs))",
-            auto, cores, seed_list_len, vms
+            "Auto workers-per-seed: {} ({} cores / ({} seeds × {} VMs), capped by {} branches)",
+            effective_workers_per_seed, cores, seed_list_len, vms, branches
         );
-        auto
-    } else {
-        workers_per_seed
-    };
+    }
 
     // Memory check
     let estimated_mb = memory_mb
@@ -4892,7 +4895,7 @@ fn cmd_reproduce(
     debug_recording_checkpoint_interval: Option<PositiveU64>,
 ) {
     use chaoscontrol_fault::oracle::Verdict;
-    use chaoscontrol_vmm::controller::{SimulationConfig, SimulationController};
+    use chaoscontrol_vmm::controller::SimulationConfig;
     let (smp_progress_mode, smp_progress_budget) = smp_progress.resolve_or_exit(vcpus.get());
     let scheduling_strategy = scheduling_strategy(&scheduling, smp_progress_budget);
     let memory_size = memory_mb.bytes();
@@ -5082,7 +5085,7 @@ fn cmd_reproduce(
         random_faults: serialized_bug.random_faults,
     };
 
-    let mut controller = match SimulationController::new(sim_config) {
+    let mut controller = match chaoscontrol_explore::new_thread_bound_controller(sim_config) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("Error: failed to create simulation: {}", e);

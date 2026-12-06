@@ -867,16 +867,19 @@ impl Explorer {
         // Create worker pool for parallel execution if configured.
         let effective_workers = match self.config.num_workers {
             0 => {
-                // Auto-detect: cores / VMs, capped at branch_factor
+                // Auto-detect: cores / VMs, capped at branch_factor.max(1)
                 let cores = std::thread::available_parallelism()
                     .map(|n| n.get())
                     .unwrap_or(1);
-                let auto = (cores / self.config.num_vms.max(1))
-                    .max(1)
-                    .min(self.config.branch_factor);
+                let auto = crate::campaign::resolve_auto_workers_per_seed(
+                    cores,
+                    1,
+                    self.config.num_vms,
+                    self.config.branch_factor,
+                );
                 info!(
-                    "Auto-detected {} workers ({} cores, {} VMs)",
-                    auto, cores, self.config.num_vms
+                    "Auto-detected {} workers ({} cores, {} VMs, capped by {} branches)",
+                    auto, cores, self.config.num_vms, self.config.branch_factor
                 );
                 auto
             }
@@ -2003,7 +2006,7 @@ impl Explorer {
         // Explorer runs use the admitted guest determinism boundary: direct
         // TSC-based guest timekeeping makes boot progress host-dependent, so
         // identical runs can reach setup_complete a tick apart.
-        vm_config.cpu.hide_tsc = true;
+        admit_guest_determinism_policy(&mut vm_config);
 
         SimulationConfig {
             num_vms: self.config.num_vms,
@@ -2021,13 +2024,17 @@ impl Explorer {
         }
     }
 
-    /// Ensure we have a controller ready (created once, reused across branches).
+    /// Ensure we have a controller ready and bound to this thread's POSIX timer
+    /// (created once, reused across branches).
     fn ensure_controller(&mut self) -> Result<(), ExploreError> {
-        if self.controller.is_some() {
+        if let Some(controller) = self.controller.as_mut() {
+            controller.init_thread_timers()?;
             return Ok(());
         }
 
-        self.controller = Some(SimulationController::new(self.simulation_config())?);
+        self.controller = Some(crate::new_thread_bound_controller(
+            self.simulation_config(),
+        )?);
         Ok(())
     }
 

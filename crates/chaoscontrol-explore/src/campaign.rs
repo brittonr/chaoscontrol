@@ -480,6 +480,38 @@ fn checked_campaign_memory_mb(
         .and_then(|value| value.checked_mul(vm_memory_mb))
 }
 
+/// Compute the auto worker count per seed from host parallelism, campaign
+/// concurrency (`num_seeds × num_vms`), and per-round `branch_factor`.
+///
+/// Always returns at least `1` and never exceeds `branch_factor.max(1)` so a
+/// small-branch campaign does not boot idle KVM worker pools.
+#[must_use]
+pub fn resolve_auto_workers_per_seed(
+    cores: usize,
+    num_seeds: usize,
+    num_vms: usize,
+    branch_factor: usize,
+) -> usize {
+    let denom = num_seeds.saturating_mul(num_vms).max(1);
+    (cores / denom).max(1).min(branch_factor.max(1))
+}
+
+/// Resolve the effective worker count per seed (`0` selects auto-detection).
+#[must_use]
+pub fn resolve_workers_per_seed(
+    workers_per_seed: usize,
+    cores: usize,
+    num_seeds: usize,
+    num_vms: usize,
+    branch_factor: usize,
+) -> usize {
+    if workers_per_seed == 0 {
+        resolve_auto_workers_per_seed(cores, num_seeds, num_vms, branch_factor)
+    } else {
+        workers_per_seed
+    }
+}
+
 impl CampaignRunner {
     pub fn new(config: CampaignConfig) -> Self {
         Self { config }
@@ -512,7 +544,19 @@ impl CampaignRunner {
     fn seed_explorer_config(&self, seed: u64) -> ExplorerConfig {
         let mut explorer_config = self.config.base_explorer_config.clone();
         explorer_config.seed = seed;
-        // num_workers comes from ExplorerConfig (set by CLI --workers-per-seed).
+        // Resolve auto worker count (0) against total campaign seeds and branch
+        // factor so programmatic callers get the same bounded parallelism as CLI.
+        if explorer_config.num_workers == 0 {
+            let cores = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1);
+            explorer_config.num_workers = resolve_auto_workers_per_seed(
+                cores,
+                self.config.seeds.len(),
+                explorer_config.num_vms,
+                explorer_config.branch_factor,
+            );
+        }
         explorer_config.output_dir = Some(
             seed_output_directory(&self.config.output_dir, seed)
                 .to_string_lossy()
@@ -2397,5 +2441,70 @@ mod tests {
         let mut unknown = serde_json::to_value(&campaign).expect("campaign JSON");
         unknown[FRONTIER_POLICY_KEY] = serde_json::json!("exhaustive");
         assert!(serde_json::from_value::<CampaignReport>(unknown).is_err());
+    }
+
+    #[test]
+    fn auto_workers_per_seed_caps_at_branch_factor() {
+        // 32-core host with 2 seeds × 1 VM would compute 16 workers/seed without
+        // a branch cap; a 2-branch campaign must cap cleanly at 2 workers/seed.
+        assert_eq!(resolve_auto_workers_per_seed(32, 2, 1, 2), 2);
+        // Single-branch campaign never needs more than 1 worker per seed.
+        assert_eq!(resolve_auto_workers_per_seed(32, 2, 1, 1), 1);
+        // Defensive floor: zero branch_factor still produces 1 worker (never 0).
+        assert_eq!(resolve_auto_workers_per_seed(32, 2, 1, 0), 1);
+        // When cores/(seeds*vms) is smaller than branches, core budget governs.
+        assert_eq!(resolve_auto_workers_per_seed(32, 2, 2, 16), 8);
+        // Undersubscribed host floors at 1 worker per seed.
+        assert_eq!(resolve_auto_workers_per_seed(4, 4, 2, 8), 1);
+        // Overflowing seed*vm product still floors cleanly at 1.
+        assert_eq!(resolve_auto_workers_per_seed(32, usize::MAX, 2, 4), 1);
+    }
+
+    #[test]
+    fn resolve_workers_per_seed_honors_explicit_and_caps_auto() {
+        assert_eq!(resolve_workers_per_seed(0, 32, 2, 1, 2), 2);
+        assert_eq!(resolve_workers_per_seed(0, 32, 2, 1, 1), 1);
+        assert_eq!(resolve_workers_per_seed(3, 32, 2, 1, 2), 3);
+        assert_eq!(resolve_workers_per_seed(1, 32, 2, 1, 8), 1);
+    }
+
+    #[test]
+    fn seed_explorer_config_caps_auto_workers_by_branch_factor() {
+        let base = ExplorerConfig {
+            num_vms: 1,
+            branch_factor: 2,
+            num_workers: 0,
+            ..ExplorerConfig::default()
+        };
+
+        let runner = CampaignRunner::new(CampaignConfig {
+            seeds: vec![FIRST_TEST_SEED, SECOND_TEST_SEED],
+            base_explorer_config: base,
+            output_dir: "campaign-out".to_string(),
+        });
+
+        let seed_cfg = runner.seed_explorer_config(FIRST_TEST_SEED);
+        assert!(
+            (1..=2).contains(&seed_cfg.num_workers),
+            "expected auto workers-per-seed in 1..=2, got {}",
+            seed_cfg.num_workers
+        );
+
+        let explicit_base = ExplorerConfig {
+            num_vms: 1,
+            branch_factor: 2,
+            num_workers: 4,
+            ..ExplorerConfig::default()
+        };
+
+        let explicit_runner = CampaignRunner::new(CampaignConfig {
+            seeds: vec![FIRST_TEST_SEED, SECOND_TEST_SEED],
+            base_explorer_config: explicit_base,
+            output_dir: "campaign-out".to_string(),
+        });
+        assert_eq!(
+            explicit_runner.seed_explorer_config(FIRST_TEST_SEED).num_workers,
+            4
+        );
     }
 }

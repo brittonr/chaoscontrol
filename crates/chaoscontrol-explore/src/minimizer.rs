@@ -350,11 +350,14 @@ impl Minimizer {
     }
 
     fn ensure_controller(&mut self) -> Result<(), ExploreError> {
-        if self.controller.is_some() {
+        if let Some(controller) = self.controller.as_mut() {
+            controller.init_thread_timers()?;
             return Ok(());
         }
 
-        self.controller = Some(SimulationController::new(self.simulation_config())?);
+        self.controller = Some(crate::new_thread_bound_controller(
+            self.simulation_config(),
+        )?);
         Ok(())
     }
 
@@ -362,6 +365,7 @@ impl Minimizer {
     fn simulation_config(&self) -> SimulationConfig {
         let mut vm_config = self.config.vm_config.clone();
         vm_config.scheduling_strategy = self.config.scheduling_strategy;
+        crate::explorer::admit_guest_determinism_policy(&mut vm_config);
 
         SimulationConfig {
             num_vms: self.config.num_vms,
@@ -599,5 +603,14 @@ mod tests {
 
         let ratio = result.minimized_faults as f64 / result.original_faults as f64;
         assert!(ratio < 0.2); // 85% reduction
+    }
+
+    #[test]
+    fn minimizer_simulation_config_admits_guest_determinism_policy() {
+        let minimizer = Minimizer::new(test_config(), bug_with_snapshot(None));
+        assert!(
+            minimizer.simulation_config().vm_config.cpu.hide_tsc,
+            "minimizer controllers must set hide_tsc to match explorer snapshot ExecutionDescriptor"
+        );
     }
 }

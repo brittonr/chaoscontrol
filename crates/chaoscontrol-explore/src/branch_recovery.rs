@@ -187,7 +187,7 @@ impl RecoverySnapshot {
         mut config: SimulationConfig,
     ) -> Result<SimulationController, VmError> {
         config.dlog_dir = None;
-        let mut controller = SimulationController::new(config)?;
+        let mut controller = crate::new_thread_bound_controller(config)?;
         let mut full = self.bootstrap.clone();
         for (vm_snapshot, _) in &mut full.vm_snapshots {
             vm_snapshot.memory = SnapshotMemory::Full(vm_snapshot.memory.materialize());

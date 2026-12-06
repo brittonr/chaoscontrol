@@ -125,9 +125,25 @@ pub mod worker;
 
 // Re-export main types for convenience
 pub use campaign::{
-    load_campaign_progress, save_campaign_progress, CampaignConfig, CampaignProgress,
-    CampaignReport, CampaignRunner, SerializableCampaignConfig,
+    load_campaign_progress, resolve_auto_workers_per_seed, resolve_workers_per_seed,
+    save_campaign_progress, CampaignConfig, CampaignProgress, CampaignReport, CampaignRunner,
+    SerializableCampaignConfig,
 };
+
+/// Construct a [`SimulationController`] and immediately bind per-thread POSIX
+/// timers (`SIGEV_THREAD_ID`) on the calling thread.
+///
+/// Multi-threaded callers (parallel campaign seeds and worker pools) must
+/// never fall back to process-wide `setitimer(ITIMER_REAL)`, because sibling
+/// threads overwrite the shared timer and Linux may deliver `SIGALRM` to an
+/// idle coordinator thread instead of a vCPU parked in `kvm_vcpu_block`.
+pub fn new_thread_bound_controller(
+    config: chaoscontrol_vmm::controller::SimulationConfig,
+) -> Result<chaoscontrol_vmm::controller::SimulationController, chaoscontrol_vmm::vm::VmError> {
+    let mut controller = chaoscontrol_vmm::controller::SimulationController::new(config)?;
+    controller.init_thread_timers()?;
+    Ok(controller)
+}
 pub use checkpoint::{
     bind_moment, branch_identity, export_checkpoint_bugs, export_checkpoint_bugs_with_filter,
     inspect_bug, inspect_snapshot, list_bugs_with_filter, list_snapshot_references,

@@ -66,7 +66,8 @@ use chaoscontrol_explore::report::{
 };
 use chaoscontrol_explore::validated_config::{
     parse_scenario_family, Blake3Digest, Blake3Hex, CampaignSeedCount, DiskImagePath, GateMode,
-    MemoryMb, PositiveU64, PositiveUsize, ValidatedSeedSet, WorkloadName,
+    GuestExtraCmdline, MemoryMb, NonEmptyFilePath, PositiveU64, PositiveUsize, ValidatedSeedSet,
+    WorkloadName,
 };
 #[cfg(test)]
 use chaoscontrol_explore::validated_config::BYTES_PER_MIB;
@@ -1257,16 +1258,16 @@ enum Commands {
     RepeatabilityGate {
         /// Kernel path.
         #[arg(long)]
-        kernel: String,
+        kernel: NonEmptyFilePath,
         /// Initrd path.
         #[arg(long)]
-        initrd: String,
+        initrd: NonEmptyFilePath,
         /// Workload name recorded in the receipt.
         #[arg(long)]
         workload: WorkloadName,
         /// Extra guest cmdline, including any `raft_bug=` selector.
         #[arg(long, default_value = "")]
-        extra_cmdline: String,
+        extra_cmdline: GuestExtraCmdline,
         /// Gate seed.
         #[arg(long, default_value_t = 42)]
         seed: u64,
@@ -2739,8 +2740,11 @@ fn cmd_validate_candidate(
             std::process::exit(1);
         }
     };
-    let checkpoint_digest = match file_digest(std::path::Path::new(&checkpoint_path)) {
-        Ok(digest) => format!("b3:{digest}"),
+    let checkpoint_digest = match file_digest(std::path::Path::new(&checkpoint_path))
+        .and_then(|digest| {
+            Blake3Digest::parse(&format!("b3:{digest}")).map_err(|error| error.to_string())
+        }) {
+        Ok(digest) => digest,
         Err(error) => {
             eprintln!("Error: {error}");
             std::process::exit(1);
@@ -2748,9 +2752,18 @@ fn cmd_validate_candidate(
     };
     let mut candidate = Vec::new();
     for (kind, path) in [
-        ("kernel", Some(kernel.clone())),
-        ("initrd", initrd.clone()),
-        ("disk_image", disk_image.clone()),
+        (
+            chaoscontrol_explore::candidate_validation::CandidateArtifactKind::Kernel,
+            Some(kernel.clone()),
+        ),
+        (
+            chaoscontrol_explore::candidate_validation::CandidateArtifactKind::Initrd,
+            initrd.clone(),
+        ),
+        (
+            chaoscontrol_explore::candidate_validation::CandidateArtifactKind::DiskImage,
+            disk_image.clone(),
+        ),
     ] {
         let Some(path) = path else { continue };
         let metadata = match std::fs::metadata(&path) {
@@ -2760,7 +2773,9 @@ fn cmd_validate_candidate(
                 std::process::exit(1);
             }
         };
-        let digest = match file_digest(std::path::Path::new(&path)) {
+        let digest = match file_digest(std::path::Path::new(&path)).and_then(|digest| {
+            Blake3Digest::parse(&format!("b3:{digest}")).map_err(|error| error.to_string())
+        }) {
             Ok(digest) => digest,
             Err(error) => {
                 eprintln!("Error: {path}: {error}");
@@ -2769,8 +2784,8 @@ fn cmd_validate_candidate(
         };
         candidate.push(
             chaoscontrol_explore::candidate_validation::CandidateArtifact {
-                kind: kind.to_string(),
-                digest: format!("b3:{digest}"),
+                kind,
+                digest,
                 size: metadata.len(),
             },
         );
@@ -2843,7 +2858,7 @@ fn cmd_validate_candidate(
     let fresh_checkpoint_digest = if checkpoint_out.exists() {
         file_digest(&checkpoint_out)
             .ok()
-            .map(|digest| format!("b3:{digest}"))
+            .and_then(|digest| Blake3Digest::parse(&format!("b3:{digest}")).ok())
     } else {
         None
     };
@@ -2855,23 +2870,48 @@ fn cmd_validate_candidate(
         bugs_found,
         checkpoint_digest: fresh_checkpoint_digest,
     };
+    let original_artifact = match chaoscontrol_explore::candidate_validation::ArtifactName::try_new(
+        inspection.artifact,
+    ) {
+        Ok(artifact) => artifact,
+        Err(error) => {
+            eprintln!("Error: {error:?}");
+            std::process::exit(1);
+        }
+    };
+    let candidate =
+        match chaoscontrol_explore::candidate_validation::CandidateArtifactList::try_new(candidate)
+        {
+            Ok(list) => list,
+            Err(error) => {
+                eprintln!("Error: {error:?}");
+                std::process::exit(1);
+            }
+        };
+    let profile = match chaoscontrol_explore::candidate_validation::ValidationProfile::try_new(
+        seed,
+        rounds,
+        ticks,
+        vcpus,
+        extra_cmdline.as_deref().unwrap_or(""),
+    ) {
+        Ok(profile) => profile,
+        Err(error) => {
+            eprintln!("Error: {error:?}");
+            std::process::exit(1);
+        }
+    };
     let receipt =
         match chaoscontrol_explore::candidate_validation::CandidateValidationReceipt::build(
             chaoscontrol_explore::candidate_validation::OriginalFailure {
                 checkpoint_digest,
-                artifact: inspection.artifact,
+                artifact: original_artifact,
                 bug_id: inspection.bug.bug_id,
                 dedup_key: inspection.bug.dedup_key,
                 tick: inspection.bug.tick,
             },
             candidate,
-            chaoscontrol_explore::candidate_validation::ValidationProfile {
-                seed,
-                rounds,
-                ticks,
-                vcpus,
-                extra_cmdline: extra_cmdline.clone().unwrap_or_default(),
-            },
+            profile,
             outcome,
         ) {
             Ok(receipt) => receipt,
@@ -5812,9 +5852,18 @@ fn cmd_review_candidate(
             std::process::exit(2);
         }
     };
+    let original_artifact = match chaoscontrol_explore::candidate_validation::ArtifactName::try_new(
+        inspection.artifact.clone(),
+    ) {
+        Ok(artifact) => artifact,
+        Err(error) => {
+            eprintln!("Error: invalid bug artifact name: {error:?}");
+            std::process::exit(2);
+        }
+    };
     let original = chaoscontrol_explore::candidate_validation::OriginalFailure {
-        checkpoint_digest: format!("b3:{}", blake3::hash(checkpoint_bytes.as_bytes()).to_hex()),
-        artifact: inspection.artifact.clone(),
+        checkpoint_digest: Blake3Digest::from_hash(blake3::hash(checkpoint_bytes.as_bytes())),
+        artifact: original_artifact,
         bug_id: inspection.bug.bug_id,
         dedup_key: inspection.bug.dedup_key,
         tick: inspection.bug.tick,
@@ -5833,14 +5882,20 @@ fn cmd_review_candidate(
             std::process::exit(2);
         }
     };
-    let positive_row = match candidate_review::candidate_row("positive", &read(&positive)) {
+    let positive_row = match candidate_review::candidate_row(
+        candidate_review::CandidateRole::Positive,
+        &read(&positive),
+    ) {
         Ok(row) => row,
         Err(error) => {
             eprintln!("Error: {error}");
             std::process::exit(2);
         }
     };
-    let negative_row = match candidate_review::candidate_row("negative", &read(&negative)) {
+    let negative_row = match candidate_review::candidate_row(
+        candidate_review::CandidateRole::Negative,
+        &read(&negative),
+    ) {
         Ok(row) => row,
         Err(error) => {
             eprintln!("Error: {error}");
@@ -6600,6 +6655,8 @@ mod tests {
             ["--disk-image", "   "],
             ["--disk-image", " /tmp/disk.ext4"],
             ["--disk-image", "/tmp/disk.ext4 "],
+            ["--extra-cmdline", "bad\nline"],
+            ["--extra-cmdline", "bad\rline"],
             ["--scenario", ""],
             ["--scenario", "unknown-scenario"],
         ] {
@@ -6608,6 +6665,53 @@ mod tests {
             let error = parse(&args)
                 .err()
                 .unwrap_or_else(|| panic!("invalid optional arg {invalid:?} must fail"));
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+        }
+
+        for bad_required in [
+            [
+                "repeatability-gate",
+                "--kernel",
+                "",
+                "--initrd",
+                "initrd.cpio",
+                "--workload",
+                "none",
+                "--output-root",
+                "/tmp/gate",
+                "--receipt",
+                "/tmp/gate/receipt.json",
+            ],
+            [
+                "repeatability-gate",
+                "--kernel",
+                "vmlinux",
+                "--initrd",
+                "   ",
+                "--workload",
+                "none",
+                "--output-root",
+                "/tmp/gate",
+                "--receipt",
+                "/tmp/gate/receipt.json",
+            ],
+            [
+                "repeatability-gate",
+                "--kernel",
+                "vm\nlinux",
+                "--initrd",
+                "initrd.cpio",
+                "--workload",
+                "none",
+                "--output-root",
+                "/tmp/gate",
+                "--receipt",
+                "/tmp/gate/receipt.json",
+            ],
+        ] {
+            let error = parse(&bad_required)
+                .err()
+                .unwrap_or_else(|| panic!("invalid required path {bad_required:?} must fail"));
             assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
         }
 

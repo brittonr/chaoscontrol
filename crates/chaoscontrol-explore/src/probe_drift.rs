@@ -6,6 +6,21 @@
 
 use serde_json::Value;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArrayFieldKind {
+    Round,
+    Vm,
+}
+
+impl ArrayFieldKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Round => "round",
+            Self::Vm => "vm",
+        }
+    }
+}
+
 // r[impl chaoscontrol.agent_investigation.restore_repeat_drift_detail]
 /// Describe the first difference between two probe records.
 ///
@@ -19,33 +34,51 @@ pub fn first_difference(first: &Value, second: &Value) -> Option<Value> {
         }));
     }
     if let Some(difference) = first_array_difference(
-        "round",
+        ArrayFieldKind::Round,
         first["forward_rounds"].as_array(),
         second["forward_rounds"].as_array(),
     ) {
         return Some(difference);
     }
-    first_array_difference("vm", first["vms"].as_array(), second["vms"].as_array())
+    first_array_difference(
+        ArrayFieldKind::Vm,
+        first["vms"].as_array(),
+        second["vms"].as_array(),
+    )
 }
 
 fn first_array_difference(
-    kind: &str,
+    kind: ArrayFieldKind,
     first: Option<&Vec<Value>>,
     second: Option<&Vec<Value>>,
 ) -> Option<Value> {
     let (first, second) = match (first, second) {
         (Some(first), Some(second)) => (first, second),
-        _ => {
+        (Some(first), None) => {
             return Some(serde_json::json!({
-                "kind": kind,
-                "first_len": first.map(Vec::len),
-                "second_len": second.map(Vec::len),
-            }))
+                "kind": kind.as_str(),
+                "first_len": Some(first.len()),
+                "second_len": Option::<usize>::None,
+            }));
+        }
+        (None, Some(second)) => {
+            return Some(serde_json::json!({
+                "kind": kind.as_str(),
+                "first_len": Option::<usize>::None,
+                "second_len": Some(second.len()),
+            }));
+        }
+        (None, None) => {
+            return Some(serde_json::json!({
+                "kind": kind.as_str(),
+                "first_len": Option::<usize>::None,
+                "second_len": Option::<usize>::None,
+            }));
         }
     };
     if first.len() != second.len() {
         return Some(serde_json::json!({
-            "kind": kind,
+            "kind": kind.as_str(),
             "first_len": first.len(),
             "second_len": second.len(),
         }));
@@ -53,7 +86,7 @@ fn first_array_difference(
     for (index, (left, right)) in first.iter().zip(second).enumerate() {
         if left != right {
             let mut difference = serde_json::json!({
-                "kind": kind,
+                "kind": kind.as_str(),
                 "index": index,
                 "first": left,
                 "second": right,
@@ -136,5 +169,26 @@ mod tests {
         let difference = first_difference(&first, &shorter).unwrap();
         assert_eq!(difference["first_len"], 2);
         assert_eq!(difference["second_len"], 1);
+    }
+
+    #[test]
+    fn missing_arrays_are_reported_exhaustively() {
+        let present = record(serde_json::json!([{"tick": 1}]), serde_json::json!([]), 1);
+        let missing = serde_json::json!({ "current_tick": 1, "vms": [] });
+
+        let left_only = first_difference(&present, &missing).unwrap();
+        assert_eq!(left_only["kind"], "round");
+        assert_eq!(left_only["first_len"], 1);
+        assert!(left_only["second_len"].is_null());
+
+        let right_only = first_difference(&missing, &present).unwrap();
+        assert_eq!(right_only["kind"], "round");
+        assert!(right_only["first_len"].is_null());
+        assert_eq!(right_only["second_len"], 1);
+
+        let both_missing = first_difference(&missing, &missing).unwrap();
+        assert_eq!(both_missing["kind"], "round");
+        assert!(both_missing["first_len"].is_null());
+        assert!(both_missing["second_len"].is_null());
     }
 }

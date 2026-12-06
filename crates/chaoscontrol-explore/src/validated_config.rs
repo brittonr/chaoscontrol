@@ -9,6 +9,7 @@ use crate::explorer::ExplorationMode;
 use chaoscontrol_fault::scenario::ScenarioFamily;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fmt;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Component, Path, PathBuf};
@@ -32,6 +33,9 @@ pub const BLAKE3_HEX_LEN: usize = 64;
 /// Canonical prefix for ChaosControl BLAKE3 artifact digests (`b3:<64 hex>`).
 pub const BLAKE3_PREFIX: &str = "b3:";
 
+/// Canonical long prefix for ChaosControl BLAKE3 review/envelope digests (`blake3:<64 hex>`).
+pub const BLAKE3_LONG_PREFIX: &str = "blake3:";
+
 /// Expected lowercase hexadecimal character length of a SHA-256 digest.
 pub const SHA256_HEX_LEN: usize = 64;
 
@@ -49,6 +53,15 @@ pub const INITRD_PACK_SCHEMA_V1: &str = "chaoscontrol.initrd-pack.v1";
 
 /// Canonical schema identifier for `chaoscontrol.restore-probe-receipt.v1`.
 pub const PROBE_RECEIPT_SCHEMA_V1: &str = "chaoscontrol.restore-probe-receipt.v1";
+
+/// Canonical schema identifier for `chaoscontrol.explorer-repeatability-gate.v1`.
+pub const REPEATABILITY_GATE_SCHEMA_V1: &str = "chaoscontrol.explorer-repeatability-gate.v1";
+
+/// Canonical schema identifier for `chaoscontrol.candidate_validation.v1`.
+pub const CANDIDATE_VALIDATION_SCHEMA_V1: &str = "chaoscontrol.candidate_validation.v1";
+
+/// Canonical schema identifier for `chaoscontrol.candidate_review.v1`.
+pub const CANDIDATE_REVIEW_SCHEMA_V1: &str = "chaoscontrol.candidate_review.v1";
 
 /// Validation error returned when constructing or parsing a validated config type.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +128,8 @@ pub enum ConfigValidationError {
     },
     /// A prefixed BLAKE3 digest did not match `b3:<64 lowercase ASCII hex>`.
     InvalidBlake3Digest(String),
+    /// A long-prefixed BLAKE3 digest did not match `blake3:<64 lowercase ASCII hex>`.
+    InvalidBlake3PrefixedDigest(String),
     /// A prefixed SHA-256 digest did not match `sha256:<64 lowercase ASCII hex>`.
     InvalidSha256Digest(String),
     /// A run summary schema identifier did not equal [`RUN_SUMMARY_SCHEMA_V1`].
@@ -125,12 +140,30 @@ pub enum ConfigValidationError {
     InvalidInitrdPackSchema(String),
     /// A restore probe receipt schema identifier did not equal [`PROBE_RECEIPT_SCHEMA_V1`].
     InvalidProbeReceiptSchema(String),
+    /// A repeatability gate receipt schema identifier did not equal [`REPEATABILITY_GATE_SCHEMA_V1`].
+    InvalidRepeatabilityGateSchema(String),
+    /// A candidate validation receipt schema identifier did not equal [`CANDIDATE_VALIDATION_SCHEMA_V1`].
+    InvalidCandidateValidationSchema(String),
+    /// A candidate review receipt schema identifier did not equal [`CANDIDATE_REVIEW_SCHEMA_V1`].
+    InvalidCandidateReviewSchema(String),
     /// A disk image path was empty or whitespace-only.
     EmptyDiskImagePath,
     /// A disk image path had leading or trailing whitespace.
     DiskImagePathEdgeWhitespace(String),
     /// A disk image path contained an embedded NUL byte.
     DiskImagePathContainsNul,
+    /// A file path was empty or whitespace-only.
+    EmptyFilePath,
+    /// A file path had leading or trailing whitespace.
+    FilePathEdgeWhitespace(String),
+    /// A file path contained a NUL, newline, or other control character.
+    FilePathControlChar,
+    /// A guest extra_cmdline string contained a NUL, newline, or other control character.
+    ExtraCmdlineControlChar,
+    /// A `non_claims` list was empty.
+    EmptyNonClaims,
+    /// A `non_claims` entry was empty, whitespace-only, or contained control characters.
+    InvalidNonClaimEntry(usize),
     /// A helical scenario family string was not one of the built-in families.
     InvalidScenarioFamily(String),
 }
@@ -197,6 +230,10 @@ impl fmt::Display for ConfigValidationError {
                 formatter,
                 "invalid BLAKE3 digest {raw:?} (expected '{BLAKE3_PREFIX}<{BLAKE3_HEX_LEN} lowercase hex>')"
             ),
+            Self::InvalidBlake3PrefixedDigest(raw) => write!(
+                formatter,
+                "invalid BLAKE3 digest {raw:?} (expected '{BLAKE3_LONG_PREFIX}<{BLAKE3_HEX_LEN} lowercase hex>')"
+            ),
             Self::InvalidSha256Digest(raw) => write!(
                 formatter,
                 "invalid SHA-256 digest {raw:?} (expected '{SHA256_PREFIX}<{SHA256_HEX_LEN} lowercase hex>')"
@@ -217,6 +254,18 @@ impl fmt::Display for ConfigValidationError {
                 formatter,
                 "invalid probe receipt schema {raw:?} (expected {PROBE_RECEIPT_SCHEMA_V1:?})"
             ),
+            Self::InvalidRepeatabilityGateSchema(raw) => write!(
+                formatter,
+                "invalid repeatability gate schema {raw:?} (expected {REPEATABILITY_GATE_SCHEMA_V1:?})"
+            ),
+            Self::InvalidCandidateValidationSchema(raw) => write!(
+                formatter,
+                "invalid candidate validation schema {raw:?} (expected {CANDIDATE_VALIDATION_SCHEMA_V1:?})"
+            ),
+            Self::InvalidCandidateReviewSchema(raw) => write!(
+                formatter,
+                "invalid candidate review schema {raw:?} (expected {CANDIDATE_REVIEW_SCHEMA_V1:?})"
+            ),
             Self::EmptyDiskImagePath => {
                 write!(formatter, "disk_image must be non-empty and non-whitespace")
             }
@@ -227,6 +276,29 @@ impl fmt::Display for ConfigValidationError {
             Self::DiskImagePathContainsNul => {
                 write!(formatter, "disk_image must not contain NUL bytes")
             }
+            Self::EmptyFilePath => {
+                write!(formatter, "file path must be non-empty and non-whitespace")
+            }
+            Self::FilePathEdgeWhitespace(raw) => write!(
+                formatter,
+                "file path {raw:?} must not have leading or trailing whitespace"
+            ),
+            Self::FilePathControlChar => {
+                write!(formatter, "file path must not contain control characters")
+            }
+            Self::ExtraCmdlineControlChar => {
+                write!(
+                    formatter,
+                    "extra_cmdline must not contain NUL, newline, or control characters"
+                )
+            }
+            Self::EmptyNonClaims => {
+                write!(formatter, "non_claims must contain at least one entry")
+            }
+            Self::InvalidNonClaimEntry(index) => write!(
+                formatter,
+                "non_claims[{index}] must be non-empty, non-whitespace, and free of control characters"
+            ),
             Self::InvalidScenarioFamily(raw) => write!(
                 formatter,
                 "unknown scenario family {raw:?} (expected one of: network-ring, volatile-write-ring, degraded-io-ring)"
@@ -2301,6 +2373,829 @@ impl<'de> Deserialize<'de> for DiskImagePath {
     }
 }
 
+/// Validated long-prefixed BLAKE3 digest (`blake3:<64 lowercase hex>`).
+///
+/// Used by reviewer and envelope receipts that emit the `blake3:` prefix on the wire.
+/// Direct tuple construction and field access are forbidden because the inner
+/// `String` is private:
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::Blake3PrefixedDigest;
+///
+/// let _ = Blake3PrefixedDigest("b3:0000".to_string());
+/// ```
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::Blake3PrefixedDigest;
+///
+/// let digest = Blake3PrefixedDigest::parse(&format!("blake3:{}", "a".repeat(64))).unwrap();
+/// let _ = &digest.0;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Blake3PrefixedDigest(String);
+
+impl Blake3PrefixedDigest {
+    /// Validate and construct a prefixed `blake3:<64 lowercase hex>` digest.
+    pub fn parse(raw: &str) -> Result<Self, ConfigValidationError> {
+        Self::validate_str(raw)?;
+        Ok(Self(raw.to_string()))
+    }
+
+    /// Validate and construct a prefixed `blake3:<64 lowercase hex>` digest from an owned string.
+    pub fn try_new(raw: impl Into<String>) -> Result<Self, ConfigValidationError> {
+        let value = raw.into();
+        Self::validate_str(&value)?;
+        Ok(Self(value))
+    }
+
+    /// Construct from a validated [`Blake3Hex`].
+    #[must_use]
+    pub fn from_hex(hex: &Blake3Hex) -> Self {
+        Self(format!("{BLAKE3_LONG_PREFIX}{}", hex.as_str()))
+    }
+
+    /// Construct directly from a computed [`blake3::Hash`].
+    #[must_use]
+    pub fn from_hash(hash: blake3::Hash) -> Self {
+        Self(format!("{BLAKE3_LONG_PREFIX}{}", hash.to_hex()))
+    }
+
+    fn validate_str(raw: &str) -> Result<(), ConfigValidationError> {
+        let Some(hex) = raw.strip_prefix(BLAKE3_LONG_PREFIX) else {
+            return Err(ConfigValidationError::InvalidBlake3PrefixedDigest(
+                raw.to_string(),
+            ));
+        };
+        Blake3Hex::validate_str(hex)
+            .map_err(|_| ConfigValidationError::InvalidBlake3PrefixedDigest(raw.to_string()))
+    }
+
+    /// Borrow the canonical `blake3:<64 lowercase hex>` wire string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Borrow the 64-character lowercase hex payload after `blake3:`.
+    #[must_use]
+    pub fn hex_str(&self) -> &str {
+        &self.0[BLAKE3_LONG_PREFIX.len()..]
+    }
+
+    /// Extract the underlying 64-character [`Blake3Hex`].
+    #[must_use]
+    pub fn to_hex(&self) -> Blake3Hex {
+        Blake3Hex(self.hex_str().to_string())
+    }
+
+    /// Consume and return the canonical `blake3:<64 lowercase hex>` `String`.
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl AsRef<str> for Blake3PrefixedDigest {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for Blake3PrefixedDigest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl FromStr for Blake3PrefixedDigest {
+    type Err = ConfigValidationError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<&str> for Blake3PrefixedDigest {
+    type Error = ConfigValidationError;
+
+    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<String> for Blake3PrefixedDigest {
+    type Error = ConfigValidationError;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::try_new(raw)
+    }
+}
+
+impl From<Blake3Hex> for Blake3PrefixedDigest {
+    fn from(hex: Blake3Hex) -> Self {
+        Self::from_hex(&hex)
+    }
+}
+
+impl From<blake3::Hash> for Blake3PrefixedDigest {
+    fn from(hash: blake3::Hash) -> Self {
+        Self::from_hash(hash)
+    }
+}
+
+impl From<Blake3PrefixedDigest> for String {
+    fn from(value: Blake3PrefixedDigest) -> Self {
+        value.into_inner()
+    }
+}
+
+impl PartialEq<&str> for Blake3PrefixedDigest {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl Serialize for Blake3PrefixedDigest {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Blake3PrefixedDigest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::try_new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Exact schema witness for `"chaoscontrol.explorer-repeatability-gate.v1"`.
+///
+/// Serializes as `"chaoscontrol.explorer-repeatability-gate.v1"` and rejects any
+/// other schema string during deserialization. Direct tuple construction and field
+/// access are forbidden because the inner unit field is private:
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::RepeatabilityGateSchemaV1;
+///
+/// let _ = RepeatabilityGateSchemaV1(());
+/// ```
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::RepeatabilityGateSchemaV1;
+///
+/// let schema = RepeatabilityGateSchemaV1::new();
+/// let _ = schema.0;
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct RepeatabilityGateSchemaV1(());
+
+impl RepeatabilityGateSchemaV1 {
+    /// Canonical singleton instance.
+    pub const INSTANCE: Self = Self(());
+
+    /// Construct the validated `chaoscontrol.explorer-repeatability-gate.v1` schema witness.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(())
+    }
+
+    /// Validate that `raw` equals [`REPEATABILITY_GATE_SCHEMA_V1`].
+    pub fn parse(raw: &str) -> Result<Self, ConfigValidationError> {
+        if raw == REPEATABILITY_GATE_SCHEMA_V1 {
+            Ok(Self(()))
+        } else {
+            Err(ConfigValidationError::InvalidRepeatabilityGateSchema(
+                raw.to_string(),
+            ))
+        }
+    }
+
+    /// Borrow the canonical schema string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        REPEATABILITY_GATE_SCHEMA_V1
+    }
+}
+
+impl AsRef<str> for RepeatabilityGateSchemaV1 {
+    fn as_ref(&self) -> &str {
+        REPEATABILITY_GATE_SCHEMA_V1
+    }
+}
+
+impl fmt::Display for RepeatabilityGateSchemaV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(REPEATABILITY_GATE_SCHEMA_V1)
+    }
+}
+
+impl FromStr for RepeatabilityGateSchemaV1 {
+    type Err = ConfigValidationError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<&str> for RepeatabilityGateSchemaV1 {
+    type Error = ConfigValidationError;
+
+    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+        Self::parse(raw)
+    }
+}
+
+impl PartialEq<&str> for RepeatabilityGateSchemaV1 {
+    fn eq(&self, other: &&str) -> bool {
+        REPEATABILITY_GATE_SCHEMA_V1 == *other
+    }
+}
+
+impl Serialize for RepeatabilityGateSchemaV1 {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(REPEATABILITY_GATE_SCHEMA_V1)
+    }
+}
+
+impl<'de> Deserialize<'de> for RepeatabilityGateSchemaV1 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Exact schema witness for `"chaoscontrol.candidate_validation.v1"`.
+///
+/// Serializes as `"chaoscontrol.candidate_validation.v1"` and rejects any
+/// other schema string during deserialization. Direct tuple construction and field
+/// access are forbidden because the inner unit field is private:
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::CandidateValidationSchemaV1;
+///
+/// let _ = CandidateValidationSchemaV1(());
+/// ```
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::CandidateValidationSchemaV1;
+///
+/// let schema = CandidateValidationSchemaV1::new();
+/// let _ = schema.0;
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct CandidateValidationSchemaV1(());
+
+impl CandidateValidationSchemaV1 {
+    /// Canonical singleton instance.
+    pub const INSTANCE: Self = Self(());
+
+    /// Construct the validated `chaoscontrol.candidate_validation.v1` schema witness.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(())
+    }
+
+    /// Validate that `raw` equals [`CANDIDATE_VALIDATION_SCHEMA_V1`].
+    pub fn parse(raw: &str) -> Result<Self, ConfigValidationError> {
+        if raw == CANDIDATE_VALIDATION_SCHEMA_V1 {
+            Ok(Self(()))
+        } else {
+            Err(ConfigValidationError::InvalidCandidateValidationSchema(
+                raw.to_string(),
+            ))
+        }
+    }
+
+    /// Borrow the canonical schema string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        CANDIDATE_VALIDATION_SCHEMA_V1
+    }
+}
+
+impl AsRef<str> for CandidateValidationSchemaV1 {
+    fn as_ref(&self) -> &str {
+        CANDIDATE_VALIDATION_SCHEMA_V1
+    }
+}
+
+impl fmt::Display for CandidateValidationSchemaV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(CANDIDATE_VALIDATION_SCHEMA_V1)
+    }
+}
+
+impl FromStr for CandidateValidationSchemaV1 {
+    type Err = ConfigValidationError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<&str> for CandidateValidationSchemaV1 {
+    type Error = ConfigValidationError;
+
+    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+        Self::parse(raw)
+    }
+}
+
+impl PartialEq<&str> for CandidateValidationSchemaV1 {
+    fn eq(&self, other: &&str) -> bool {
+        CANDIDATE_VALIDATION_SCHEMA_V1 == *other
+    }
+}
+
+impl Serialize for CandidateValidationSchemaV1 {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(CANDIDATE_VALIDATION_SCHEMA_V1)
+    }
+}
+
+impl<'de> Deserialize<'de> for CandidateValidationSchemaV1 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Exact schema witness for `"chaoscontrol.candidate_review.v1"`.
+///
+/// Serializes as `"chaoscontrol.candidate_review.v1"` and rejects any
+/// other schema string during deserialization. Direct tuple construction and field
+/// access are forbidden because the inner unit field is private:
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::CandidateReviewSchemaV1;
+///
+/// let _ = CandidateReviewSchemaV1(());
+/// ```
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::CandidateReviewSchemaV1;
+///
+/// let schema = CandidateReviewSchemaV1::new();
+/// let _ = schema.0;
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct CandidateReviewSchemaV1(());
+
+impl CandidateReviewSchemaV1 {
+    /// Canonical singleton instance.
+    pub const INSTANCE: Self = Self(());
+
+    /// Construct the validated `chaoscontrol.candidate_review.v1` schema witness.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(())
+    }
+
+    /// Validate that `raw` equals [`CANDIDATE_REVIEW_SCHEMA_V1`].
+    pub fn parse(raw: &str) -> Result<Self, ConfigValidationError> {
+        if raw == CANDIDATE_REVIEW_SCHEMA_V1 {
+            Ok(Self(()))
+        } else {
+            Err(ConfigValidationError::InvalidCandidateReviewSchema(
+                raw.to_string(),
+            ))
+        }
+    }
+
+    /// Borrow the canonical schema string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        CANDIDATE_REVIEW_SCHEMA_V1
+    }
+}
+
+impl AsRef<str> for CandidateReviewSchemaV1 {
+    fn as_ref(&self) -> &str {
+        CANDIDATE_REVIEW_SCHEMA_V1
+    }
+}
+
+impl fmt::Display for CandidateReviewSchemaV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(CANDIDATE_REVIEW_SCHEMA_V1)
+    }
+}
+
+impl FromStr for CandidateReviewSchemaV1 {
+    type Err = ConfigValidationError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<&str> for CandidateReviewSchemaV1 {
+    type Error = ConfigValidationError;
+
+    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+        Self::parse(raw)
+    }
+}
+
+impl PartialEq<&str> for CandidateReviewSchemaV1 {
+    fn eq(&self, other: &&str) -> bool {
+        CANDIDATE_REVIEW_SCHEMA_V1 == *other
+    }
+}
+
+impl Serialize for CandidateReviewSchemaV1 {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(CANDIDATE_REVIEW_SCHEMA_V1)
+    }
+}
+
+impl<'de> Deserialize<'de> for CandidateReviewSchemaV1 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Validated non-empty, edge-whitespace-free, control-character-free file or directory path.
+///
+/// Rejects empty strings, whitespace-only strings, leading/trailing whitespace,
+/// NUL bytes, CR/LF newlines, and any other control characters.
+/// Direct tuple construction and field access are forbidden because the inner
+/// `String` is private:
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::NonEmptyFilePath;
+///
+/// let _ = NonEmptyFilePath(String::new());
+/// ```
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::NonEmptyFilePath;
+///
+/// let path = NonEmptyFilePath::parse("/tmp/vmlinux").unwrap();
+/// let _ = &path.0;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NonEmptyFilePath(String);
+
+impl NonEmptyFilePath {
+    /// Validate and construct a [`NonEmptyFilePath`] from a string slice.
+    pub fn parse(raw: &str) -> Result<Self, ConfigValidationError> {
+        Self::validate_str(raw)?;
+        Ok(Self(raw.to_string()))
+    }
+
+    /// Validate and construct a [`NonEmptyFilePath`] from an owned or borrowed string.
+    pub fn try_new(raw: impl Into<String>) -> Result<Self, ConfigValidationError> {
+        let value = raw.into();
+        Self::validate_str(&value)?;
+        Ok(Self(value))
+    }
+
+    /// Validate and construct a [`NonEmptyFilePath`] from a [`Path`].
+    pub fn from_path(path: &Path) -> Result<Self, ConfigValidationError> {
+        Self::try_new(path.display().to_string())
+    }
+
+    fn validate_str(raw: &str) -> Result<(), ConfigValidationError> {
+        if raw.chars().any(char::is_control) {
+            return Err(ConfigValidationError::FilePathControlChar);
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(ConfigValidationError::EmptyFilePath);
+        }
+        if trimmed.len() != raw.len() {
+            return Err(ConfigValidationError::FilePathEdgeWhitespace(
+                raw.to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Borrow the validated file path string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Borrow the validated file path as a [`Path`].
+    #[must_use]
+    pub fn as_path(&self) -> &Path {
+        Path::new(&self.0)
+    }
+
+    /// Consume and return the validated inner `String`.
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl AsRef<str> for NonEmptyFilePath {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<Path> for NonEmptyFilePath {
+    fn as_ref(&self) -> &Path {
+        self.as_path()
+    }
+}
+
+impl AsRef<OsStr> for NonEmptyFilePath {
+    fn as_ref(&self) -> &OsStr {
+        OsStr::new(&self.0)
+    }
+}
+
+impl fmt::Display for NonEmptyFilePath {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl FromStr for NonEmptyFilePath {
+    type Err = ConfigValidationError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<&str> for NonEmptyFilePath {
+    type Error = ConfigValidationError;
+
+    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<String> for NonEmptyFilePath {
+    type Error = ConfigValidationError;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::try_new(raw)
+    }
+}
+
+impl TryFrom<&Path> for NonEmptyFilePath {
+    type Error = ConfigValidationError;
+
+    fn try_from(path: &Path) -> Result<Self, Self::Error> {
+        Self::from_path(path)
+    }
+}
+
+impl From<NonEmptyFilePath> for String {
+    fn from(value: NonEmptyFilePath) -> Self {
+        value.into_inner()
+    }
+}
+
+impl PartialEq<&str> for NonEmptyFilePath {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl Serialize for NonEmptyFilePath {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for NonEmptyFilePath {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::try_new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Validated guest `extra_cmdline` string (allows empty string, rejects NUL/CR/LF/control chars).
+///
+/// Direct tuple construction and field access are forbidden because the inner
+/// `String` is private:
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::GuestExtraCmdline;
+///
+/// let _ = GuestExtraCmdline("bad\ncmd".to_string());
+/// ```
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::GuestExtraCmdline;
+///
+/// let cmd = GuestExtraCmdline::parse("raft_bug=none").unwrap();
+/// let _ = &cmd.0;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct GuestExtraCmdline(String);
+
+impl GuestExtraCmdline {
+    /// Construct an empty [`GuestExtraCmdline`].
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self(String::new())
+    }
+
+    /// Validate and construct a [`GuestExtraCmdline`] from a string slice.
+    pub fn parse(raw: &str) -> Result<Self, ConfigValidationError> {
+        Self::validate_str(raw)?;
+        Ok(Self(raw.to_string()))
+    }
+
+    /// Validate and construct a [`GuestExtraCmdline`] from an owned string.
+    pub fn try_new(raw: impl Into<String>) -> Result<Self, ConfigValidationError> {
+        let value = raw.into();
+        Self::validate_str(&value)?;
+        Ok(Self(value))
+    }
+
+    fn validate_str(raw: &str) -> Result<(), ConfigValidationError> {
+        if raw.chars().any(char::is_control) {
+            return Err(ConfigValidationError::ExtraCmdlineControlChar);
+        }
+        Ok(())
+    }
+
+    /// Borrow the validated command-line string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Return `true` if no extra guest command-line arguments are set.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Consume and return the validated inner `String`.
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl AsRef<str> for GuestExtraCmdline {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<OsStr> for GuestExtraCmdline {
+    fn as_ref(&self) -> &OsStr {
+        OsStr::new(&self.0)
+    }
+}
+
+impl fmt::Display for GuestExtraCmdline {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl FromStr for GuestExtraCmdline {
+    type Err = ConfigValidationError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<&str> for GuestExtraCmdline {
+    type Error = ConfigValidationError;
+
+    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<String> for GuestExtraCmdline {
+    type Error = ConfigValidationError;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::try_new(raw)
+    }
+}
+
+impl From<GuestExtraCmdline> for String {
+    fn from(value: GuestExtraCmdline) -> Self {
+        value.into_inner()
+    }
+}
+
+impl PartialEq<&str> for GuestExtraCmdline {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl Serialize for GuestExtraCmdline {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for GuestExtraCmdline {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::try_new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Validated non-empty list of receipt `non_claims` boundary statements.
+///
+/// Rejects an empty list and rejects any entry that is empty, whitespace-only,
+/// or contains NUL/newline/control characters.
+/// Direct tuple construction and field access are forbidden because the inner
+/// `Vec<String>` is private:
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::NonEmptyNonClaims;
+///
+/// let _ = NonEmptyNonClaims(Vec::new());
+/// ```
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::NonEmptyNonClaims;
+///
+/// let claims = NonEmptyNonClaims::from_static(&["Bounded observation only."]).unwrap();
+/// let _ = &claims.0;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NonEmptyNonClaims(Vec<String>);
+
+impl NonEmptyNonClaims {
+    /// Validate and construct a [`NonEmptyNonClaims`] from an owned vector.
+    pub fn try_new(entries: Vec<String>) -> Result<Self, ConfigValidationError> {
+        if entries.is_empty() {
+            return Err(ConfigValidationError::EmptyNonClaims);
+        }
+        for (index, entry) in entries.iter().enumerate() {
+            if entry.trim().is_empty() || entry.chars().any(char::is_control) {
+                return Err(ConfigValidationError::InvalidNonClaimEntry(index));
+            }
+        }
+        Ok(Self(entries))
+    }
+
+    /// Validate and construct a [`NonEmptyNonClaims`] from string slices.
+    pub fn from_static(entries: &[&str]) -> Result<Self, ConfigValidationError> {
+        Self::try_new(entries.iter().map(|entry| (*entry).to_string()).collect())
+    }
+
+    /// Borrow the validated `non_claims` entries as a slice.
+    #[must_use]
+    pub fn as_slice(&self) -> &[String] {
+        &self.0
+    }
+
+    /// Number of boundary statements (always `>= 1`).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Always returns `false` because [`NonEmptyNonClaims`] is guaranteed non-empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Iterate over the validated `non_claims` entries.
+    pub fn iter(&self) -> std::slice::Iter<'_, String> {
+        self.0.iter()
+    }
+
+    /// Consume and return the validated inner `Vec<String>`.
+    #[must_use]
+    pub fn into_inner(self) -> Vec<String> {
+        self.0
+    }
+}
+
+impl AsRef<[String]> for NonEmptyNonClaims {
+    fn as_ref(&self) -> &[String] {
+        self.as_slice()
+    }
+}
+
+impl Serialize for NonEmptyNonClaims {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for NonEmptyNonClaims {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Vec::<String>::deserialize(deserializer)?;
+        Self::try_new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Parse a built-in helical [`ScenarioFamily`] using [`ScenarioFamily::from_str_loose`].
 pub fn parse_scenario_family(raw: &str) -> Result<ScenarioFamily, ConfigValidationError> {
     ScenarioFamily::from_str_loose(raw)
@@ -2940,6 +3835,188 @@ mod tests {
             assert!(ProbeReceiptSchemaV1::parse(bad).is_err());
             let bad_json = serde_json::to_string(bad).expect("json");
             assert!(serde_json::from_str::<ProbeReceiptSchemaV1>(&bad_json).is_err());
+        }
+    }
+
+    #[test]
+    fn blake3_prefixed_digest_validates_exact_prefix_and_64_lower_hex_and_serde() {
+        let good_hex = "0123456789abcdef".repeat(4);
+        let good = format!("blake3:{good_hex}");
+        let parsed = Blake3PrefixedDigest::parse(&good).expect("valid blake3: digest");
+        assert_eq!(parsed.as_str(), good);
+        assert_eq!(parsed.hex_str(), good_hex);
+        assert_eq!(parsed.to_hex().as_str(), good_hex);
+        let json = serde_json::to_string(&parsed).expect("serialize");
+        assert_eq!(json, format!("\"{good}\""));
+        assert_eq!(
+            serde_json::from_str::<Blake3PrefixedDigest>(&json).expect("deserialize"),
+            parsed
+        );
+
+        let upper = format!("blake3:{}", good_hex.to_ascii_uppercase());
+        let short = format!("blake3:{}", "a".repeat(63));
+        let long = format!("blake3:{}", "a".repeat(65));
+        let non_hex = format!("blake3:{}g", "a".repeat(63));
+        let wrong_prefix = format!("b3:{good_hex}");
+        for bad in [
+            "",
+            good_hex.as_str(),
+            "blake3:",
+            upper.as_str(),
+            short.as_str(),
+            long.as_str(),
+            non_hex.as_str(),
+            wrong_prefix.as_str(),
+        ] {
+            assert!(
+                Blake3PrefixedDigest::parse(bad).is_err(),
+                "blake3: {bad:?} must fail"
+            );
+            let bad_json = serde_json::to_string(bad).expect("json");
+            assert!(
+                serde_json::from_str::<Blake3PrefixedDigest>(&bad_json).is_err(),
+                "blake3: {bad:?} must fail Deserialize"
+            );
+        }
+    }
+
+    #[test]
+    fn repeatability_candidate_validation_and_review_schema_witnesses_validate() {
+        let gate = RepeatabilityGateSchemaV1::parse(REPEATABILITY_GATE_SCHEMA_V1)
+            .expect("exact repeatability gate schema");
+        assert_eq!(gate, RepeatabilityGateSchemaV1::INSTANCE);
+        assert_eq!(gate.as_str(), "chaoscontrol.explorer-repeatability-gate.v1");
+        let gate_json = serde_json::to_string(&gate).expect("serialize");
+        assert_eq!(gate_json, "\"chaoscontrol.explorer-repeatability-gate.v1\"");
+        assert_eq!(
+            serde_json::from_str::<RepeatabilityGateSchemaV1>(&gate_json).expect("deserialize"),
+            gate
+        );
+        for bad in [
+            "",
+            "chaoscontrol.explorer-repeatability-gate.v2",
+            "chaoscontrol.explorer-repeatability-gate.v1 ",
+            "chaoscontrol.run-summary.v1",
+        ] {
+            assert!(RepeatabilityGateSchemaV1::parse(bad).is_err());
+            let bad_json = serde_json::to_string(bad).expect("json");
+            assert!(serde_json::from_str::<RepeatabilityGateSchemaV1>(&bad_json).is_err());
+        }
+
+        let validation = CandidateValidationSchemaV1::parse(CANDIDATE_VALIDATION_SCHEMA_V1)
+            .expect("exact candidate validation schema");
+        assert_eq!(validation, CandidateValidationSchemaV1::INSTANCE);
+        assert_eq!(validation.as_str(), "chaoscontrol.candidate_validation.v1");
+        let validation_json = serde_json::to_string(&validation).expect("serialize");
+        assert_eq!(validation_json, "\"chaoscontrol.candidate_validation.v1\"");
+        assert_eq!(
+            serde_json::from_str::<CandidateValidationSchemaV1>(&validation_json)
+                .expect("deserialize"),
+            validation
+        );
+        for bad in [
+            "",
+            "chaoscontrol.candidate_validation.v2",
+            "chaoscontrol.candidate_validation.v1 ",
+            "chaoscontrol.candidate_review.v1",
+        ] {
+            assert!(CandidateValidationSchemaV1::parse(bad).is_err());
+            let bad_json = serde_json::to_string(bad).expect("json");
+            assert!(serde_json::from_str::<CandidateValidationSchemaV1>(&bad_json).is_err());
+        }
+
+        let review = CandidateReviewSchemaV1::parse(CANDIDATE_REVIEW_SCHEMA_V1)
+            .expect("exact candidate review schema");
+        assert_eq!(review, CandidateReviewSchemaV1::INSTANCE);
+        assert_eq!(review.as_str(), "chaoscontrol.candidate_review.v1");
+        let review_json = serde_json::to_string(&review).expect("serialize");
+        assert_eq!(review_json, "\"chaoscontrol.candidate_review.v1\"");
+        assert_eq!(
+            serde_json::from_str::<CandidateReviewSchemaV1>(&review_json).expect("deserialize"),
+            review
+        );
+        for bad in [
+            "",
+            "chaoscontrol.candidate_review.v2",
+            "chaoscontrol.candidate_review.v1 ",
+            "chaoscontrol.candidate_validation.v1",
+        ] {
+            assert!(CandidateReviewSchemaV1::parse(bad).is_err());
+            let bad_json = serde_json::to_string(bad).expect("json");
+            assert!(serde_json::from_str::<CandidateReviewSchemaV1>(&bad_json).is_err());
+        }
+    }
+
+    #[test]
+    fn non_empty_file_path_extra_cmdline_and_non_claims_validate_and_roundtrip() {
+        for good in ["vmlinux", "/tmp/my dir/initrd.cpio", "./out/first"] {
+            let path = NonEmptyFilePath::parse(good).expect("valid file path");
+            assert_eq!(path.as_str(), good);
+            let json = serde_json::to_string(&path).expect("serialize");
+            assert_eq!(
+                serde_json::from_str::<NonEmptyFilePath>(&json).expect("deserialize"),
+                path
+            );
+        }
+        for bad in [
+            "",
+            "   ",
+            " /tmp/vmlinux",
+            "/tmp/vmlinux ",
+            "/tmp/vm\0linux",
+            "/tmp/vm\nlinux",
+            "/tmp/vm\rlinux",
+            "/tmp/vm\tlinux",
+            "/tmp/vm\x1blinux",
+        ] {
+            assert!(
+                NonEmptyFilePath::parse(bad).is_err(),
+                "file path {bad:?} must fail"
+            );
+            let bad_json = serde_json::to_string(bad).expect("json");
+            assert!(serde_json::from_str::<NonEmptyFilePath>(&bad_json).is_err());
+        }
+
+        for good in ["", "raft_bug=none", "console=ttyS0 raft_bug=fig8"] {
+            let cmd = GuestExtraCmdline::parse(good).expect("valid extra_cmdline");
+            assert_eq!(cmd.as_str(), good);
+            let json = serde_json::to_string(&cmd).expect("serialize");
+            assert_eq!(
+                serde_json::from_str::<GuestExtraCmdline>(&json).expect("deserialize"),
+                cmd
+            );
+        }
+        for bad in ["bad\0arg", "bad\narg", "bad\rarg", "bad\targ", "bad\x1barg"] {
+            assert!(
+                GuestExtraCmdline::parse(bad).is_err(),
+                "extra_cmdline {bad:?} must fail"
+            );
+            let bad_json = serde_json::to_string(bad).expect("json");
+            assert!(serde_json::from_str::<GuestExtraCmdline>(&bad_json).is_err());
+        }
+
+        let claims =
+            NonEmptyNonClaims::from_static(&["Bounded observation only.", "Not a proof."])
+                .expect("valid non_claims");
+        assert_eq!(claims.len(), 2);
+        assert!(!claims.is_empty());
+        let claims_json = serde_json::to_string(&claims).expect("serialize");
+        assert_eq!(
+            serde_json::from_str::<NonEmptyNonClaims>(&claims_json).expect("deserialize"),
+            claims
+        );
+        for bad in [
+            serde_json::json!([]),
+            serde_json::json!([""]),
+            serde_json::json!(["   "]),
+            serde_json::json!(["valid", ""]),
+            serde_json::json!(["valid", "bad\nline"]),
+            serde_json::json!(["bad\0claim"]),
+        ] {
+            assert!(
+                serde_json::from_value::<NonEmptyNonClaims>(bad.clone()).is_err(),
+                "non_claims {bad} must fail Deserialize"
+            );
         }
     }
 }

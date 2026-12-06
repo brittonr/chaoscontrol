@@ -173,6 +173,15 @@ pub use input_tree::{alternatives_to_overrides, select_alternatives, ChoiceAlter
 pub use minimizer::{MinimizeConfig, MinimizeResult, Minimizer};
 pub use mutator::{MutationConfig, ScheduleMutator};
 pub use initrd::{InitrdPackReceipt, InitrdPackSchemaV1, INITRD_PACK_SCHEMA};
+pub use repeatability_gate::{
+    RepeatabilityGateReceipt, RepeatabilityGateSchemaV1, REPEATABILITY_GATE_SCHEMA,
+};
+pub use candidate_review::{
+    CandidateReviewReceipt, CandidateReviewSchemaV1, CANDIDATE_REVIEW_SCHEMA,
+};
+pub use candidate_validation::{
+    CandidateValidationReceipt, CandidateValidationSchemaV1, CANDIDATE_VALIDATION_SCHEMA,
+};
 pub use run_summary::{
     CampaignSummarySchemaV1, CampaignSummaryV1, RunOutcome, RunSummarySchemaV1, RunSummaryV1,
     CAMPAIGN_SUMMARY_SCHEMA, RUN_SUMMARY_SCHEMA,

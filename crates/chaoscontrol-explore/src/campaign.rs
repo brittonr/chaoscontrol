@@ -827,14 +827,24 @@ pub fn generate_seeds(
             | ConfigValidationError::AliasedOutputDirs
             | ConfigValidationError::InvalidBlake3Hex { .. }
             | ConfigValidationError::InvalidBlake3Digest(_)
+            | ConfigValidationError::InvalidBlake3PrefixedDigest(_)
             | ConfigValidationError::InvalidSha256Digest(_)
             | ConfigValidationError::InvalidRunSummarySchema(_)
             | ConfigValidationError::InvalidCampaignSummarySchema(_)
             | ConfigValidationError::InvalidInitrdPackSchema(_)
             | ConfigValidationError::InvalidProbeReceiptSchema(_)
+            | ConfigValidationError::InvalidRepeatabilityGateSchema(_)
+            | ConfigValidationError::InvalidCandidateValidationSchema(_)
+            | ConfigValidationError::InvalidCandidateReviewSchema(_)
             | ConfigValidationError::EmptyDiskImagePath
             | ConfigValidationError::DiskImagePathEdgeWhitespace(_)
             | ConfigValidationError::DiskImagePathContainsNul
+            | ConfigValidationError::EmptyFilePath
+            | ConfigValidationError::FilePathEdgeWhitespace(_)
+            | ConfigValidationError::FilePathControlChar
+            | ConfigValidationError::ExtraCmdlineControlChar
+            | ConfigValidationError::EmptyNonClaims
+            | ConfigValidationError::InvalidNonClaimEntry(_)
             | ConfigValidationError::InvalidScenarioFamily(_) => {
                 "campaign seed configuration is invalid"
             }

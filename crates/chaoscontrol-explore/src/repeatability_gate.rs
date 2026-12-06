@@ -10,8 +10,10 @@ use crate::checkpoint::load_checkpoint;
 use crate::explorer::RoundHistory;
 use crate::repeatability::{compare, RepeatabilityVerdict};
 use crate::validated_config::{
-    DiskImagePath, DistinctOutputPair, GateMode, MemoryMb, PositiveU64, PositiveUsize, WorkloadName,
+    Blake3Digest, DiskImagePath, DistinctOutputPair, GateMode, GuestExtraCmdline, MemoryMb,
+    NonEmptyFilePath, NonEmptyNonClaims, PositiveU64, PositiveUsize, WorkloadName,
 };
+pub use crate::validated_config::{RepeatabilityGateSchemaV1, REPEATABILITY_GATE_SCHEMA_V1};
 use chaoscontrol_fault::scenario::ScenarioFamily;
 use chaoscontrol_vmm::controller::DEFAULT_RANDOM_FAULTS;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -46,7 +48,7 @@ const fn default_random_faults() -> bool {
 }
 
 /// Gate receipt schema identifier.
-pub const REPEATABILITY_GATE_SCHEMA: &str = "chaoscontrol.explorer-repeatability-gate.v1";
+pub const REPEATABILITY_GATE_SCHEMA: &str = REPEATABILITY_GATE_SCHEMA_V1;
 
 /// Non-claims retained on every gate receipt.
 pub const NON_CLAIMS: [&str; 4] = [
@@ -58,21 +60,22 @@ pub const NON_CLAIMS: [&str; 4] = [
 
 /// One bounded exploration configuration.
 ///
-/// Per-field positivity, workload safety, mode closure, disk image path
-/// hygiene, scenario closure, and per-VM memory byte-size bounds are enforced
-/// by the field types themselves at construction and JSON deserialization time;
-/// cross-field invariants (aggregate VM memory overflow and scenario option
-/// pairing) are enforced both during deserialization and in [`validate_config`].
+/// Per-field path hygiene, extra cmdline safety, positivity, workload safety,
+/// mode closure, disk image path hygiene, scenario closure, and per-VM memory
+/// byte-size bounds are enforced by the field types themselves at construction
+/// and JSON deserialization time; cross-field invariants (aggregate VM memory
+/// overflow and scenario option pairing) are enforced both during
+/// deserialization and in [`validate_config`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GateConfig {
     /// Kernel path.
-    pub kernel: String,
+    pub kernel: NonEmptyFilePath,
     /// Initrd path.
-    pub initrd: String,
+    pub initrd: NonEmptyFilePath,
     /// Workload variant name (`none`, `premature_commit`, ...).
     pub workload: WorkloadName,
     /// Extra guest cmdline, including any `raft_bug=` selector.
-    pub extra_cmdline: String,
+    pub extra_cmdline: GuestExtraCmdline,
     /// Gate seed.
     pub seed: u64,
     /// Rounds per run.
@@ -117,10 +120,10 @@ pub struct GateConfig {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawGateConfig {
-    kernel: String,
-    initrd: String,
+    kernel: NonEmptyFilePath,
+    initrd: NonEmptyFilePath,
     workload: WorkloadName,
-    extra_cmdline: String,
+    extra_cmdline: GuestExtraCmdline,
     seed: u64,
     rounds: PositiveU64,
     branches: PositiveUsize,
@@ -177,12 +180,12 @@ impl<'de> Deserialize<'de> for GateConfig {
 }
 
 /// Facts retained for one run of the gate.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GateRunFacts {
     /// Output directory.
-    pub output: String,
-    /// BLAKE3 identity of the checkpoint bytes.
-    pub checkpoint_digest: String,
+    pub output: NonEmptyFilePath,
+    /// BLAKE3 identity of the checkpoint bytes (`b3:<64 lowercase hex>`).
+    pub checkpoint_digest: Blake3Digest,
     /// Rounds present in the checkpoint.
     pub rounds: usize,
     /// Branches recorded across rounds.
@@ -193,11 +196,70 @@ pub struct GateRunFacts {
     pub unavailable_rounds: usize,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGateRunFacts {
+    output: NonEmptyFilePath,
+    checkpoint_digest: Blake3Digest,
+    rounds: usize,
+    branches: usize,
+    operational_rounds: usize,
+    unavailable_rounds: usize,
+}
+
+impl<'de> Deserialize<'de> for GateRunFacts {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawGateRunFacts::deserialize(deserializer)?;
+        if raw.operational_rounds > raw.rounds {
+            return Err(serde::de::Error::custom(format!(
+                "operational_rounds ({}) cannot exceed rounds ({})",
+                raw.operational_rounds, raw.rounds
+            )));
+        }
+        if raw.unavailable_rounds > raw.rounds {
+            return Err(serde::de::Error::custom(format!(
+                "unavailable_rounds ({}) cannot exceed rounds ({})",
+                raw.unavailable_rounds, raw.rounds
+            )));
+        }
+        Ok(Self {
+            output: raw.output,
+            checkpoint_digest: raw.checkpoint_digest,
+            rounds: raw.rounds,
+            branches: raw.branches,
+            operational_rounds: raw.operational_rounds,
+            unavailable_rounds: raw.unavailable_rounds,
+        })
+    }
+}
+
 /// Gate receipt binding both runs and the comparison verdict.
+///
+/// Raw schema strings, unvalidated digests, raw file paths, and empty
+/// `non_claims` vectors are rejected at compile time:
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::repeatability_gate::{
+///     GateConfig, GateRunFacts, RepeatabilityGateReceipt,
+/// };
+/// use chaoscontrol_explore::repeatability::RepeatabilityVerdict;
+///
+/// fn bad(config: GateConfig, first: GateRunFacts, second: GateRunFacts) {
+///     let _ = RepeatabilityGateReceipt {
+///         schema: "forged.schema.v99".to_string(),
+///         config,
+///         first,
+///         second,
+///         verdict: RepeatabilityVerdict::Match,
+///         non_claims: Vec::new(),
+///     };
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RepeatabilityGateReceipt {
-    /// Receipt schema identifier.
-    pub schema: String,
+    /// Receipt schema identifier (`"chaoscontrol.explorer-repeatability-gate.v1"`).
+    pub schema: RepeatabilityGateSchemaV1,
     /// Recorded configuration.
     pub config: GateConfig,
     /// First run facts.
@@ -207,7 +269,7 @@ pub struct RepeatabilityGateReceipt {
     /// Comparison verdict.
     pub verdict: RepeatabilityVerdict,
     /// Explicit boundaries.
-    pub non_claims: Vec<String>,
+    pub non_claims: NonEmptyNonClaims,
 }
 
 /// Gate failure before a receipt can be built.
@@ -233,9 +295,15 @@ impl core::fmt::Display for GateError {
 
 impl std::error::Error for GateError {}
 
-fn run_facts(output: &Path, history: &[RoundHistory], digest: String) -> GateRunFacts {
-    GateRunFacts {
-        output: output.display().to_string(),
+fn run_facts(
+    output: &Path,
+    history: &[RoundHistory],
+    digest: Blake3Digest,
+) -> Result<GateRunFacts, GateError> {
+    let output = NonEmptyFilePath::from_path(output)
+        .map_err(|error| GateError::Receipt(error.to_string()))?;
+    Ok(GateRunFacts {
+        output,
         checkpoint_digest: digest,
         rounds: history.len(),
         branches: history
@@ -253,16 +321,16 @@ fn run_facts(output: &Path, history: &[RoundHistory], digest: String) -> GateRun
             .iter()
             .filter(|round| round.branch_digests.is_empty())
             .count(),
-    }
+    })
 }
 
-fn load(output: &Path) -> Result<(Vec<RoundHistory>, String), GateError> {
+fn load(output: &Path) -> Result<(Vec<RoundHistory>, Blake3Digest), GateError> {
     let checkpoint_path = output.join("checkpoint.json");
     let checkpoint = load_checkpoint(&checkpoint_path)
         .map_err(|error| GateError::Checkpoint(error.to_string()))?;
     let bytes = read_checkpoint(&checkpoint_path)
         .map_err(|error| GateError::Checkpoint(error.to_string()))?;
-    let digest = format!("b3:{}", blake3::hash(bytes.as_bytes()).to_hex());
+    let digest = Blake3Digest::from_hash(blake3::hash(bytes.as_bytes()));
     Ok((checkpoint.round_history.unwrap_or_default(), digest))
 }
 
@@ -410,16 +478,17 @@ pub fn run_gate(
     let (first_history, first_digest) = load(outputs.first())?;
     let (second_history, second_digest) = load(outputs.second())?;
     let verdict = compare(&first_history, &second_history);
+    let first = run_facts(outputs.first(), &first_history, first_digest)?;
+    let second = run_facts(outputs.second(), &second_history, second_digest)?;
+    let non_claims = NonEmptyNonClaims::from_static(&NON_CLAIMS)
+        .map_err(|error| GateError::Receipt(error.to_string()))?;
     Ok(RepeatabilityGateReceipt {
-        schema: REPEATABILITY_GATE_SCHEMA.to_string(),
+        schema: RepeatabilityGateSchemaV1::INSTANCE,
         config: config.clone(),
-        first: run_facts(outputs.first(), &first_history, first_digest),
-        second: run_facts(outputs.second(), &second_history, second_digest),
+        first,
+        second,
         verdict,
-        non_claims: NON_CLAIMS
-            .iter()
-            .map(|claim| (*claim).to_string())
-            .collect(),
+        non_claims,
     })
 }
 
@@ -491,6 +560,11 @@ mod tests {
         }
     }
 
+    fn sample_digest(byte: u8) -> Blake3Digest {
+        Blake3Digest::parse(&format!("b3:{}", format!("{byte:02x}").repeat(32)))
+            .expect("valid sample digest")
+    }
+
     #[test]
     fn run_facts_account_for_rounds_and_exclusions() {
         let history = vec![
@@ -498,7 +572,8 @@ mod tests {
             history(2, &[], 1, 0),
             history(3, &[3], 0, 2),
         ];
-        let facts = run_facts(Path::new("/tmp/out"), &history, "b3:digest".to_string());
+        let facts = run_facts(Path::new("/tmp/out"), &history, sample_digest(0xaa))
+            .expect("valid run facts");
         assert_eq!(facts.rounds, 3);
         assert_eq!(facts.branches, 3);
         assert_eq!(facts.operational_rounds, 2);
@@ -538,10 +613,10 @@ mod tests {
 
     fn sample_config() -> GateConfig {
         GateConfig {
-            kernel: "kernel".into(),
-            initrd: "initrd".into(),
+            kernel: NonEmptyFilePath::parse("kernel").expect("valid kernel"),
+            initrd: NonEmptyFilePath::parse("initrd").expect("valid initrd"),
             workload: WorkloadName::parse("none").expect("valid workload"),
-            extra_cmdline: String::new(),
+            extra_cmdline: GuestExtraCmdline::empty(),
             seed: 42,
             rounds: PositiveU64::ONE,
             branches: PositiveUsize::ONE,
@@ -696,6 +771,15 @@ mod tests {
         );
 
         let invalid_overrides = [
+            ("kernel", serde_json::json!("")),
+            ("kernel", serde_json::json!("   ")),
+            ("kernel", serde_json::json!(" vmlinux")),
+            ("kernel", serde_json::json!("vmlinux\n")),
+            ("kernel", serde_json::json!("vm\0linux")),
+            ("initrd", serde_json::json!("")),
+            ("initrd", serde_json::json!("initrd\r.cpio")),
+            ("extra_cmdline", serde_json::json!("raft_bug=a\nb")),
+            ("extra_cmdline", serde_json::json!("raft_bug=a\0b")),
             ("workload", serde_json::json!("../escape")),
             ("workload", serde_json::json!("")),
             ("vms", serde_json::json!(0)),
@@ -798,7 +882,7 @@ mod tests {
             );
         }
 
-        config.extra_cmdline = "raft_bug=fig8".into();
+        config.extra_cmdline = GuestExtraCmdline::parse("raft_bug=fig8").expect("valid cmdline");
         let with_extra = command(
             Path::new("/usr/bin/chaoscontrol-explore"),
             &config,
@@ -958,8 +1042,9 @@ mod tests {
         let facts = run_facts(
             Path::new("/tmp/out"),
             &[round_a, round_b],
-            "b3:digest".to_string(),
-        );
+            sample_digest(0xbb),
+        )
+        .expect("valid run facts");
         assert_eq!(facts.branches, usize::MAX);
     }
 
@@ -1044,27 +1129,27 @@ mod tests {
     fn receipt_round_trips_refuses_overwrite_and_encodes_match_verdict_shape() {
         let config = sample_config();
         let receipt = RepeatabilityGateReceipt {
-            schema: REPEATABILITY_GATE_SCHEMA.to_string(),
+            schema: RepeatabilityGateSchemaV1::INSTANCE,
             config,
             first: run_facts(
                 Path::new("/tmp/a"),
                 &[history(1, &[1], 0, 0)],
-                "b3:a".into(),
-            ),
+                sample_digest(0xaa),
+            )
+            .expect("first run facts"),
             second: run_facts(
                 Path::new("/tmp/b"),
                 &[history(1, &[1], 0, 0)],
-                "b3:b".into(),
-            ),
+                sample_digest(0xbb),
+            )
+            .expect("second run facts"),
             verdict: RepeatabilityVerdict::Match,
-            non_claims: NON_CLAIMS
-                .iter()
-                .map(|claim| (*claim).to_string())
-                .collect(),
+            non_claims: NonEmptyNonClaims::from_static(&NON_CLAIMS).expect("valid non_claims"),
         };
         // `RepeatabilityVerdict` is internally tagged with `#[serde(tag = "verdict", rename_all = "kebab-case")]`,
         // so `receipt.verdict` serializes as `{"verdict": "match"}`.
         let value = serde_json::to_value(&receipt).expect("serialize receipt to Value");
+        assert_eq!(value["schema"], serde_json::json!(REPEATABILITY_GATE_SCHEMA));
         assert_eq!(value["verdict"], serde_json::json!({ "verdict": "match" }));
         assert_eq!(value["config"]["quantum"], serde_json::json!(100));
         assert_eq!(value["config"]["mode"], serde_json::json!("fault-schedule"));
@@ -1072,6 +1157,7 @@ mod tests {
             value["config"]["random_faults"],
             serde_json::json!(DEFAULT_RANDOM_FAULTS)
         );
+        assert_eq!(value["non_claims"], serde_json::json!(NON_CLAIMS));
 
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("receipt.json");
@@ -1080,5 +1166,42 @@ mod tests {
         let decoded: RepeatabilityGateReceipt =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(decoded, receipt);
+
+        // Forged receipt JSON must be rejected during deserialization.
+        let mut wrong_schema = value.clone();
+        wrong_schema["schema"] = serde_json::json!("chaoscontrol.explorer-repeatability-gate.v2");
+        assert!(serde_json::from_value::<RepeatabilityGateReceipt>(wrong_schema).is_err());
+
+        let mut extra_field = value.clone();
+        extra_field["injected"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<RepeatabilityGateReceipt>(extra_field).is_err());
+
+        let mut empty_claims = value.clone();
+        empty_claims["non_claims"] = serde_json::json!([]);
+        assert!(serde_json::from_value::<RepeatabilityGateReceipt>(empty_claims).is_err());
+
+        let mut blank_claim = value.clone();
+        blank_claim["non_claims"] = serde_json::json!(["   "]);
+        assert!(serde_json::from_value::<RepeatabilityGateReceipt>(blank_claim).is_err());
+
+        let mut bad_digest = value.clone();
+        bad_digest["first"]["checkpoint_digest"] = serde_json::json!("b3:not-hex");
+        assert!(serde_json::from_value::<RepeatabilityGateReceipt>(bad_digest).is_err());
+
+        let mut bad_output = value.clone();
+        bad_output["first"]["output"] = serde_json::json!("/tmp/a\n");
+        assert!(serde_json::from_value::<RepeatabilityGateReceipt>(bad_output).is_err());
+
+        let mut bad_facts_extra = value.clone();
+        bad_facts_extra["second"]["unknown"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<RepeatabilityGateReceipt>(bad_facts_extra).is_err());
+
+        let mut bad_operational = value.clone();
+        bad_operational["first"]["operational_rounds"] = serde_json::json!(2);
+        assert!(serde_json::from_value::<RepeatabilityGateReceipt>(bad_operational).is_err());
+
+        let mut bad_unavailable = value;
+        bad_unavailable["second"]["unavailable_rounds"] = serde_json::json!(2);
+        assert!(serde_json::from_value::<RepeatabilityGateReceipt>(bad_unavailable).is_err());
     }
 }

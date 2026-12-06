@@ -6,11 +6,13 @@
 // r[impl chaoscontrol.architecture_modules.controller]
 // r[impl chaoscontrol.architecture_modules.boundary]
 
+use chaoscontrol_fault::faults::Fault;
 use chaoscontrol_fault::outcomes::{
     validate_pending_fault_effect, FaultApplicationFailureDisposition,
     FaultApplicationFailureReason, FaultAttemptId, FaultOutcomeLedger, FaultPlanEffect,
     FaultTransitionError, FaultVmStatus,
 };
+use chaoscontrol_fault::schedule::ScheduledFault;
 use chaoscontrol_sim_core::CoreVmStatus;
 use serde::{Deserialize, Serialize};
 
@@ -186,6 +188,42 @@ pub(crate) fn next_operation(current: u64) -> u64 {
     current.saturating_add(1)
 }
 
+/// Decide whether the simulation loop should continue stepping after a round
+/// observed `vms_running == 0`.
+///
+/// Stepping continues while any VM is running, has an in-flight restart or
+/// resume transition (`Restarting` / `Resuming`), or is `Crashed` with an
+/// initial snapshot and a future scheduled `ProcessRestart` after
+/// `current_time_ns`. Permanently halted (`Paused`) or dead (`Crashed`) VMs
+/// with no pending recovery still terminate cleanly.
+pub(crate) fn should_continue_after_zero_running(
+    vm_states: &[(VmStatus, bool)],
+    schedule_faults: &[ScheduledFault],
+    current_time_ns: u64,
+) -> bool {
+    if vm_states.iter().any(|(status, _)| {
+        matches!(
+            status,
+            VmStatus::Running | VmStatus::Restarting { .. } | VmStatus::Resuming { .. }
+        )
+    }) {
+        return true;
+    }
+
+    schedule_faults.iter().any(|scheduled| {
+        scheduled.time_ns > current_time_ns
+            && matches!(
+                scheduled.fault,
+                Fault::ProcessRestart { target }
+                    if vm_states
+                        .get(target)
+                        .is_some_and(|&(status, has_initial_snapshot)| {
+                            status == VmStatus::Crashed && has_initial_snapshot
+                        })
+            )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,5 +264,75 @@ mod tests {
     fn operation_numbers_saturate_instead_of_wrapping() {
         assert_eq!(next_operation(0), 1);
         assert_eq!(next_operation(u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn zero_running_continues_while_any_vm_is_restarting_or_resuming() {
+        assert!(should_continue_after_zero_running(
+            &[
+                (VmStatus::Crashed, true),
+                (
+                    VmStatus::Restarting {
+                        restart_at_tick: 12
+                    },
+                    true
+                ),
+            ],
+            &[],
+            1_000_000,
+        ));
+        assert!(should_continue_after_zero_running(
+            &[
+                (VmStatus::Paused, true),
+                (VmStatus::Resuming { resume_at_tick: 8 }, true),
+            ],
+            &[],
+            1_000_000,
+        ));
+    }
+
+    #[test]
+    fn zero_running_continues_for_future_scheduled_process_restart_of_crashed_vm() {
+        let future_restart = [ScheduledFault::new(
+            5_000_000,
+            Fault::ProcessRestart { target: 1 },
+        )];
+        assert!(should_continue_after_zero_running(
+            &[(VmStatus::Crashed, true), (VmStatus::Crashed, true)],
+            &future_restart,
+            2_000_000,
+        ));
+        // Already polled at current_time_ns -> must stop.
+        assert!(!should_continue_after_zero_running(
+            &[(VmStatus::Crashed, true), (VmStatus::Crashed, true)],
+            &future_restart,
+            5_000_000,
+        ));
+        // Missing initial snapshot cannot restart -> must stop.
+        assert!(!should_continue_after_zero_running(
+            &[(VmStatus::Crashed, true), (VmStatus::Crashed, false)],
+            &future_restart,
+            2_000_000,
+        ));
+        // Paused VM is not eligible for ProcessRestart -> must stop.
+        assert!(!should_continue_after_zero_running(
+            &[(VmStatus::Paused, true), (VmStatus::Paused, true)],
+            &future_restart,
+            2_000_000,
+        ));
+    }
+
+    #[test]
+    fn zero_running_stops_when_all_vms_are_permanently_halted_or_crashed() {
+        assert!(!should_continue_after_zero_running(
+            &[(VmStatus::Paused, true), (VmStatus::Paused, true)],
+            &[],
+            1_000_000,
+        ));
+        assert!(!should_continue_after_zero_running(
+            &[(VmStatus::Crashed, true), (VmStatus::Crashed, true)],
+            &[],
+            1_000_000,
+        ));
     }
 }

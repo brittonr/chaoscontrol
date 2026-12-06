@@ -9,8 +9,8 @@ use crate::controller_core::{
     all_setup_complete, checked_usize, checked_usize_u64, core_vm_status,
     device_disappeared_application_error, fault_vm_status, internal_application_error,
     next_operation, non_runnable_application_error, plan_completion,
-    target_state_application_error, u32_targets_to_usize, validate_process_snapshot_effect,
-    CompletionFacts, FaultApplicationError,
+    should_continue_after_zero_running, target_state_application_error, u32_targets_to_usize,
+    validate_process_snapshot_effect, CompletionFacts, FaultApplicationError,
 };
 use crate::scheduler::core::ScheduleTrace;
 use crate::scheduler::ScheduleVariant;
@@ -32,6 +32,7 @@ use chaoscontrol_fault::outcomes::{
 };
 use chaoscontrol_fault::report_merge::{merge_oracle_reports, rejected_merge_report};
 use chaoscontrol_sim_core::fault::{EngineConfig, FaultEngine, FaultSchedule};
+use chaoscontrol_sim_core::kernel::NANOSECONDS_PER_SIMULATION_TICK;
 #[cfg(test)]
 use chaoscontrol_sim_core::network::{
     bandwidth_serialization_ticks, MAX_PENDING_FAULT_OBSERVATIONS,
@@ -772,6 +773,20 @@ impl SimulationController {
         })
     }
 
+    fn has_pending_vm_recovery(&self) -> bool {
+        let vm_states: Vec<(VmStatus, bool)> = self
+            .vms
+            .iter()
+            .map(|slot| (slot.status, slot.initial_snapshot.is_some()))
+            .collect();
+        let current_time_ns = self.tick.saturating_mul(NANOSECONDS_PER_SIMULATION_TICK);
+        should_continue_after_zero_running(
+            &vm_states,
+            self.config.schedule.faults(),
+            current_time_ns,
+        )
+    }
+
     /// Run the simulation for up to `num_ticks` scheduling rounds.
     #[cfg_attr(feature = "profiling", tracing::instrument(skip_all))]
     pub fn run(&mut self, num_ticks: u64) -> Result<SimulationResult, VmError> {
@@ -785,7 +800,7 @@ impl SimulationController {
         while self.tick < stop_at {
             let result = self.step_round()?;
 
-            if result.vms_running == 0 {
+            if result.vms_running == 0 && !self.has_pending_vm_recovery() {
                 info!("All VMs halted at tick {}", self.tick);
                 break;
             }
@@ -858,7 +873,7 @@ impl SimulationController {
                 break;
             }
 
-            if result.vms_running == 0 {
+            if result.vms_running == 0 && !self.has_pending_vm_recovery() {
                 info!("All VMs halted during bootstrap at tick {}", self.tick);
                 break;
             }
@@ -3460,17 +3475,20 @@ impl SimulationController {
     pub fn set_schedule(&mut self, schedule: FaultSchedule) -> Result<(), VmError> {
         self.ensure_controller_healthy()?;
         self.fault_engine
-            .set_schedule(schedule)
+            .set_schedule(schedule.clone())
             .map_err(|error| VmError::Snapshot {
                 message: format!("fault schedule replacement failed: {error}"),
-            })
+            })?;
+        self.config.schedule = schedule;
+        Ok(())
     }
 
     /// Start one exact clean fault run for deterministic replay.
     pub fn start_fault_run_at(&mut self, schedule: FaultSchedule, run_sequence: u64) {
         self.assert_controller_healthy();
         self.fault_engine
-            .rebind_fresh_run_at(schedule, run_sequence);
+            .rebind_fresh_run_at(schedule.clone(), run_sequence);
+        self.config.schedule = schedule;
     }
 
     /// Start one clean bounded counterfactual fault run.
@@ -7482,6 +7500,97 @@ mod tests {
         assert_eq!(second_overflowed, 0);
         assert_eq!(first, second);
         assert_eq!(first[0].effect, FaultObservationEffect::PacketCorrupted);
+    }
+
+    #[test]
+    fn run_does_not_abort_early_while_vms_are_restarting() {
+        let mut controller = adapter_test_controller();
+        controller.network = NetworkFabric::new(1, controller.config.seed);
+        let snap = controller.vms[0].vm.snapshot().unwrap();
+        controller.vms[0].initial_snapshot = Some(snap);
+        controller.vms[0].status = VmStatus::Restarting { restart_at_tick: 5 };
+
+        let result = controller.run(3).unwrap();
+        assert_eq!(result.total_ticks, 3);
+        assert_eq!(controller.tick(), 3);
+        assert_eq!(
+            controller.vms[0].status,
+            VmStatus::Restarting { restart_at_tick: 5 }
+        );
+    }
+
+    #[test]
+    fn run_does_not_abort_early_while_vms_are_resuming() {
+        const PAUSE_TICKS: u64 = 5;
+        let mut controller = adapter_test_controller();
+        controller.network = NetworkFabric::new(1, controller.config.seed);
+        controller
+            .apply_fault(&Fault::ProcessPause {
+                target: 0,
+                duration_ns: PAUSE_TICKS * NANOSECONDS_PER_SIMULATION_TICK,
+            })
+            .unwrap();
+        assert_eq!(
+            controller.vms[0].status,
+            VmStatus::Resuming {
+                resume_at_tick: PAUSE_TICKS
+            }
+        );
+
+        let result = controller.run(3).unwrap();
+        assert_eq!(result.total_ticks, 3);
+        assert_eq!(controller.tick(), 3);
+        assert_eq!(
+            controller.vms[0].status,
+            VmStatus::Resuming {
+                resume_at_tick: PAUSE_TICKS
+            }
+        );
+    }
+
+    #[test]
+    fn run_waits_for_scheduled_process_restart_when_all_vms_crashed() {
+        const RESTART_FIRE_TICK: u64 = 3;
+        let mut controller = adapter_test_controller();
+        controller.network = NetworkFabric::new(1, controller.config.seed);
+        let snap = controller.vms[0].vm.snapshot().unwrap();
+        controller.vms[0].initial_snapshot = Some(snap);
+        controller.vms[0].status = VmStatus::Crashed;
+        controller.fault_engine.force_setup_complete();
+
+        let schedule = chaoscontrol_fault::schedule::FaultScheduleBuilder::new()
+            .at_ns(
+                RESTART_FIRE_TICK * NANOSECONDS_PER_SIMULATION_TICK,
+                Fault::ProcessRestart { target: 0 },
+            )
+            .build();
+        controller.set_schedule(schedule).unwrap();
+
+        let result = controller.run(5).unwrap();
+        assert_eq!(result.total_ticks, 5);
+        assert_eq!(controller.tick(), 5);
+        assert_eq!(
+            controller.vms[0].status,
+            VmStatus::Restarting {
+                restart_at_tick: RESTART_FIRE_TICK
+                    + chaoscontrol_fault::outcomes::PROCESS_RESTART_DELAY_TICKS,
+            }
+        );
+    }
+
+    #[test]
+    fn run_exits_cleanly_when_all_vms_are_permanently_halted_or_crashed() {
+        let mut paused_controller = adapter_test_controller();
+        paused_controller.network = NetworkFabric::new(1, paused_controller.config.seed);
+        paused_controller.vms[0].status = VmStatus::Paused;
+        let paused_result = paused_controller.run(10).unwrap();
+        assert_eq!(paused_result.total_ticks, 1);
+
+        let mut crashed_controller = adapter_test_controller();
+        crashed_controller.network = NetworkFabric::new(1, crashed_controller.config.seed);
+        crashed_controller.vms[0].status = VmStatus::Crashed;
+        let crashed_result = crashed_controller.run(10).unwrap();
+        assert_eq!(crashed_result.total_ticks, 1);
     }
 
     #[path = "fault_snapshot_fixtures.rs"]

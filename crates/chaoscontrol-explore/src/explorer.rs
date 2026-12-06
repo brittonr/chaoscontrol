@@ -26,6 +26,8 @@ use crate::marker_branching::{
 use crate::mutator::{MutationConfig, ScheduleMutator};
 use crate::worker::{BranchWork, WorkerPool};
 use chaoscontrol_fault::oracle::OracleReport;
+use chaoscontrol_fault::outcomes::NANOSECONDS_PER_SIMULATION_TICK;
+use chaoscontrol_fault::scenario::{MaterializedScenario, ScenarioConfig};
 use chaoscontrol_fault::schedule::FaultSchedule;
 use chaoscontrol_protocol::COVERAGE_BITMAP_ADDR;
 use chaoscontrol_vmm::controller::{
@@ -43,6 +45,118 @@ use chaoscontrol_vmm::vm::VmConfig;
 // r[impl chaoscontrol.explorer_repeatability.cause]
 pub fn admit_guest_determinism_policy(vm_config: &mut VmConfig) {
     vm_config.cpu.hide_tsc = true;
+}
+
+/// Compute the effective per-phase duration in virtual nanoseconds for a
+/// helical scenario running inside a branch of `ticks_per_branch` simulation
+/// ticks.
+///
+/// `ScenarioConfig::phase_ticks` is exposed on the CLI as
+/// `--scenario-phase-ticks` (default `1000`), while `scenario::materialize`
+/// interprets the field directly as virtual nanoseconds (`1` simulation tick =
+/// [`NANOSECONDS_PER_SIMULATION_TICK`] = `1_000_000` ns). Values below one
+/// simulation tick are interpreted as simulation ticks, values at or above one
+/// tick are preserved as virtual nanoseconds, and schedules whose total
+/// duration (`2 * turns * phase`) exceeds the branch budget are fitted across
+/// `ticks_per_branch` with a minimum of 2 ticks per phase so half-phase and
+/// phase-end faults land on distinct ticks.
+pub(crate) fn effective_scenario_phase_ns(
+    scenario_cfg: &ScenarioConfig,
+    ticks_per_branch: u64,
+) -> u64 {
+    const MIN_PHASE_TICKS: u64 = 2;
+    const MIN_PHASE_NS: u64 = MIN_PHASE_TICKS * NANOSECONDS_PER_SIMULATION_TICK;
+
+    let total_phases = (scenario_cfg.turns as u64).saturating_mul(2);
+    if total_phases == 0 {
+        return scenario_cfg.phase_ticks;
+    }
+
+    let branch_duration_ns = ticks_per_branch.saturating_mul(NANOSECONDS_PER_SIMULATION_TICK);
+    let fit_phase_ticks = (ticks_per_branch / total_phases).max(MIN_PHASE_TICKS);
+    let fit_phase_ns = fit_phase_ticks.saturating_mul(NANOSECONDS_PER_SIMULATION_TICK);
+
+    let requested_phase_ns = if scenario_cfg.phase_ticks == 0 {
+        fit_phase_ns
+    } else if scenario_cfg.phase_ticks < NANOSECONDS_PER_SIMULATION_TICK {
+        scenario_cfg
+            .phase_ticks
+            .saturating_mul(NANOSECONDS_PER_SIMULATION_TICK)
+    } else {
+        scenario_cfg.phase_ticks
+    };
+
+    if branch_duration_ns > 0
+        && requested_phase_ns.saturating_mul(total_phases) > branch_duration_ns
+    {
+        fit_phase_ns
+    } else {
+        requested_phase_ns.max(MIN_PHASE_NS)
+    }
+}
+
+/// Shift every fault in `schedule` forward by `offset_ns` virtual nanoseconds,
+/// preserving labels and deterministic ordering.
+pub(crate) fn shift_schedule_timestamps(schedule: &FaultSchedule, offset_ns: u64) -> FaultSchedule {
+    let mut shifted = FaultSchedule::new();
+    for entry in schedule.faults() {
+        let mut updated = entry.clone();
+        updated.time_ns = updated.time_ns.saturating_add(offset_ns);
+        shifted.add(updated);
+    }
+    shifted
+}
+
+/// Materialize a helical scenario scaled to `ticks_per_branch` and offset to
+/// start on the first post-bootstrap branch tick
+/// (`(bootstrap_ticks + 1) * NANOSECONDS_PER_SIMULATION_TICK`).
+pub(crate) fn materialize_scenario_for_branch(
+    scenario_cfg: &ScenarioConfig,
+    seed: u64,
+    bootstrap_ticks: u64,
+    ticks_per_branch: u64,
+) -> MaterializedScenario {
+    let effective_phase_ns = effective_scenario_phase_ns(scenario_cfg, ticks_per_branch);
+    let effective_cfg = ScenarioConfig::new(
+        scenario_cfg.family,
+        scenario_cfg.num_vms,
+        effective_phase_ns,
+        scenario_cfg.turns,
+    );
+    let mut materialized = chaoscontrol_fault::scenario::materialize(&effective_cfg, seed);
+    let base_time_ns = bootstrap_ticks
+        .saturating_add(1)
+        .saturating_mul(NANOSECONDS_PER_SIMULATION_TICK);
+
+    materialized.schedule = shift_schedule_timestamps(&materialized.schedule, base_time_ns);
+    for phase in &mut materialized.summary.phases {
+        phase.start_ns = phase.start_ns.saturating_add(base_time_ns);
+        phase.end_ns = phase.end_ns.saturating_add(base_time_ns);
+    }
+    materialized
+}
+
+/// Rebase an inherited helical scenario schedule when every fault in it lies at
+/// or before the first tick of a child branch (`(parent_tick + 1) * tick_ns`),
+/// preventing depth >= 1 branches from firing the entire prior cycle on tick 0.
+pub(crate) fn rebase_elapsed_scenario_schedule(
+    schedule: FaultSchedule,
+    parent_tick: u64,
+) -> FaultSchedule {
+    let next_branch_time_ns = parent_tick
+        .saturating_add(1)
+        .saturating_mul(NANOSECONDS_PER_SIMULATION_TICK);
+    let Some(earliest_ns) = schedule.faults().first().map(|entry| entry.time_ns) else {
+        return schedule;
+    };
+    let Some(latest_ns) = schedule.faults().last().map(|entry| entry.time_ns) else {
+        return schedule;
+    };
+    if latest_ns <= next_branch_time_ns && earliest_ns < next_branch_time_ns {
+        shift_schedule_timestamps(&schedule, next_branch_time_ns - earliest_ns)
+    } else {
+        schedule
+    }
 }
 
 use log::{debug, info, warn};
@@ -720,15 +834,23 @@ impl Explorer {
             from_seed: None,
         });
 
-        // Materialize the helical scenario schedule (if configured).
+        // Materialize the helical scenario schedule (if configured), scaled to
+        // branch ticks and offset past post-bootstrap virtual time so turns
+        // fire across distinct branch ticks instead of collapsing onto tick 0.
         let initial_schedule = if let Some(ref scenario_cfg) = self.config.scenario {
-            let materialized =
-                chaoscontrol_fault::scenario::materialize(scenario_cfg, self.config.seed);
+            let materialized = materialize_scenario_for_branch(
+                scenario_cfg,
+                self.config.seed,
+                initial_result.total_ticks,
+                self.config.ticks_per_branch,
+            );
             info!(
-                "Materialized {} scenario: {} faults, {} phases",
+                "Materialized {} scenario: {} faults, {} phases (bootstrap_tick={}, effective_phase_ns={})",
                 scenario_cfg.family,
                 materialized.schedule.total(),
                 materialized.summary.phases.len(),
+                initial_result.total_ticks,
+                materialized.summary.config.phase_ticks,
             );
             self.scenario_summary = Some(materialized.summary);
             materialized.schedule
@@ -1333,11 +1455,18 @@ impl Explorer {
         authorized: &AuthorizedRound,
     ) -> Result<(RoundReport, RoundObservation), ExploreError> {
         let (snapshot, base_schedule, parent_depth) = match authorized.selected() {
-            Some(entry) => (
-                Some(Arc::new(entry.snapshot.clone())),
-                entry.schedule.clone(),
-                entry.depth,
-            ),
+            Some(entry) => {
+                let schedule = if self.config.scenario.is_some() {
+                    rebase_elapsed_scenario_schedule(entry.schedule.clone(), entry.snapshot.tick)
+                } else {
+                    entry.schedule.clone()
+                };
+                (
+                    Some(Arc::new(entry.snapshot.clone())),
+                    schedule,
+                    entry.depth,
+                )
+            }
             // Legacy only: no frontier entry, use clean slate.
             None => (None, FaultSchedule::new(), 0),
         };
@@ -1570,11 +1699,18 @@ impl Explorer {
         let mut branch_digests = Vec::new();
 
         let (snapshot, base_schedule, parent_depth) = match authorized.selected() {
-            Some(entry) => (
-                Some(Arc::new(entry.snapshot.clone())),
-                entry.schedule.clone(),
-                entry.depth,
-            ),
+            Some(entry) => {
+                let schedule = if self.config.scenario.is_some() {
+                    rebase_elapsed_scenario_schedule(entry.schedule.clone(), entry.snapshot.tick)
+                } else {
+                    entry.schedule.clone()
+                };
+                (
+                    Some(Arc::new(entry.snapshot.clone())),
+                    schedule,
+                    entry.depth,
+                )
+            }
             // Legacy only: no frontier entry, use clean slate.
             None => (None, FaultSchedule::new(), 0),
         };
@@ -5475,5 +5611,146 @@ mod tests {
 
         // Cleanup
         let _ = fs::remove_dir_all(&checkpoint_dir);
+    }
+
+    #[test]
+    fn helical_scenario_is_offset_past_bootstrap_and_spread_across_branch_ticks() {
+        use chaoscontrol_fault::scenario::ScenarioFamily;
+        use std::collections::BTreeSet;
+
+        const BOOTSTRAP_TICKS: u64 = 47;
+        const TICKS_PER_BRANCH: u64 = 200;
+        const BOOTSTRAP_TIME_NS: u64 = BOOTSTRAP_TICKS * NANOSECONDS_PER_SIMULATION_TICK;
+        const FIRST_BRANCH_TIME_NS: u64 = (BOOTSTRAP_TICKS + 1) * NANOSECONDS_PER_SIMULATION_TICK;
+        const LAST_BRANCH_TIME_NS: u64 =
+            (BOOTSTRAP_TICKS + TICKS_PER_BRANCH) * NANOSECONDS_PER_SIMULATION_TICK;
+
+        for family in ScenarioFamily::ALL {
+            let cfg = ScenarioConfig::new(family, 2, 1000, 6);
+            let a = materialize_scenario_for_branch(&cfg, 42, BOOTSTRAP_TICKS, TICKS_PER_BRANCH);
+            let b = materialize_scenario_for_branch(&cfg, 42, BOOTSTRAP_TICKS, TICKS_PER_BRANCH);
+
+            // Deterministic materialization.
+            assert_eq!(a.schedule.faults(), b.schedule.faults());
+            assert_eq!(a.summary.phases.len(), 12);
+            assert!(!a.schedule.faults().is_empty());
+
+            // Every fault is strictly past bootstrap_time_ns and within the branch horizon.
+            for fault in a.schedule.faults() {
+                assert!(
+                    fault.time_ns >= FIRST_BRANCH_TIME_NS,
+                    "{family}: fault {:?} at {}ns must be >= first branch tick {}ns",
+                    fault.label,
+                    fault.time_ns,
+                    FIRST_BRANCH_TIME_NS,
+                );
+                assert!(
+                    fault.time_ns > BOOTSTRAP_TIME_NS,
+                    "{family}: fault {:?} must be strictly past bootstrap time",
+                    fault.label,
+                );
+                assert!(
+                    fault.time_ns <= LAST_BRANCH_TIME_NS,
+                    "{family}: fault {:?} at {}ns must fit within branch end {}ns",
+                    fault.label,
+                    fault.time_ns,
+                    LAST_BRANCH_TIME_NS,
+                );
+            }
+
+            // Faults spread across many distinct simulation ticks instead of piling onto tick 0.
+            let distinct_ticks: BTreeSet<u64> = a
+                .schedule
+                .faults()
+                .iter()
+                .map(|fault| fault.time_ns / NANOSECONDS_PER_SIMULATION_TICK)
+                .collect();
+            assert!(
+                distinct_ticks.len() >= cfg.turns * 2,
+                "{family}: expected at least {} distinct ticks, got {:?}",
+                cfg.turns * 2,
+                distinct_ticks,
+            );
+
+            // Phase summaries are shifted past bootstrap as well.
+            assert_eq!(a.summary.phases[0].start_ns, FIRST_BRANCH_TIME_NS);
+            assert!(a.summary.phases.last().unwrap().end_ns > FIRST_BRANCH_TIME_NS);
+        }
+
+        // Verify network-ring partition, kill, and heal+restart fall on strictly increasing ticks per turn.
+        let net_cfg = ScenarioConfig::new(ScenarioFamily::NetworkRing, 2, 1000, 6);
+        let net = materialize_scenario_for_branch(&net_cfg, 42, BOOTSTRAP_TICKS, TICKS_PER_BRANCH);
+        for turn in 0..6 {
+            let base = turn * 4;
+            let partition_tick =
+                net.schedule.faults()[base].time_ns / NANOSECONDS_PER_SIMULATION_TICK;
+            let kill_tick =
+                net.schedule.faults()[base + 1].time_ns / NANOSECONDS_PER_SIMULATION_TICK;
+            let heal_tick =
+                net.schedule.faults()[base + 2].time_ns / NANOSECONDS_PER_SIMULATION_TICK;
+            let restart_tick =
+                net.schedule.faults()[base + 3].time_ns / NANOSECONDS_PER_SIMULATION_TICK;
+            assert!(
+                partition_tick < kill_tick,
+                "turn {turn}: partition must precede kill"
+            );
+            assert!(kill_tick < heal_tick, "turn {turn}: kill must precede heal");
+            assert_eq!(
+                heal_tick, restart_tick,
+                "turn {turn}: heal and restart share recovery start"
+            );
+        }
+    }
+
+    #[test]
+    fn helical_scenario_respects_explicit_phase_duration_that_fits_branch() {
+        use chaoscontrol_fault::scenario::ScenarioFamily;
+
+        // Explicit tick count (< 1_000_000) that fits inside ticks_per_branch = 200.
+        let tick_cfg = ScenarioConfig::new(ScenarioFamily::NetworkRing, 2, 25, 3);
+        assert_eq!(
+            effective_scenario_phase_ns(&tick_cfg, 200),
+            25 * NANOSECONDS_PER_SIMULATION_TICK
+        );
+
+        // Explicit nanosecond count (>= 1_000_000) that fits inside ticks_per_branch = 200.
+        let ns_cfg = ScenarioConfig::new(
+            ScenarioFamily::NetworkRing,
+            2,
+            20 * NANOSECONDS_PER_SIMULATION_TICK,
+            3,
+        );
+        assert_eq!(
+            effective_scenario_phase_ns(&ns_cfg, 200),
+            20 * NANOSECONDS_PER_SIMULATION_TICK
+        );
+    }
+
+    #[test]
+    fn rebase_elapsed_scenario_schedule_advances_completed_cycle_for_child_branch() {
+        use chaoscontrol_fault::scenario::ScenarioFamily;
+
+        let cfg = ScenarioConfig::new(ScenarioFamily::NetworkRing, 2, 1000, 6);
+        let root = materialize_scenario_for_branch(&cfg, 7, 47, 200);
+
+        // Depth 0 (parent_tick = 47): already aligned to tick 48, no rebase.
+        let unchanged = rebase_elapsed_scenario_schedule(root.schedule.clone(), 47);
+        assert_eq!(unchanged.faults(), root.schedule.faults());
+
+        // Mid-branch checkpoint (parent_tick = 120): future faults remain, no rebase.
+        let mid_branch = rebase_elapsed_scenario_schedule(root.schedule.clone(), 120);
+        assert_eq!(mid_branch.faults(), root.schedule.faults());
+
+        // Depth 1 (parent_tick = 247): all root faults elapsed -> rebased to tick 248.
+        let rebased = rebase_elapsed_scenario_schedule(root.schedule.clone(), 247);
+        assert_eq!(rebased.total(), root.schedule.total());
+        assert_eq!(
+            rebased.faults().first().unwrap().time_ns,
+            248 * NANOSECONDS_PER_SIMULATION_TICK
+        );
+        let root_span =
+            root.schedule.faults().last().unwrap().time_ns - root.schedule.faults()[0].time_ns;
+        let rebased_span = rebased.faults().last().unwrap().time_ns - rebased.faults()[0].time_ns;
+        assert_eq!(rebased_span, root_span);
     }
 }

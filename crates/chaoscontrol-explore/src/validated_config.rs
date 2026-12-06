@@ -7,6 +7,7 @@
 
 use crate::explorer::ExplorationMode;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Component, Path, PathBuf};
@@ -20,6 +21,18 @@ pub const MAX_MEMORY_MB: usize = usize::MAX / BYTES_PER_MIB;
 
 /// Maximum byte length for a [`WorkloadName`].
 pub const MAX_WORKLOAD_LEN: usize = 128;
+
+/// Maximum number of seeds admitted in a single multi-seed campaign.
+pub const MAX_CAMPAIGN_SEEDS: usize = 1024;
+
+/// Expected lowercase hexadecimal character length of a BLAKE3-256 digest.
+pub const BLAKE3_HEX_LEN: usize = 64;
+
+/// Canonical prefix for ChaosControl BLAKE3 artifact digests (`b3:<64 hex>`).
+pub const BLAKE3_PREFIX: &str = "b3:";
+
+/// Canonical schema identifier for `chaoscontrol.run-summary.v1`.
+pub const RUN_SUMMARY_SCHEMA_V1: &str = "chaoscontrol.run-summary.v1";
 
 /// Validation error returned when constructing or parsing a validated config type.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +74,33 @@ pub enum ConfigValidationError {
     },
     /// The two output directories alias the same destination.
     AliasedOutputDirs,
+    /// A campaign seed set was empty.
+    EmptySeedSet,
+    /// A campaign seed count exceeded [`MAX_CAMPAIGN_SEEDS`].
+    TooManyCampaignSeeds {
+        /// Requested seed count.
+        count: usize,
+        /// Maximum supported seed count.
+        max: usize,
+    },
+    /// A campaign seed list contained a duplicate seed value.
+    DuplicateCampaignSeed(u64),
+    /// Generating sequential seeds from `base` overflowed `u64`.
+    CampaignSeedOverflow {
+        /// Starting base seed.
+        base: u64,
+        /// Requested seed count.
+        count: usize,
+    },
+    /// A raw BLAKE3 hex digest was not 64 lowercase ASCII hex characters.
+    InvalidBlake3Hex {
+        /// Observed byte length.
+        len: usize,
+    },
+    /// A prefixed BLAKE3 digest did not match `b3:<64 lowercase ASCII hex>`.
+    InvalidBlake3Digest(String),
+    /// A run summary schema identifier did not equal [`RUN_SUMMARY_SCHEMA_V1`].
+    InvalidRunSummarySchema(String),
 }
 
 impl fmt::Display for ConfigValidationError {
@@ -99,6 +139,36 @@ impl fmt::Display for ConfigValidationError {
                     "first_output and second_output must be distinct directories"
                 )
             }
+            Self::EmptySeedSet => {
+                write!(formatter, "campaign must include at least one seed")
+            }
+            Self::TooManyCampaignSeeds { count, max } => {
+                write!(
+                    formatter,
+                    "campaign seed count ({count}) exceeds maximum of {max}"
+                )
+            }
+            Self::DuplicateCampaignSeed(seed) => {
+                write!(formatter, "campaign seeds must be unique (duplicate {seed})")
+            }
+            Self::CampaignSeedOverflow { base, count } => {
+                write!(
+                    formatter,
+                    "campaign seed sequence overflow (base {base}, count {count})"
+                )
+            }
+            Self::InvalidBlake3Hex { len } => write!(
+                formatter,
+                "invalid BLAKE3 hex digest (expected {BLAKE3_HEX_LEN} lowercase ASCII hex chars, got {len} bytes)"
+            ),
+            Self::InvalidBlake3Digest(raw) => write!(
+                formatter,
+                "invalid BLAKE3 digest {raw:?} (expected '{BLAKE3_PREFIX}<{BLAKE3_HEX_LEN} lowercase hex>')"
+            ),
+            Self::InvalidRunSummarySchema(raw) => write!(
+                formatter,
+                "invalid run summary schema {raw:?} (expected {RUN_SUMMARY_SCHEMA_V1:?})"
+            ),
         }
     }
 }
@@ -949,6 +1019,704 @@ impl<'de> Deserialize<'de> for DistinctOutputPair {
     }
 }
 
+/// Validated multi-seed campaign count (`1..=MAX_CAMPAIGN_SEEDS`).
+///
+/// Direct tuple construction is forbidden because the inner field is private:
+///
+/// ```compile_fail
+/// use std::num::NonZeroUsize;
+/// use chaoscontrol_explore::validated_config::CampaignSeedCount;
+///
+/// let _ = CampaignSeedCount(NonZeroUsize::MAX);
+/// ```
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::CampaignSeedCount;
+///
+/// let count = CampaignSeedCount::try_new(4).unwrap();
+/// let _ = count.0;
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CampaignSeedCount(NonZeroUsize);
+
+impl CampaignSeedCount {
+    /// Maximum supported seed count for a single campaign.
+    pub const MAX: usize = MAX_CAMPAIGN_SEEDS;
+
+    /// Validate and construct a campaign seed count in `1..=MAX_CAMPAIGN_SEEDS`.
+    pub const fn try_new(value: usize) -> Result<Self, ConfigValidationError> {
+        let Some(non_zero) = NonZeroUsize::new(value) else {
+            return Err(ConfigValidationError::ZeroValue("campaign_seeds"));
+        };
+        if value > Self::MAX {
+            return Err(ConfigValidationError::TooManyCampaignSeeds {
+                count: value,
+                max: Self::MAX,
+            });
+        }
+        Ok(Self(non_zero))
+    }
+
+    /// Parse a decimal string into a [`CampaignSeedCount`].
+    pub fn parse(raw: &str) -> Result<Self, ConfigValidationError> {
+        let value =
+            raw.parse::<usize>()
+                .map_err(|error| ConfigValidationError::InvalidInteger {
+                    raw: raw.to_string(),
+                    detail: error.to_string(),
+                })?;
+        Self::try_new(value)
+    }
+
+    /// Return the validated seed count.
+    #[must_use]
+    pub const fn get(self) -> usize {
+        self.0.get()
+    }
+
+    /// Widen to a [`PositiveUsize`].
+    #[must_use]
+    pub const fn as_positive_usize(self) -> PositiveUsize {
+        PositiveUsize::from_non_zero(self.0)
+    }
+}
+
+impl fmt::Display for CampaignSeedCount {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
+}
+
+impl FromStr for CampaignSeedCount {
+    type Err = ConfigValidationError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<usize> for CampaignSeedCount {
+    type Error = ConfigValidationError;
+
+    fn try_from(value: usize) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
+
+impl From<CampaignSeedCount> for PositiveUsize {
+    fn from(value: CampaignSeedCount) -> Self {
+        value.as_positive_usize()
+    }
+}
+
+impl From<CampaignSeedCount> for usize {
+    fn from(value: CampaignSeedCount) -> Self {
+        value.get()
+    }
+}
+
+impl Serialize for CampaignSeedCount {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.get().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for CampaignSeedCount {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = usize::deserialize(deserializer)?;
+        Self::try_new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Validated non-empty, duplicate-free, bounded list of campaign seeds.
+///
+/// Guarantees:
+/// - `1 <= len() <= MAX_CAMPAIGN_SEEDS`
+/// - Every seed in the sequence is unique (preserving caller order).
+///
+/// Direct tuple construction and field access are forbidden because the inner
+/// `Vec<u64>` is private:
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::ValidatedSeedSet;
+///
+/// let _ = ValidatedSeedSet(vec![]);
+/// ```
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::ValidatedSeedSet;
+///
+/// let seeds = ValidatedSeedSet::try_new(vec![1, 2]).unwrap();
+/// let _ = &seeds.0;
+/// ```
+///
+/// Sequential seed generation requires a validated [`PositiveUsize`] count,
+/// preventing zero-seed callers at compile time:
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::ValidatedSeedSet;
+///
+/// let _ = ValidatedSeedSet::from_base_and_count(42, 0usize);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ValidatedSeedSet(Vec<u64>);
+
+impl ValidatedSeedSet {
+    /// Maximum number of seeds allowed in a campaign seed set.
+    pub const MAX_SEEDS: usize = MAX_CAMPAIGN_SEEDS;
+
+    /// Validate an owned vector of campaign seeds.
+    pub fn try_new(seeds: Vec<u64>) -> Result<Self, ConfigValidationError> {
+        Self::validate_slice(&seeds)?;
+        Ok(Self(seeds))
+    }
+
+    /// Validate a borrowed slice of campaign seeds.
+    pub fn from_slice(seeds: &[u64]) -> Result<Self, ConfigValidationError> {
+        Self::validate_slice(seeds)?;
+        Ok(Self(seeds.to_vec()))
+    }
+
+    /// Generate `count` consecutive seeds starting at `base` (`base..base+count`).
+    ///
+    /// Rejects `count > MAX_CAMPAIGN_SEEDS` and `u64` addition overflow.
+    pub fn from_base_and_count(
+        base: u64,
+        count: PositiveUsize,
+    ) -> Result<Self, ConfigValidationError> {
+        let count_usize = count.get();
+        if count_usize > Self::MAX_SEEDS {
+            return Err(ConfigValidationError::TooManyCampaignSeeds {
+                count: count_usize,
+                max: Self::MAX_SEEDS,
+            });
+        }
+        let count_u64 = u64::try_from(count_usize).map_err(|_| {
+            ConfigValidationError::CampaignSeedOverflow {
+                base,
+                count: count_usize,
+            }
+        })?;
+        let mut seeds = Vec::with_capacity(count_usize);
+        for offset in 0..count_u64 {
+            let seed = base.checked_add(offset).ok_or(
+                ConfigValidationError::CampaignSeedOverflow {
+                    base,
+                    count: count_usize,
+                },
+            )?;
+            seeds.push(seed);
+        }
+        Self::try_new(seeds)
+    }
+
+    /// Parse a comma-separated list of `u64` seeds (e.g. `"42,43,44"`).
+    pub fn parse_csv(raw: &str) -> Result<Self, ConfigValidationError> {
+        if raw.is_empty() {
+            return Err(ConfigValidationError::EmptySeedSet);
+        }
+        let mut seeds = Vec::new();
+        for part in raw.split(',') {
+            let value = part.parse::<u64>().map_err(|error| {
+                ConfigValidationError::InvalidInteger {
+                    raw: part.to_string(),
+                    detail: error.to_string(),
+                }
+            })?;
+            seeds.push(value);
+        }
+        Self::try_new(seeds)
+    }
+
+    fn validate_slice(seeds: &[u64]) -> Result<(), ConfigValidationError> {
+        if seeds.is_empty() {
+            return Err(ConfigValidationError::EmptySeedSet);
+        }
+        if seeds.len() > Self::MAX_SEEDS {
+            return Err(ConfigValidationError::TooManyCampaignSeeds {
+                count: seeds.len(),
+                max: Self::MAX_SEEDS,
+            });
+        }
+        let mut seen = BTreeSet::new();
+        for &seed in seeds {
+            if !seen.insert(seed) {
+                return Err(ConfigValidationError::DuplicateCampaignSeed(seed));
+            }
+        }
+        Ok(())
+    }
+
+    /// Borrow the validated seed slice.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u64] {
+        &self.0
+    }
+
+    /// Consume and return the validated `Vec<u64>`.
+    #[must_use]
+    pub fn into_vec(self) -> Vec<u64> {
+        self.0
+    }
+
+    /// Number of seeds in the set (`1..=MAX_CAMPAIGN_SEEDS`).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Always returns `false` because a [`ValidatedSeedSet`] is non-empty by construction.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Number of seeds as a validated [`PositiveUsize`].
+    #[must_use]
+    pub fn count(&self) -> PositiveUsize {
+        match PositiveUsize::new(self.0.len()) {
+            Some(count) => count,
+            None => PositiveUsize::ONE,
+        }
+    }
+
+    /// Return the first seed in the set (guaranteed to exist).
+    #[must_use]
+    pub fn first(&self) -> u64 {
+        self.0[0]
+    }
+
+    /// Iterate over seeds in order.
+    pub fn iter(&self) -> std::slice::Iter<'_, u64> {
+        self.0.iter()
+    }
+}
+
+impl AsRef<[u64]> for ValidatedSeedSet {
+    fn as_ref(&self) -> &[u64] {
+        self.as_slice()
+    }
+}
+
+impl FromStr for ValidatedSeedSet {
+    type Err = ConfigValidationError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse_csv(raw)
+    }
+}
+
+impl TryFrom<Vec<u64>> for ValidatedSeedSet {
+    type Error = ConfigValidationError;
+
+    fn try_from(seeds: Vec<u64>) -> Result<Self, Self::Error> {
+        Self::try_new(seeds)
+    }
+}
+
+impl TryFrom<&[u64]> for ValidatedSeedSet {
+    type Error = ConfigValidationError;
+
+    fn try_from(seeds: &[u64]) -> Result<Self, Self::Error> {
+        Self::from_slice(seeds)
+    }
+}
+
+impl From<ValidatedSeedSet> for Vec<u64> {
+    fn from(seeds: ValidatedSeedSet) -> Self {
+        seeds.into_vec()
+    }
+}
+
+impl Serialize for ValidatedSeedSet {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ValidatedSeedSet {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Vec::<u64>::deserialize(deserializer)?;
+        Self::try_new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Validated 64-character lowercase ASCII hexadecimal BLAKE3 digest.
+///
+/// Direct tuple construction and field access are forbidden because the inner
+/// `String` is private:
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::Blake3Hex;
+///
+/// let _ = Blake3Hex("not-a-digest".to_string());
+/// ```
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::Blake3Hex;
+///
+/// let hex = Blake3Hex::parse(&"a".repeat(64)).unwrap();
+/// let _ = &hex.0;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Blake3Hex(String);
+
+impl Blake3Hex {
+    /// Required length in ASCII bytes (`64`).
+    pub const LEN: usize = BLAKE3_HEX_LEN;
+
+    /// Validate and construct a [`Blake3Hex`] from a string slice.
+    pub fn parse(raw: &str) -> Result<Self, ConfigValidationError> {
+        Self::validate_str(raw)?;
+        Ok(Self(raw.to_string()))
+    }
+
+    /// Validate and construct a [`Blake3Hex`] from an owned or borrowed string.
+    pub fn try_new(raw: impl Into<String>) -> Result<Self, ConfigValidationError> {
+        let value = raw.into();
+        Self::validate_str(&value)?;
+        Ok(Self(value))
+    }
+
+    /// Construct from a computed [`blake3::Hash`].
+    #[must_use]
+    pub fn from_hash(hash: blake3::Hash) -> Self {
+        Self(hash.to_hex().to_string())
+    }
+
+    fn validate_str(raw: &str) -> Result<(), ConfigValidationError> {
+        if raw.len() != Self::LEN
+            || !raw
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(ConfigValidationError::InvalidBlake3Hex { len: raw.len() });
+        }
+        Ok(())
+    }
+
+    /// Borrow the validated 64-character lowercase hex string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consume and return the inner `String`.
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+
+    /// Format as a canonical `b3:<64 hex>` [`Blake3Digest`].
+    #[must_use]
+    pub fn to_prefixed(&self) -> Blake3Digest {
+        Blake3Digest::from_hex(self)
+    }
+}
+
+impl AsRef<str> for Blake3Hex {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for Blake3Hex {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl FromStr for Blake3Hex {
+    type Err = ConfigValidationError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<&str> for Blake3Hex {
+    type Error = ConfigValidationError;
+
+    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<String> for Blake3Hex {
+    type Error = ConfigValidationError;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::try_new(raw)
+    }
+}
+
+impl From<blake3::Hash> for Blake3Hex {
+    fn from(hash: blake3::Hash) -> Self {
+        Self::from_hash(hash)
+    }
+}
+
+impl From<Blake3Hex> for String {
+    fn from(value: Blake3Hex) -> Self {
+        value.into_inner()
+    }
+}
+
+impl Serialize for Blake3Hex {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Blake3Hex {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::try_new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Validated canonical ChaosControl BLAKE3 artifact digest (`b3:<64 lowercase hex>`).
+///
+/// Backed by [`Blake3Hex`] validation so wire digests such as
+/// `RunSummaryV1::kernel_blake3` and `RunSummaryV1::initrd_blake3` preserve
+/// the exact `b3:<64 hex>` format required by downstream consumers while
+/// rejecting malformed, unprefixed, or non-BLAKE3 strings at parse and
+/// deserialization time.
+///
+/// Direct tuple construction and field access are forbidden because the inner
+/// `String` is private:
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::Blake3Digest;
+///
+/// let _ = Blake3Digest("sha256:0000".to_string());
+/// ```
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::Blake3Digest;
+///
+/// let digest = Blake3Digest::parse(&format!("b3:{}", "a".repeat(64))).unwrap();
+/// let _ = &digest.0;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Blake3Digest(String);
+
+impl Blake3Digest {
+    /// Validate and construct a prefixed `b3:<64 lowercase hex>` digest.
+    pub fn parse(raw: &str) -> Result<Self, ConfigValidationError> {
+        Self::validate_str(raw)?;
+        Ok(Self(raw.to_string()))
+    }
+
+    /// Validate and construct a prefixed `b3:<64 lowercase hex>` digest from an owned string.
+    pub fn try_new(raw: impl Into<String>) -> Result<Self, ConfigValidationError> {
+        let value = raw.into();
+        Self::validate_str(&value)?;
+        Ok(Self(value))
+    }
+
+    /// Construct from a validated [`Blake3Hex`].
+    #[must_use]
+    pub fn from_hex(hex: &Blake3Hex) -> Self {
+        Self(format!("{BLAKE3_PREFIX}{}", hex.as_str()))
+    }
+
+    /// Construct directly from a computed [`blake3::Hash`].
+    #[must_use]
+    pub fn from_hash(hash: blake3::Hash) -> Self {
+        Self(format!("{BLAKE3_PREFIX}{}", hash.to_hex()))
+    }
+
+    fn validate_str(raw: &str) -> Result<(), ConfigValidationError> {
+        let Some(hex) = raw.strip_prefix(BLAKE3_PREFIX) else {
+            return Err(ConfigValidationError::InvalidBlake3Digest(raw.to_string()));
+        };
+        Blake3Hex::validate_str(hex)
+            .map_err(|_| ConfigValidationError::InvalidBlake3Digest(raw.to_string()))
+    }
+
+    /// Borrow the canonical `b3:<64 lowercase hex>` wire string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Borrow the 64-character lowercase hex payload after `b3:`.
+    #[must_use]
+    pub fn hex_str(&self) -> &str {
+        &self.0[BLAKE3_PREFIX.len()..]
+    }
+
+    /// Extract the underlying 64-character [`Blake3Hex`].
+    #[must_use]
+    pub fn to_hex(&self) -> Blake3Hex {
+        Blake3Hex(self.hex_str().to_string())
+    }
+
+    /// Consume and return the canonical `b3:<64 lowercase hex>` `String`.
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl AsRef<str> for Blake3Digest {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for Blake3Digest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl FromStr for Blake3Digest {
+    type Err = ConfigValidationError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<&str> for Blake3Digest {
+    type Error = ConfigValidationError;
+
+    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<String> for Blake3Digest {
+    type Error = ConfigValidationError;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::try_new(raw)
+    }
+}
+
+impl From<Blake3Hex> for Blake3Digest {
+    fn from(hex: Blake3Hex) -> Self {
+        Self::from_hex(&hex)
+    }
+}
+
+impl From<blake3::Hash> for Blake3Digest {
+    fn from(hash: blake3::Hash) -> Self {
+        Self::from_hash(hash)
+    }
+}
+
+impl From<Blake3Digest> for String {
+    fn from(value: Blake3Digest) -> Self {
+        value.into_inner()
+    }
+}
+
+impl Serialize for Blake3Digest {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Blake3Digest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::try_new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Exact schema witness for `"chaoscontrol.run-summary.v1"`.
+///
+/// Serializes as `"chaoscontrol.run-summary.v1"` and rejects any other schema
+/// string during deserialization. Direct tuple construction and field access
+/// are forbidden because the inner unit field is private:
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::RunSummarySchemaV1;
+///
+/// let _ = RunSummarySchemaV1(());
+/// ```
+///
+/// ```compile_fail
+/// use chaoscontrol_explore::validated_config::RunSummarySchemaV1;
+///
+/// let schema = RunSummarySchemaV1::new();
+/// let _ = schema.0;
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct RunSummarySchemaV1(());
+
+impl RunSummarySchemaV1 {
+    /// Canonical singleton instance.
+    pub const INSTANCE: Self = Self(());
+
+    /// Construct the validated `chaoscontrol.run-summary.v1` schema witness.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(())
+    }
+
+    /// Parse and validate that `raw` equals `"chaoscontrol.run-summary.v1"`.
+    pub fn parse(raw: &str) -> Result<Self, ConfigValidationError> {
+        if raw == RUN_SUMMARY_SCHEMA_V1 {
+            Ok(Self(()))
+        } else {
+            Err(ConfigValidationError::InvalidRunSummarySchema(
+                raw.to_string(),
+            ))
+        }
+    }
+
+    /// Return the exact schema identifier string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        RUN_SUMMARY_SCHEMA_V1
+    }
+}
+
+impl AsRef<str> for RunSummarySchemaV1 {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for RunSummarySchemaV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RunSummarySchemaV1 {
+    type Err = ConfigValidationError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
+    }
+}
+
+impl TryFrom<&str> for RunSummarySchemaV1 {
+    type Error = ConfigValidationError;
+
+    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+        Self::parse(raw)
+    }
+}
+
+impl Serialize for RunSummarySchemaV1 {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(RUN_SUMMARY_SCHEMA_V1)
+    }
+}
+
+impl<'de> Deserialize<'de> for RunSummarySchemaV1 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1160,5 +1928,230 @@ mod tests {
         })
         .to_string();
         assert!(serde_json::from_str::<DistinctOutputPair>(&traversal_json).is_err());
+    }
+
+    #[test]
+    fn campaign_seed_count_enforces_positive_and_upper_bound_and_serde() {
+        assert!(CampaignSeedCount::try_new(0).is_err());
+        assert!(CampaignSeedCount::parse("0").is_err());
+        assert!(CampaignSeedCount::try_new(MAX_CAMPAIGN_SEEDS + 1).is_err());
+        assert!(CampaignSeedCount::parse(&(MAX_CAMPAIGN_SEEDS + 1).to_string()).is_err());
+        assert!(serde_json::from_str::<CampaignSeedCount>("0").is_err());
+        assert!(
+            serde_json::from_str::<CampaignSeedCount>(&(MAX_CAMPAIGN_SEEDS + 1).to_string())
+                .is_err()
+        );
+
+        let one = CampaignSeedCount::try_new(1).expect("1 is valid");
+        assert_eq!(one.get(), 1);
+        assert_eq!(one.as_positive_usize().get(), 1);
+
+        let max = CampaignSeedCount::parse(&MAX_CAMPAIGN_SEEDS.to_string()).expect("max is valid");
+        assert_eq!(max.get(), MAX_CAMPAIGN_SEEDS);
+        let json = serde_json::to_string(&max).expect("serialize");
+        assert_eq!(json, MAX_CAMPAIGN_SEEDS.to_string());
+        assert_eq!(
+            serde_json::from_str::<CampaignSeedCount>(&json).expect("deserialize"),
+            max
+        );
+    }
+
+    #[test]
+    fn validated_seed_set_rejects_empty_duplicates_overflow_and_excess_and_validates_serde() {
+        assert_eq!(
+            ValidatedSeedSet::try_new(Vec::new()),
+            Err(ConfigValidationError::EmptySeedSet)
+        );
+        assert_eq!(
+            ValidatedSeedSet::try_new(vec![7, 9, 7]),
+            Err(ConfigValidationError::DuplicateCampaignSeed(7))
+        );
+        let too_many: Vec<u64> = (0..=MAX_CAMPAIGN_SEEDS as u64).collect();
+        assert_eq!(
+            ValidatedSeedSet::try_new(too_many.clone()),
+            Err(ConfigValidationError::TooManyCampaignSeeds {
+                count: MAX_CAMPAIGN_SEEDS + 1,
+                max: MAX_CAMPAIGN_SEEDS,
+            })
+        );
+        assert_eq!(
+            ValidatedSeedSet::from_base_and_count(
+                u64::MAX,
+                PositiveUsize::try_new(2).expect("positive"),
+            ),
+            Err(ConfigValidationError::CampaignSeedOverflow {
+                base: u64::MAX,
+                count: 2,
+            })
+        );
+        assert_eq!(
+            ValidatedSeedSet::from_base_and_count(
+                0,
+                PositiveUsize::try_new(MAX_CAMPAIGN_SEEDS + 1).expect("positive"),
+            ),
+            Err(ConfigValidationError::TooManyCampaignSeeds {
+                count: MAX_CAMPAIGN_SEEDS + 1,
+                max: MAX_CAMPAIGN_SEEDS,
+            })
+        );
+
+        let seq = ValidatedSeedSet::from_base_and_count(
+            42,
+            PositiveUsize::try_new(4).expect("positive"),
+        )
+        .expect("sequence");
+        assert_eq!(seq.as_slice(), &[42, 43, 44, 45]);
+        assert_eq!(seq.len(), 4);
+        assert!(!seq.is_empty());
+        assert_eq!(seq.count().get(), 4);
+        assert_eq!(seq.first(), 42);
+
+        let max_seq = ValidatedSeedSet::from_base_and_count(
+            0,
+            PositiveUsize::try_new(MAX_CAMPAIGN_SEEDS).expect("positive"),
+        )
+        .expect("max sequence");
+        assert_eq!(max_seq.len(), MAX_CAMPAIGN_SEEDS);
+
+        // Single seed at u64::MAX does not overflow (offset 0).
+        let edge = ValidatedSeedSet::from_base_and_count(u64::MAX, PositiveUsize::ONE)
+            .expect("single u64::MAX");
+        assert_eq!(edge.as_slice(), &[u64::MAX]);
+
+        // CSV parsing for CLI `--seeds`.
+        assert_eq!(
+            ValidatedSeedSet::parse_csv("0").expect("seed 0").as_slice(),
+            &[0]
+        );
+        assert_eq!(
+            ValidatedSeedSet::parse_csv("10,99,200")
+                .expect("csv")
+                .as_slice(),
+            &[10, 99, 200]
+        );
+        for bad_csv in ["", ",", "1,,2", "1,1", "abc", "1,-2", "1, 2"] {
+            assert!(
+                ValidatedSeedSet::parse_csv(bad_csv).is_err(),
+                "csv {bad_csv:?} must fail"
+            );
+        }
+
+        // Validating serde round-trip and rejection of forged JSON arrays.
+        let json = serde_json::to_string(&seq).expect("serialize");
+        assert_eq!(json, "[42,43,44,45]");
+        assert_eq!(
+            serde_json::from_str::<ValidatedSeedSet>(&json).expect("deserialize"),
+            seq
+        );
+        assert!(serde_json::from_str::<ValidatedSeedSet>("[]").is_err());
+        assert!(serde_json::from_str::<ValidatedSeedSet>("[1,1]").is_err());
+        let too_many_json = serde_json::to_string(&too_many).expect("serialize too many");
+        assert!(serde_json::from_str::<ValidatedSeedSet>(&too_many_json).is_err());
+    }
+
+    #[test]
+    fn blake3_hex_and_digest_enforce_lowercase_64_hex_and_validate_serde() {
+        let good_hex = "0123456789abcdef".repeat(4);
+        let parsed_hex = Blake3Hex::parse(&good_hex).expect("valid hex");
+        assert_eq!(parsed_hex.as_str(), good_hex);
+        let hex_json = serde_json::to_string(&parsed_hex).expect("serialize hex");
+        assert_eq!(hex_json, format!("\"{good_hex}\""));
+        assert_eq!(
+            serde_json::from_str::<Blake3Hex>(&hex_json).expect("deserialize hex"),
+            parsed_hex
+        );
+
+        let from_hash = Blake3Hex::from_hash(blake3::hash(b"chaoscontrol"));
+        assert_eq!(from_hash.as_str().len(), BLAKE3_HEX_LEN);
+        assert_eq!(
+            Blake3Hex::parse(from_hash.as_str()).expect("reparse"),
+            from_hash
+        );
+
+        let upper_hex = good_hex.to_ascii_uppercase();
+        let short_hex = "a".repeat(63);
+        let long_hex = "a".repeat(65);
+        let non_hex = format!("{}g", "a".repeat(63));
+        let prefixed = format!("b3:{good_hex}");
+        for bad in [
+            "",
+            short_hex.as_str(),
+            long_hex.as_str(),
+            upper_hex.as_str(),
+            non_hex.as_str(),
+            prefixed.as_str(),
+        ] {
+            assert!(Blake3Hex::parse(bad).is_err(), "hex {bad:?} must fail");
+            let json = serde_json::to_string(bad).expect("json");
+            assert!(
+                serde_json::from_str::<Blake3Hex>(&json).is_err(),
+                "hex {bad:?} must fail Deserialize"
+            );
+        }
+
+        let digest = Blake3Digest::from_hex(&parsed_hex);
+        assert_eq!(digest.as_str(), prefixed);
+        assert_eq!(digest.hex_str(), good_hex);
+        assert_eq!(digest.to_hex(), parsed_hex);
+        let digest_json = serde_json::to_string(&digest).expect("serialize digest");
+        assert_eq!(digest_json, format!("\"{prefixed}\""));
+        assert_eq!(
+            serde_json::from_str::<Blake3Digest>(&digest_json).expect("deserialize digest"),
+            digest
+        );
+
+        let bad_sha = format!("sha256:{good_hex}");
+        let bad_upper = format!("b3:{upper_hex}");
+        let bad_short = format!("b3:{short_hex}");
+        for bad in [
+            "",
+            good_hex.as_str(),
+            bad_sha.as_str(),
+            bad_upper.as_str(),
+            bad_short.as_str(),
+            "b3:",
+        ] {
+            assert!(
+                Blake3Digest::parse(bad).is_err(),
+                "digest {bad:?} must fail"
+            );
+            let json = serde_json::to_string(bad).expect("json");
+            assert!(
+                serde_json::from_str::<Blake3Digest>(&json).is_err(),
+                "digest {bad:?} must fail Deserialize"
+            );
+        }
+    }
+
+    #[test]
+    fn run_summary_schema_v1_validates_exact_identifier_and_serde() {
+        let schema = RunSummarySchemaV1::parse(RUN_SUMMARY_SCHEMA_V1).expect("exact schema");
+        assert_eq!(schema, RunSummarySchemaV1::INSTANCE);
+        assert_eq!(schema.as_str(), "chaoscontrol.run-summary.v1");
+
+        let json = serde_json::to_string(&schema).expect("serialize");
+        assert_eq!(json, "\"chaoscontrol.run-summary.v1\"");
+        assert_eq!(
+            serde_json::from_str::<RunSummarySchemaV1>(&json).expect("deserialize"),
+            schema
+        );
+
+        for bad in [
+            "",
+            "chaoscontrol.run-summary.v0",
+            "chaoscontrol.run-summary.v2",
+            "chaoscontrol.run-summary.v1 ",
+            "CHAOSCONTROL.RUN-SUMMARY.V1",
+        ] {
+            assert!(
+                RunSummarySchemaV1::parse(bad).is_err(),
+                "schema {bad:?} must fail"
+            );
+            let bad_json = serde_json::to_string(bad).expect("json");
+            assert!(
+                serde_json::from_str::<RunSummarySchemaV1>(&bad_json).is_err(),
+                "schema {bad:?} must fail Deserialize"
+            );
+        }
     }
 }

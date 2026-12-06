@@ -53,21 +53,20 @@
 
 use chaoscontrol_explore::assertion_summary::AssertionSummaryV2;
 use chaoscontrol_explore::assertion_summary_writer::write_assertion_summary;
-use chaoscontrol_explore::campaign::{
-    generate_seeds, load_campaign_progress, CampaignConfig, CampaignRunner,
-};
+use chaoscontrol_explore::campaign::{load_campaign_progress, CampaignConfig, CampaignRunner};
 use chaoscontrol_explore::checkpoint::{
     export_checkpoint_bugs_with_filter, load_checkpoint, CheckpointBugExportFilter,
 };
 use chaoscontrol_explore::corpus::BugReport;
-use chaoscontrol_explore::explorer::{ExplorationMode, Explorer, ExplorerConfig, FrontierPolicy};
+use chaoscontrol_explore::explorer::{Explorer, ExplorerConfig, FrontierPolicy};
 use chaoscontrol_explore::minimizer::{MinimizeConfig, Minimizer};
 use chaoscontrol_explore::mutator::MutationConfig;
 use chaoscontrol_explore::report::{
     format_campaign_report, format_report, min_assertion_exercise_failures,
 };
 use chaoscontrol_explore::validated_config::{
-    GateMode, MemoryMb, PositiveU64, PositiveUsize, WorkloadName, BYTES_PER_MIB,
+    Blake3Digest, Blake3Hex, CampaignSeedCount, GateMode, MemoryMb, PositiveU64, PositiveUsize,
+    ValidatedSeedSet, WorkloadName, BYTES_PER_MIB,
 };
 use chaoscontrol_fault::schedule::FaultSchedule;
 use chaoscontrol_protocol::COVERAGE_BITMAP_ADDR;
@@ -669,13 +668,13 @@ enum Commands {
         #[arg(long, default_value = "10000")]
         bootstrap_budget: PositiveU64,
 
-        /// Number of seeds to run in parallel.
+        /// Number of seeds to run in parallel (1..=1024).
         #[arg(long, default_value = "4")]
-        campaign_seeds: PositiveUsize,
+        campaign_seeds: CampaignSeedCount,
 
         /// Explicit comma-separated seed list (overrides --seed + --campaign-seeds).
-        #[arg(long, value_delimiter = ',')]
-        seeds: Option<Vec<u64>>,
+        #[arg(long)]
+        seeds: Option<ValidatedSeedSet>,
 
         /// Parallel workers per seed (legacy, use --workers-per-seed).
         #[arg(short = 'w', long, default_value = "1")]
@@ -2063,7 +2062,7 @@ fn cmd_restore_probe(
         }
         let receipt = match chaoscontrol_explore::probe_receipt::ProbeReceipt::build(
             revision,
-            &checkpoint_digest,
+            checkpoint_digest.as_str(),
             Some(record["branch_id"].as_str().unwrap_or_default()),
             until_tick,
             seek_reached,
@@ -2503,7 +2502,7 @@ fn run_probe_record(request: ProbeRunRequest<'_>) -> Result<(serde_json::Value, 
     Ok((record, expectation_failed))
 }
 
-fn file_digest(path: &std::path::Path) -> Result<String, String> {
+fn file_digest(path: &std::path::Path) -> Result<Blake3Hex, String> {
     use std::io::Read;
     let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
     let mut hasher = blake3::Hasher::new();
@@ -2515,7 +2514,7 @@ fn file_digest(path: &std::path::Path) -> Result<String, String> {
         }
         hasher.update(&buffer[..read]);
     }
-    Ok(hasher.finalize().to_hex().to_string())
+    Ok(Blake3Hex::from_hash(hasher.finalize()))
 }
 
 fn cmd_restore_plan(
@@ -3196,7 +3195,7 @@ fn cmd_run(
     }
 
     let kernel_blake3 = match file_digest(Path::new(&kernel)) {
-        Ok(hex) => format!("b3:{hex}"),
+        Ok(hex) => Blake3Digest::from_hex(&hex),
         Err(error) => {
             eprintln!("Error: failed to hash kernel {}: {error}", kernel);
             std::process::exit(EXIT_ERROR);
@@ -3204,7 +3203,7 @@ fn cmd_run(
     };
     let initrd_blake3 = match initrd.as_deref() {
         Some(path) => match file_digest(Path::new(path)) {
-            Ok(hex) => Some(format!("b3:{hex}")),
+            Ok(hex) => Some(Blake3Digest::from_hex(&hex)),
             Err(error) => {
                 eprintln!("Error: failed to hash initrd {}: {error}", path);
                 std::process::exit(EXIT_ERROR);
@@ -3503,8 +3502,8 @@ fn cmd_campaign(
     extra_cmdline: Option<String>,
     mode: GateMode,
     bootstrap_budget: PositiveU64,
-    campaign_seeds: PositiveUsize,
-    seeds: Option<Vec<u64>>,
+    campaign_seeds: CampaignSeedCount,
+    seeds: Option<ValidatedSeedSet>,
     workers: usize,
     workers_per_seed: usize,
     rare_edge_threshold: u8,
@@ -3582,8 +3581,22 @@ fn cmd_campaign(
         eprintln!("Warning: --workers ignored in campaign mode, use --workers-per-seed instead");
     }
 
+    // Resolve and validate the campaign seed set before launching any VMs.
+    let validated_seeds = match seeds {
+        Some(explicit) => explicit,
+        None => {
+            match ValidatedSeedSet::from_base_and_count(seed, campaign_seeds.as_positive_usize()) {
+                Ok(seed_set) => seed_set,
+                Err(error) => {
+                    eprintln!("Error: {error}");
+                    std::process::exit(EXIT_ERROR);
+                }
+            }
+        }
+    };
+
     // Compute effective workers per seed.
-    let seed_list_len = seeds.as_ref().map_or(campaign_seeds.get(), |s| s.len());
+    let seed_list_len = validated_seeds.len();
     let effective_workers_per_seed = if workers_per_seed == 0 {
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -3655,20 +3668,9 @@ fn cmd_campaign(
         random_faults,
     };
 
-    let seed_list = match generate_seeds(seed, campaign_seeds.get(), seeds.as_deref()) {
-        Ok(seed_list) => seed_list,
-        Err(error) => {
-            eprintln!("Error: {error}");
-            std::process::exit(EXIT_ERROR);
-        }
-    };
-
     let base_config_for_minimize = base_config.clone();
-    let campaign_config = CampaignConfig {
-        seeds: seed_list,
-        base_explorer_config: base_config,
-        output_dir: output.clone(),
-    };
+    let campaign_config =
+        CampaignConfig::from_validated_seeds(validated_seeds, base_config, output.clone());
 
     let runner = CampaignRunner::new(campaign_config);
     match runner.run() {
@@ -4147,10 +4149,12 @@ fn cmd_campaign_resume(
 
     // Reconstruct ExplorerConfig from checkpoint.
     let cfg = &progress.config;
-    let exploration_mode = match cfg.exploration_mode.as_str() {
-        "input-tree" => ExplorationMode::InputTree,
-        "hybrid" => ExplorationMode::Hybrid,
-        _ => ExplorationMode::FaultSchedule,
+    let exploration_mode = match GateMode::parse(&cfg.exploration_mode) {
+        Ok(mode) => mode.into_exploration_mode(),
+        Err(error) => {
+            eprintln!("Error: invalid exploration mode in campaign progress: {error}");
+            std::process::exit(EXIT_ERROR);
+        }
     };
 
     let vm_config = cfg.vm_config.clone();
@@ -4183,11 +4187,15 @@ fn cmd_campaign_resume(
         ..ExplorerConfig::default()
     };
 
-    let campaign_config = CampaignConfig {
-        seeds: remaining,
-        base_explorer_config: base_config,
-        output_dir: corpus.clone(),
+    let remaining_seeds = match ValidatedSeedSet::try_new(remaining) {
+        Ok(seed_set) => seed_set,
+        Err(error) => {
+            eprintln!("Error: invalid remaining campaign seeds: {error}");
+            std::process::exit(EXIT_ERROR);
+        }
     };
+    let campaign_config =
+        CampaignConfig::from_validated_seeds(remaining_seeds, base_config, corpus.clone());
 
     let runner = CampaignRunner::new(campaign_config);
     match runner.run() {
@@ -6637,6 +6645,63 @@ mod tests {
                     .unwrap_or_else(|| panic!("{base:?} must reject {invalid:?}"));
                 assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
             }
+        }
+    }
+
+    #[test]
+    fn campaign_cli_validates_seed_count_and_explicit_seed_set() {
+        let base = ["campaign", "--kernel", "vmlinux", "--output", "/tmp/out"];
+        let max_seeds = chaoscontrol_explore::validated_config::MAX_CAMPAIGN_SEEDS;
+        let over_max = (max_seeds + 1).to_string();
+        let at_max = max_seeds.to_string();
+
+        for bad_count in ["0", over_max.as_str()] {
+            let mut args = base.to_vec();
+            args.extend(["--campaign-seeds", bad_count]);
+            let error = parse(&args)
+                .err()
+                .unwrap_or_else(|| panic!("--campaign-seeds {bad_count} must fail"));
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+        }
+
+        let mut valid_max = base.to_vec();
+        valid_max.extend(["--campaign-seeds", at_max.as_str()]);
+        match parse(&valid_max)
+            .expect("MAX_CAMPAIGN_SEEDS parses")
+            .command
+        {
+            Commands::Campaign { campaign_seeds, .. } => {
+                assert_eq!(campaign_seeds.get(), max_seeds);
+            }
+            _ => panic!("expected campaign"),
+        }
+
+        let too_many_csv = (0..=max_seeds as u64)
+            .map(|seed| seed.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        for bad_seeds in ["", "42,42", "1,,2", "abc", too_many_csv.as_str()] {
+            let mut args = base.to_vec();
+            args.extend(["--seeds", bad_seeds]);
+            let error = parse(&args)
+                .err()
+                .unwrap_or_else(|| panic!("--seeds {bad_seeds:?} must fail"));
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+        }
+
+        let mut valid_seeds = base.to_vec();
+        valid_seeds.extend(["--seeds", "0,42,99"]);
+        match parse(&valid_seeds)
+            .expect("explicit seed list parses")
+            .command
+        {
+            Commands::Campaign { seeds, .. } => {
+                assert_eq!(
+                    seeds.expect("validated seeds").as_slice(),
+                    &[0, 42, 99]
+                );
+            }
+            _ => panic!("expected campaign"),
         }
     }
 }

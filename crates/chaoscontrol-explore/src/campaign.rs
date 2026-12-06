@@ -12,6 +12,7 @@ use crate::explorer::{
     FrontierPolicy, EXHAUSTIVE_SEARCH_NON_CLAIM,
 };
 use crate::report::format_campaign_report;
+use crate::validated_config::{ConfigValidationError, GateMode, PositiveUsize, ValidatedSeedSet};
 use log::info;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,7 +22,7 @@ use std::time::Instant;
 
 const BYTES_PER_MIB: usize = 1024 * 1024;
 const MIB_PER_GIB: f64 = 1024.0;
-pub const MAX_CAMPAIGN_SEEDS: usize = 1024;
+pub use crate::validated_config::MAX_CAMPAIGN_SEEDS;
 const MAX_CAMPAIGN_PROGRESS_BYTES: u64 = 1024 * 1024;
 const MAX_CAMPAIGN_PATH_BYTES: usize = 4096;
 const MAX_CAMPAIGN_ERROR_BYTES: usize = 4096;
@@ -35,6 +36,27 @@ pub struct CampaignConfig {
     pub base_explorer_config: ExplorerConfig,
     /// Top-level output directory. Per-seed output goes to `{output_dir}/seed_{N}/`.
     pub output_dir: String,
+}
+
+impl CampaignConfig {
+    /// Construct a [`CampaignConfig`] from a pre-validated [`ValidatedSeedSet`].
+    #[must_use]
+    pub fn from_validated_seeds(
+        seeds: ValidatedSeedSet,
+        base_explorer_config: ExplorerConfig,
+        output_dir: impl Into<String>,
+    ) -> Self {
+        Self {
+            seeds: seeds.into_vec(),
+            base_explorer_config,
+            output_dir: output_dir.into(),
+        }
+    }
+
+    /// Validate and return this campaign's seeds as a [`ValidatedSeedSet`].
+    pub fn validated_seeds(&self) -> Result<ValidatedSeedSet, ConfigValidationError> {
+        ValidatedSeedSet::from_slice(&self.seeds)
+    }
 }
 
 /// Per-seed summary in the campaign report.
@@ -310,10 +332,9 @@ pub struct CampaignProgress {
 }
 
 fn validate_campaign_progress(progress: &CampaignProgress, output_dir: &str) -> Result<(), String> {
-    validate_unique_seeds(&progress.seeds).map_err(str::to_string)?;
-    if progress.seeds.is_empty()
-        || progress.seeds.len() > MAX_CAMPAIGN_SEEDS
-        || progress.output_dir != output_dir
+    let validated_seeds =
+        ValidatedSeedSet::from_slice(&progress.seeds).map_err(|error| error.to_string())?;
+    if progress.output_dir != output_dir
         || progress.output_dir.is_empty()
         || progress
             .output_dir
@@ -338,10 +359,7 @@ fn validate_campaign_progress(progress: &CampaignProgress, output_dir: &str) -> 
             .mutation
             .base_progress_budget
             .same_unit(config.vm_config.smp_progress_budget)
-        || !matches!(
-            config.exploration_mode.as_str(),
-            "fault-schedule" | "input-tree" | "hybrid"
-        )
+        || GateMode::parse(&config.exploration_mode).is_err()
     {
         return Err("campaign progress configuration is invalid".to_string());
     }
@@ -358,7 +376,7 @@ fn validate_campaign_progress(progress: &CampaignProgress, output_dir: &str) -> 
     }) {
         return Err("campaign progress scenario is invalid".to_string());
     }
-    let seeds = progress.seeds.iter().copied().collect::<BTreeSet<_>>();
+    let seeds = validated_seeds.iter().copied().collect::<BTreeSet<_>>();
     for (seed, summary) in &progress.completed {
         if !seeds.contains(seed) || summary.seed != *seed || progress.failed.contains_key(seed) {
             return Err("campaign progress completed seed is invalid".to_string());
@@ -452,22 +470,6 @@ fn seed_output_directory(output_dir: &str, seed: u64) -> PathBuf {
     Path::new(output_dir).join(format!("seed_{seed}"))
 }
 
-fn validate_unique_seeds(seeds: &[u64]) -> Result<(), &'static str> {
-    if seeds.is_empty() {
-        return Err("campaign must include at least one seed");
-    }
-    if seeds.len() > MAX_CAMPAIGN_SEEDS {
-        return Err("campaign seed count exceeds the supported bound");
-    }
-    let mut seen = BTreeSet::new();
-    for seed in seeds {
-        if !seen.insert(*seed) {
-            return Err("campaign seeds must be unique");
-        }
-    }
-    Ok(())
-}
-
 fn checked_campaign_memory_mb(
     num_seeds: usize,
     num_vms: usize,
@@ -481,6 +483,28 @@ fn checked_campaign_memory_mb(
 impl CampaignRunner {
     pub fn new(config: CampaignConfig) -> Self {
         Self { config }
+    }
+
+    /// Construct a [`CampaignRunner`] after validating the campaign seed set up front.
+    pub fn try_new(config: CampaignConfig) -> Result<Self, crate::explorer::ExploreError> {
+        let _ = config
+            .validated_seeds()
+            .map_err(|error| crate::explorer::ExploreError::Config {
+                message: error.to_string(),
+            })?;
+        Ok(Self { config })
+    }
+
+    /// Construct a [`CampaignRunner`] from a pre-validated [`ValidatedSeedSet`].
+    #[must_use]
+    pub fn from_validated_seeds(
+        seeds: ValidatedSeedSet,
+        base_explorer_config: ExplorerConfig,
+        output_dir: impl Into<String>,
+    ) -> Self {
+        Self {
+            config: CampaignConfig::from_validated_seeds(seeds, base_explorer_config, output_dir),
+        }
     }
 
     /// Explorer configuration for one seed: the base configuration (including
@@ -506,12 +530,13 @@ impl CampaignRunner {
                 message: "campaign output directory is empty or exceeds the path bound".to_string(),
             });
         }
-        validate_unique_seeds(&self.config.seeds).map_err(|message| {
-            crate::explorer::ExploreError::Config {
-                message: message.to_string(),
-            }
-        })?;
-        if self.config.seeds.iter().any(|seed| {
+        let validated_seeds =
+            self.config
+                .validated_seeds()
+                .map_err(|error| crate::explorer::ExploreError::Config {
+                    message: error.to_string(),
+                })?;
+        if validated_seeds.iter().any(|seed| {
             let seed_dir = seed_output_directory(&self.config.output_dir, *seed)
                 .to_string_lossy()
                 .into_owned();
@@ -528,7 +553,7 @@ impl CampaignRunner {
                 message: "campaign metadata path exceeds the path bound".to_string(),
             });
         }
-        let num_seeds = self.config.seeds.len();
+        let num_seeds = validated_seeds.len();
         let num_vms = self.config.base_explorer_config.num_vms;
         let vm_memory_mb = self.config.base_explorer_config.vm_config.memory_size / BYTES_PER_MIB;
         let estimated_mb = checked_campaign_memory_mb(num_seeds, num_vms, vm_memory_mb)
@@ -560,9 +585,7 @@ impl CampaignRunner {
         // Run seeds in parallel via scoped threads.
         // Each thread catches panics so one bad seed doesn't kill the campaign.
         let seed_results: Vec<SeedResult> = std::thread::scope(|s| {
-            let handles: Vec<_> = self
-                .config
-                .seeds
+            let handles: Vec<_> = validated_seeds
                 .iter()
                 .map(|&seed| {
                     let explorer_config = self.seed_explorer_config(seed);
@@ -611,7 +634,7 @@ impl CampaignRunner {
         // Collect results, printing per-seed summaries as we go.
         // Update campaign_progress.json after each seed completes.
         let mut progress = CampaignProgress {
-            seeds: self.config.seeds.clone(),
+            seeds: validated_seeds.into_vec(),
             config: SerializableCampaignConfig::from_explorer_config(
                 &self.config.base_explorer_config,
             ),
@@ -709,30 +732,61 @@ impl CampaignRunner {
     }
 }
 
+/// Generate a bounded unique [`ValidatedSeedSet`] from either an explicit seed
+/// slice or `(base_seed, count)`.
+pub fn generate_validated_seeds(
+    base_seed: u64,
+    count: PositiveUsize,
+    explicit: Option<&[u64]>,
+) -> Result<ValidatedSeedSet, ConfigValidationError> {
+    if let Some(seeds) = explicit {
+        ValidatedSeedSet::from_slice(seeds)
+    } else {
+        ValidatedSeedSet::from_base_and_count(base_seed, count)
+    }
+}
+
 /// Generate a bounded unique seed list.
 pub fn generate_seeds(
     base_seed: u64,
     count: usize,
     explicit: Option<&[u64]>,
 ) -> Result<Vec<u64>, &'static str> {
-    let requested_count = explicit.map_or(count, <[u64]>::len);
-    if requested_count == 0 || requested_count > MAX_CAMPAIGN_SEEDS {
-        return Err("campaign seed count is outside the supported range");
-    }
-    let seeds = if let Some(seeds) = explicit {
-        seeds.to_vec()
+    let validated = if let Some(seeds) = explicit {
+        ValidatedSeedSet::from_slice(seeds)
     } else {
-        let count = u64::try_from(count).map_err(|_| "campaign seed count does not fit u64")?;
-        (0..count)
-            .map(|offset| {
-                base_seed
-                    .checked_add(offset)
-                    .ok_or("campaign seed sequence overflow")
-            })
-            .collect::<Result<Vec<_>, _>>()?
+        let positive = PositiveUsize::try_new(count)
+            .map_err(|_| "campaign seed count is outside the supported range")?;
+        ValidatedSeedSet::from_base_and_count(base_seed, positive)
     };
-    validate_unique_seeds(&seeds)?;
-    Ok(seeds)
+    validated
+        .map(ValidatedSeedSet::into_vec)
+        .map_err(|error| match error {
+            ConfigValidationError::EmptySeedSet
+            | ConfigValidationError::TooManyCampaignSeeds { .. } => {
+                "campaign seed count is outside the supported range"
+            }
+            ConfigValidationError::DuplicateCampaignSeed(_) => "campaign seeds must be unique",
+            ConfigValidationError::CampaignSeedOverflow { .. } => {
+                "campaign seed sequence overflow"
+            }
+            ConfigValidationError::ZeroValue(_)
+            | ConfigValidationError::InvalidInteger { .. }
+            | ConfigValidationError::MemoryMbByteOverflow(_)
+            | ConfigValidationError::EmptyWorkload
+            | ConfigValidationError::WorkloadTooLong { .. }
+            | ConfigValidationError::WorkloadDotSegment(_)
+            | ConfigValidationError::WorkloadInvalidCharacters(_)
+            | ConfigValidationError::InvalidGateMode(_)
+            | ConfigValidationError::EmptyOutputPath(_)
+            | ConfigValidationError::ParentTraversal { .. }
+            | ConfigValidationError::AliasedOutputDirs
+            | ConfigValidationError::InvalidBlake3Hex { .. }
+            | ConfigValidationError::InvalidBlake3Digest(_)
+            | ConfigValidationError::InvalidRunSummarySchema(_) => {
+                "campaign seed configuration is invalid"
+            }
+        })
 }
 
 /// Merge per-seed `ExplorationReport`s into a `CampaignReport`.
@@ -1104,6 +1158,39 @@ mod tests {
         let seeds = generate_seeds(0, MAX_CAMPAIGN_SEEDS, None).expect("maximum seeds");
         assert_eq!(seeds.len(), MAX_CAMPAIGN_SEEDS);
         assert!(generate_seeds(0, MAX_CAMPAIGN_SEEDS + 1, None).is_err());
+    }
+
+    #[test]
+    fn validated_seed_constructors_and_runner_try_new_enforce_invariants() {
+        let count = PositiveUsize::try_new(3).expect("positive");
+        let generated = generate_validated_seeds(100, count, None).expect("validated seeds");
+        assert_eq!(generated.as_slice(), &[100, 101, 102]);
+
+        let explicit =
+            generate_validated_seeds(100, count, Some(&[9, 4, 1])).expect("explicit validated");
+        assert_eq!(explicit.as_slice(), &[9, 4, 1]);
+        assert!(generate_validated_seeds(100, count, Some(&[])).is_err());
+        assert!(generate_validated_seeds(100, count, Some(&[5, 5])).is_err());
+        assert!(generate_validated_seeds(u64::MAX, count, None).is_err());
+
+        let config =
+            CampaignConfig::from_validated_seeds(generated, ExplorerConfig::default(), "out");
+        assert_eq!(config.validated_seeds().expect("valid").as_slice(), &[100, 101, 102]);
+        assert!(CampaignRunner::try_new(config).is_ok());
+
+        let invalid_empty = CampaignConfig {
+            seeds: Vec::new(),
+            base_explorer_config: ExplorerConfig::default(),
+            output_dir: "out".to_string(),
+        };
+        assert!(CampaignRunner::try_new(invalid_empty).is_err());
+
+        let invalid_dup = CampaignConfig {
+            seeds: vec![7, 7],
+            base_explorer_config: ExplorerConfig::default(),
+            output_dir: "out".to_string(),
+        };
+        assert!(CampaignRunner::try_new(invalid_dup).is_err());
     }
 
     // ── 6.2: bug dedup across seeds ─────────────────────────────────

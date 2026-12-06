@@ -120,6 +120,7 @@ pub mod signal;
 pub mod symbolized_coverage;
 #[cfg(test)]
 mod test_support;
+pub mod validated_config;
 pub mod worker;
 
 // Re-export main types for convenience

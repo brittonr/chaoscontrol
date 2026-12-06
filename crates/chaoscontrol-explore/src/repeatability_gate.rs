@@ -9,29 +9,35 @@ use crate::bounded_json::read_checkpoint;
 use crate::checkpoint::load_checkpoint;
 use crate::explorer::RoundHistory;
 use crate::repeatability::{compare, RepeatabilityVerdict};
+use crate::validated_config::{
+    DistinctOutputPair, GateMode, MemoryMb, PositiveU64, PositiveUsize, WorkloadName,
+};
 use chaoscontrol_vmm::controller::DEFAULT_RANDOM_FAULTS;
 use serde::{Deserialize, Serialize};
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 /// Default scheduling quantum for repeatability gate runs.
-pub const DEFAULT_GATE_QUANTUM: u64 = 100;
+pub const DEFAULT_GATE_QUANTUM: PositiveU64 = match PositiveU64::new(100) {
+    Some(value) => value,
+    None => unreachable!(),
+};
 
 /// Default exploration mode for repeatability gate runs.
-pub const DEFAULT_GATE_MODE: &str = "fault-schedule";
+pub const DEFAULT_GATE_MODE: GateMode = GateMode::FaultSchedule;
 
 /// Valid exploration modes accepted by the repeatability gate.
-pub const VALID_GATE_MODES: [&str; 3] = ["fault-schedule", "input-tree", "hybrid"];
+pub const VALID_GATE_MODES: [&str; 3] = GateMode::VALID_NAMES;
 
 /// Maximum byte length for a repeatability gate workload identifier.
-pub const MAX_WORKLOAD_LEN: usize = 128;
+pub const MAX_WORKLOAD_LEN: usize = WorkloadName::MAX_LEN;
 
-const fn default_quantum() -> u64 {
+const fn default_quantum() -> PositiveU64 {
     DEFAULT_GATE_QUANTUM
 }
 
-fn default_mode() -> String {
-    DEFAULT_GATE_MODE.to_string()
+const fn default_mode() -> GateMode {
+    DEFAULT_GATE_MODE
 }
 
 const fn default_random_faults() -> bool {
@@ -49,10 +55,11 @@ pub const NON_CLAIMS: [&str; 4] = [
     "No coverage-completeness, correctness, replay, or release-eligibility claim follows.",
 ];
 
-/// Bytes per MiB for guest memory size validation.
-const BYTES_PER_MIB: usize = 1024 * 1024;
-
 /// One bounded exploration configuration.
+///
+/// Per-field positivity, workload safety, mode closure, and per-VM memory
+/// byte-size bounds are enforced by the field types themselves at construction
+/// and JSON deserialization time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GateConfig {
@@ -61,36 +68,36 @@ pub struct GateConfig {
     /// Initrd path.
     pub initrd: String,
     /// Workload variant name (`none`, `premature_commit`, ...).
-    pub workload: String,
+    pub workload: WorkloadName,
     /// Extra guest cmdline, including any `raft_bug=` selector.
     pub extra_cmdline: String,
     /// Gate seed.
     pub seed: u64,
     /// Rounds per run.
-    pub rounds: u64,
+    pub rounds: PositiveU64,
     /// Branches per round.
-    pub branches: usize,
+    pub branches: PositiveUsize,
     /// Ticks per branch.
-    pub ticks: u64,
+    pub ticks: PositiveU64,
     /// Bootstrap budget.
-    pub bootstrap_budget: u64,
+    pub bootstrap_budget: PositiveU64,
     /// VM count.
-    pub vms: usize,
+    pub vms: PositiveUsize,
     /// Scheduling quantum (exits per VM per round).
     #[serde(default = "default_quantum")]
-    pub quantum: u64,
+    pub quantum: PositiveU64,
     /// Exploration mode (`fault-schedule`, `input-tree`, or `hybrid`).
     #[serde(default = "default_mode")]
-    pub mode: String,
+    pub mode: GateMode,
     /// Inject seed-derived random faults in every branch in addition to its schedule.
     #[serde(default = "default_random_faults")]
     pub random_faults: bool,
     /// Optional guest memory size per VM in MiB (uses `run` default when `None`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory_mb: Option<usize>,
+    pub memory_mb: Option<MemoryMb>,
     /// Optional maximum frontier size (uses `run` default when `None`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_frontier: Option<usize>,
+    pub max_frontier: Option<PositiveUsize>,
 }
 
 /// Facts retained for one run of the gate.
@@ -185,156 +192,33 @@ fn load(output: &Path) -> Result<(Vec<RoundHistory>, String), GateError> {
 
 /// Validate a repeatability gate workload identifier so it can safely scope
 /// output directory names under an output root without path traversal.
-pub fn validate_workload(workload: &str) -> Result<(), GateError> {
-    if workload.is_empty() {
-        return Err(GateError::Run("workload must be non-empty".to_string()));
-    }
-    if workload.len() > MAX_WORKLOAD_LEN {
-        return Err(GateError::Run(format!(
-            "workload exceeds maximum length of {MAX_WORKLOAD_LEN} bytes"
-        )));
-    }
-    if workload == "." || workload == ".." {
-        return Err(GateError::Run(format!(
-            "workload {workload:?} must not be '.' or '..'"
-        )));
-    }
-    if !workload
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-    {
-        return Err(GateError::Run(format!(
-            "workload {workload:?} contains invalid characters (allowed: ASCII alphanumeric, '.', '_', '-')"
-        )));
-    }
-    Ok(())
+pub fn validate_workload(workload: &str) -> Result<WorkloadName, GateError> {
+    WorkloadName::parse(workload).map_err(|error| GateError::Run(error.to_string()))
 }
 
-/// Validate `GateConfig` fields and bounds before creating output directories
-/// or spawning explorer subprocesses.
+/// Validate cross-field `GateConfig` invariants (aggregate VM memory overflow)
+/// before creating output directories or spawning explorer subprocesses.
 pub fn validate_config(config: &GateConfig) -> Result<(), GateError> {
-    validate_workload(&config.workload)?;
-    if config.vms == 0 {
-        return Err(GateError::Run("vms must be at least 1".to_string()));
-    }
-    if config.rounds == 0 {
-        return Err(GateError::Run("rounds must be at least 1".to_string()));
-    }
-    if config.branches == 0 {
-        return Err(GateError::Run("branches must be at least 1".to_string()));
-    }
-    if config.ticks == 0 {
-        return Err(GateError::Run("ticks must be at least 1".to_string()));
-    }
-    if config.quantum == 0 {
-        return Err(GateError::Run("quantum must be at least 1".to_string()));
-    }
-    if config.bootstrap_budget == 0 {
-        return Err(GateError::Run(
-            "bootstrap_budget must be at least 1".to_string(),
-        ));
-    }
-    if !VALID_GATE_MODES.contains(&config.mode.as_str()) {
-        return Err(GateError::Run(format!(
-            "mode {:?} must be one of: {}",
-            config.mode,
-            VALID_GATE_MODES.join(", ")
-        )));
-    }
     if let Some(memory_mb) = config.memory_mb {
-        if memory_mb == 0 {
-            return Err(GateError::Run(
-                "memory_mb must be at least 1 MiB".to_string(),
-            ));
-        }
-        if memory_mb.checked_mul(BYTES_PER_MIB).is_none() {
+        if memory_mb.aggregate_mb(config.vms).is_none() {
             return Err(GateError::Run(format!(
-                "memory_mb ({memory_mb}) overflows byte size"
+                "aggregate VM memory ({} * {} MiB) overflows",
+                config.vms, memory_mb
             )));
-        }
-        if config.vms.checked_mul(memory_mb).is_none() {
-            return Err(GateError::Run(format!(
-                "aggregate VM memory ({} * {memory_mb} MiB) overflows",
-                config.vms
-            )));
-        }
-    }
-    if let Some(max_frontier) = config.max_frontier {
-        if max_frontier == 0 {
-            return Err(GateError::Run(
-                "max_frontier must be at least 1".to_string(),
-            ));
         }
     }
     Ok(())
-}
-
-fn normalize_output_dir(label: &str, path: &Path) -> Result<PathBuf, GateError> {
-    if path.as_os_str().is_empty() {
-        return Err(GateError::Run(format!("{label} must be non-empty")));
-    }
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::ParentDir => {
-                return Err(GateError::Run(format!(
-                    "{label} ({}) must not contain '..'",
-                    path.display()
-                )));
-            }
-            Component::CurDir => {}
-            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
-            Component::RootDir => normalized.push(Component::RootDir.as_os_str()),
-            Component::Normal(part) => normalized.push(part),
-        }
-    }
-    if normalized.as_os_str().is_empty() {
-        normalized.push(".");
-    }
-    Ok(normalized)
 }
 
 /// Validate that both output directories are well-formed (no `..`, non-empty)
 /// and resolve to distinct directories so run 2 cannot overwrite run 1's
 /// checkpoint and produce a false self-comparison match.
-pub fn validate_output_dirs(first_output: &Path, second_output: &Path) -> Result<(), GateError> {
-    let first_norm = normalize_output_dir("first_output", first_output)?;
-    let second_norm = normalize_output_dir("second_output", second_output)?;
-    if first_norm == second_norm {
-        return Err(GateError::Run(
-            "first_output and second_output must be distinct directories".to_string(),
-        ));
-    }
-    if first_norm.is_absolute() != second_norm.is_absolute() {
-        if let Ok(cwd) = std::env::current_dir() {
-            let first_abs = if first_norm.is_absolute() {
-                first_norm
-            } else {
-                normalize_output_dir("first_output", &cwd.join(&first_norm))?
-            };
-            let second_abs = if second_norm.is_absolute() {
-                second_norm
-            } else {
-                normalize_output_dir("second_output", &cwd.join(&second_norm))?
-            };
-            if first_abs == second_abs {
-                return Err(GateError::Run(
-                    "first_output and second_output must be distinct directories".to_string(),
-                ));
-            }
-        }
-    }
-    if let (Ok(first_canon), Ok(second_canon)) = (
-        std::fs::canonicalize(first_output),
-        std::fs::canonicalize(second_output),
-    ) {
-        if first_canon == second_canon {
-            return Err(GateError::Run(
-                "first_output and second_output must be distinct directories".to_string(),
-            ));
-        }
-    }
-    Ok(())
+pub fn validate_output_dirs(
+    first_output: &Path,
+    second_output: &Path,
+) -> Result<DistinctOutputPair, GateError> {
+    DistinctOutputPair::try_new(first_output, second_output)
+        .map_err(|error| GateError::Run(error.to_string()))
 }
 
 fn command(explorer: &Path, config: &GateConfig, output: &Path) -> Command {
@@ -358,7 +242,7 @@ fn command(explorer: &Path, config: &GateConfig, output: &Path) -> Command {
         .arg("--quantum")
         .arg(config.quantum.to_string())
         .arg("--mode")
-        .arg(&config.mode)
+        .arg(config.mode.as_str())
         .arg("--random-faults")
         .arg(config.random_faults.to_string())
         .arg("--bootstrap-budget")
@@ -398,24 +282,34 @@ fn run_once(explorer: &Path, config: &GateConfig, output: &Path) -> Result<(), G
 }
 
 /// Run both gate passes in fresh processes and compare their checkpoints.
+///
+/// Requires a validated [`DistinctOutputPair`] so unvalidated or aliased raw
+/// paths cannot be passed at compile time:
+///
+/// ```compile_fail
+/// use std::path::Path;
+/// use chaoscontrol_explore::repeatability_gate::{run_gate, GateConfig};
+///
+/// fn bad(config: &GateConfig) {
+///     let _ = run_gate(Path::new("bin"), config, Path::new("/tmp/a"), Path::new("/tmp/a"));
+/// }
+/// ```
 pub fn run_gate(
     explorer: &Path,
     config: &GateConfig,
-    first_output: &Path,
-    second_output: &Path,
+    outputs: &DistinctOutputPair,
 ) -> Result<RepeatabilityGateReceipt, GateError> {
     validate_config(config)?;
-    validate_output_dirs(first_output, second_output)?;
-    run_once(explorer, config, first_output)?;
-    run_once(explorer, config, second_output)?;
-    let (first_history, first_digest) = load(first_output)?;
-    let (second_history, second_digest) = load(second_output)?;
+    run_once(explorer, config, outputs.first())?;
+    run_once(explorer, config, outputs.second())?;
+    let (first_history, first_digest) = load(outputs.first())?;
+    let (second_history, second_digest) = load(outputs.second())?;
     let verdict = compare(&first_history, &second_history);
     Ok(RepeatabilityGateReceipt {
         schema: REPEATABILITY_GATE_SCHEMA.to_string(),
         config: config.clone(),
-        first: run_facts(first_output, &first_history, first_digest),
-        second: run_facts(second_output, &second_history, second_digest),
+        first: run_facts(outputs.first(), &first_history, first_digest),
+        second: run_facts(outputs.second(), &second_history, second_digest),
         verdict,
         non_claims: NON_CLAIMS
             .iter()
@@ -452,17 +346,20 @@ pub fn exit_status(verdict: RepeatabilityVerdict) -> i32 {
     }
 }
 
-/// Default output directories for one gate invocation.
-pub fn default_outputs(root: &Path, workload: &str) -> (PathBuf, PathBuf) {
-    (
-        root.join(format!("{workload}-first")),
-        root.join(format!("{workload}-second")),
-    )
+/// Default validated output directories for one gate invocation.
+pub fn default_outputs(
+    root: &Path,
+    workload: &WorkloadName,
+) -> Result<DistinctOutputPair, GateError> {
+    DistinctOutputPair::for_workload_root(root, workload)
+        .map_err(|error| GateError::Run(error.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::validated_config::{BYTES_PER_MIB, MAX_MEMORY_MB};
+    use std::path::PathBuf;
 
     fn history(round: u64, digests: &[u8], watchdog: usize, failed: usize) -> RoundHistory {
         RoundHistory {
@@ -528,25 +425,26 @@ mod tests {
 
     #[test]
     fn default_outputs_are_workload_scoped() {
-        let (first, second) = default_outputs(Path::new("/tmp/root"), "none");
-        assert_eq!(first, PathBuf::from("/tmp/root/none-first"));
-        assert_eq!(second, PathBuf::from("/tmp/root/none-second"));
+        let workload = WorkloadName::parse("none").expect("valid workload");
+        let outputs = default_outputs(Path::new("/tmp/root"), &workload).expect("valid outputs");
+        assert_eq!(outputs.first(), Path::new("/tmp/root/none-first"));
+        assert_eq!(outputs.second(), Path::new("/tmp/root/none-second"));
     }
 
     fn sample_config() -> GateConfig {
         GateConfig {
             kernel: "kernel".into(),
             initrd: "initrd".into(),
-            workload: "none".into(),
+            workload: WorkloadName::parse("none").expect("valid workload"),
             extra_cmdline: String::new(),
             seed: 42,
-            rounds: 1,
-            branches: 1,
-            ticks: 10,
-            bootstrap_budget: 100,
-            vms: 1,
+            rounds: PositiveU64::ONE,
+            branches: PositiveUsize::ONE,
+            ticks: PositiveU64::try_new(10).expect("positive"),
+            bootstrap_budget: PositiveU64::try_new(100).expect("positive"),
+            vms: PositiveUsize::ONE,
             quantum: DEFAULT_GATE_QUANTUM,
-            mode: DEFAULT_GATE_MODE.into(),
+            mode: DEFAULT_GATE_MODE,
             random_faults: DEFAULT_RANDOM_FAULTS,
             memory_mb: None,
             max_frontier: None,
@@ -554,7 +452,7 @@ mod tests {
     }
 
     #[test]
-    fn gate_config_deserializes_legacy_and_full_json() {
+    fn gate_config_deserializes_legacy_and_full_json_and_rejects_invalid_values() {
         let legacy_json = r#"{
             "kernel": "vmlinux",
             "initrd": "initrd.cpio",
@@ -569,14 +467,19 @@ mod tests {
         }"#;
         let legacy: GateConfig =
             serde_json::from_str(legacy_json).expect("legacy GateConfig JSON must deserialize");
-        assert_eq!(legacy.quantum, 100);
-        assert_eq!(legacy.mode, "fault-schedule");
+        assert_eq!(legacy.quantum.get(), 100);
+        assert_eq!(legacy.mode, GateMode::FaultSchedule);
         assert_eq!(legacy.random_faults, DEFAULT_RANDOM_FAULTS);
         assert_eq!(legacy.memory_mb, None);
         assert_eq!(legacy.max_frontier, None);
 
         let legacy_serialized =
             serde_json::to_value(&legacy).expect("legacy GateConfig must serialize");
+        assert_eq!(legacy_serialized["quantum"], serde_json::json!(100));
+        assert_eq!(
+            legacy_serialized["mode"],
+            serde_json::json!("fault-schedule")
+        );
         assert!(
             legacy_serialized.get("memory_mb").is_none(),
             "memory_mb must be omitted when None"
@@ -605,16 +508,18 @@ mod tests {
         }"#;
         let full: GateConfig =
             serde_json::from_str(full_json).expect("full GateConfig JSON must deserialize");
-        assert_eq!(full.quantum, 250);
-        assert_eq!(full.mode, "hybrid");
+        assert_eq!(full.quantum.get(), 250);
+        assert_eq!(full.mode, GateMode::Hybrid);
         assert!(!full.random_faults);
         assert_eq!(full.extra_cmdline, "raft_bug=none");
-        assert_eq!(full.memory_mb, Some(512));
-        assert_eq!(full.max_frontier, Some(16));
+        assert_eq!(full.memory_mb.map(MemoryMb::get), Some(512));
+        assert_eq!(full.max_frontier.map(PositiveUsize::get), Some(16));
 
         let full_serialized = serde_json::to_value(&full).expect("full GateConfig must serialize");
         assert_eq!(full_serialized["memory_mb"], serde_json::json!(512));
         assert_eq!(full_serialized["max_frontier"], serde_json::json!(16));
+        assert_eq!(full_serialized["mode"], serde_json::json!("hybrid"));
+        assert_eq!(full_serialized["workload"], serde_json::json!("workday"));
 
         let unknown_field_json = r#"{
             "kernel": "vmlinux",
@@ -633,13 +538,36 @@ mod tests {
             serde_json::from_str::<GateConfig>(unknown_field_json).is_err(),
             "GateConfig must continue rejecting unknown fields"
         );
+
+        let invalid_overrides = [
+            ("workload", serde_json::json!("../escape")),
+            ("workload", serde_json::json!("")),
+            ("vms", serde_json::json!(0)),
+            ("rounds", serde_json::json!(0)),
+            ("branches", serde_json::json!(0)),
+            ("ticks", serde_json::json!(0)),
+            ("quantum", serde_json::json!(0)),
+            ("bootstrap_budget", serde_json::json!(0)),
+            ("mode", serde_json::json!("faults")),
+            ("memory_mb", serde_json::json!(0)),
+            ("memory_mb", serde_json::json!(usize::MAX)),
+            ("max_frontier", serde_json::json!(0)),
+        ];
+        for (field, bad_value) in invalid_overrides {
+            let mut mutated = full_serialized.clone();
+            mutated[field] = bad_value.clone();
+            assert!(
+                serde_json::from_value::<GateConfig>(mutated).is_err(),
+                "GateConfig deserialization must reject {field}={bad_value}"
+            );
+        }
     }
 
     #[test]
     fn command_passes_quantum_mode_random_faults_json_and_optional_extra_cmdline() {
         let mut config = sample_config();
-        config.quantum = 250;
-        config.mode = "hybrid".into();
+        config.quantum = PositiveU64::try_new(250).expect("positive");
+        config.mode = GateMode::Hybrid;
         config.random_faults = false;
 
         let without_extra = command(
@@ -703,8 +631,8 @@ mod tests {
             "raft_bug=fig8".to_string(),
         ]));
 
-        config.memory_mb = Some(512);
-        config.max_frontier = Some(16);
+        config.memory_mb = Some(MemoryMb::try_new(512).expect("valid memory"));
+        config.max_frontier = Some(PositiveUsize::try_new(16).expect("positive"));
         let with_memory_and_frontier = command(
             Path::new("/usr/bin/chaoscontrol-explore"),
             &config,
@@ -728,29 +656,23 @@ mod tests {
     }
 
     #[test]
-    fn validate_config_rejects_zero_or_overflow_optional_bounds() {
+    fn validate_config_rejects_aggregate_memory_overflow() {
         let mut config = sample_config();
         assert!(validate_config(&config).is_ok());
 
-        config.memory_mb = Some(512);
-        config.max_frontier = Some(16);
+        config.memory_mb = Some(MemoryMb::try_new(512).expect("valid"));
+        config.max_frontier = Some(PositiveUsize::try_new(16).expect("valid"));
         assert!(validate_config(&config).is_ok());
 
-        let mut zero_memory = sample_config();
-        zero_memory.memory_mb = Some(0);
-        assert!(validate_config(&zero_memory).is_err());
-
-        let mut overflow_memory = sample_config();
-        overflow_memory.memory_mb = Some(usize::MAX);
-        assert!(validate_config(&overflow_memory).is_err());
-
-        let mut zero_frontier = sample_config();
-        zero_frontier.max_frontier = Some(0);
-        assert!(validate_config(&zero_frontier).is_err());
+        let mut overflow_aggregate = sample_config();
+        overflow_aggregate.memory_mb = Some(MemoryMb::try_new(MAX_MEMORY_MB).expect("max valid"));
+        overflow_aggregate.vms =
+            PositiveUsize::try_new(2 * BYTES_PER_MIB).expect("positive vm count");
+        assert!(validate_config(&overflow_aggregate).is_err());
     }
 
     #[test]
-    fn validate_config_rejects_traversal_and_invalid_workloads() {
+    fn validate_workload_rejects_traversal_and_invalid_workloads() {
         let too_long = "w".repeat(MAX_WORKLOAD_LEN + 1);
         for bad in [
             "../escape",
@@ -767,10 +689,8 @@ mod tests {
             "non-ascii-\u{00e9}",
             too_long.as_str(),
         ] {
-            let mut config = sample_config();
-            config.workload = bad.to_string();
             let err =
-                validate_config(&config).expect_err(&format!("workload {bad:?} must be rejected"));
+                validate_workload(bad).expect_err(&format!("workload {bad:?} must be rejected"));
             assert!(
                 matches!(err, GateError::Run(_)),
                 "expected GateError::Run for workload {bad:?}, got {err:?}"
@@ -784,57 +704,8 @@ mod tests {
             "premature_commit",
             max_len.as_str(),
         ] {
-            let mut config = sample_config();
-            config.workload = good.to_string();
-            assert!(
-                validate_config(&config).is_ok(),
-                "valid workload {good:?} should pass"
-            );
-        }
-    }
-
-    #[test]
-    fn validate_config_rejects_zero_required_bounds_and_invalid_modes() {
-        let mut zero_vms = sample_config();
-        zero_vms.vms = 0;
-        assert!(validate_config(&zero_vms).is_err());
-
-        let mut zero_rounds = sample_config();
-        zero_rounds.rounds = 0;
-        assert!(validate_config(&zero_rounds).is_err());
-
-        let mut zero_branches = sample_config();
-        zero_branches.branches = 0;
-        assert!(validate_config(&zero_branches).is_err());
-
-        let mut zero_ticks = sample_config();
-        zero_ticks.ticks = 0;
-        assert!(validate_config(&zero_ticks).is_err());
-
-        let mut zero_quantum = sample_config();
-        zero_quantum.quantum = 0;
-        assert!(validate_config(&zero_quantum).is_err());
-
-        let mut zero_bootstrap = sample_config();
-        zero_bootstrap.bootstrap_budget = 0;
-        assert!(validate_config(&zero_bootstrap).is_err());
-
-        for bad_mode in ["", "faults", "random", "HYBRID", "fault-schedule "] {
-            let mut config = sample_config();
-            config.mode = bad_mode.to_string();
-            assert!(
-                validate_config(&config).is_err(),
-                "invalid mode {bad_mode:?} must be rejected"
-            );
-        }
-
-        for valid_mode in VALID_GATE_MODES {
-            let mut config = sample_config();
-            config.mode = valid_mode.to_string();
-            assert!(
-                validate_config(&config).is_ok(),
-                "valid mode {valid_mode:?} should pass"
-            );
+            let validated = validate_workload(good).expect("valid workload should pass");
+            assert_eq!(validated.as_str(), good);
         }
     }
 
@@ -854,11 +725,8 @@ mod tests {
     }
 
     #[test]
-    fn run_gate_rejects_identical_aliased_or_traversal_outputs_before_spawning() {
+    fn validate_output_dirs_rejects_identical_aliased_or_traversal_outputs() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let missing_explorer = dir.path().join("nonexistent-explorer-bin");
-        let config = sample_config();
-
         let target = dir.path().join("same-out");
         let target_dot = target.join(".");
         let target_slash = PathBuf::from(format!("{}/", target.display()));
@@ -876,7 +744,7 @@ mod tests {
         ];
 
         for (first, second) in aliased_pairs {
-            let err = run_gate(&missing_explorer, &config, first, second).expect_err(&format!(
+            let err = validate_output_dirs(first, second).expect_err(&format!(
                 "aliased pair ({}, {}) must be rejected",
                 first.display(),
                 second.display()
@@ -896,12 +764,12 @@ mod tests {
         }
         assert!(
             !target.exists(),
-            "run_gate must reject aliased outputs before creating directories or spawning"
+            "validate_output_dirs must reject aliased outputs before creating directories"
         );
 
         let traversal = dir.path().join("a").join("..").join("b");
         let distinct = dir.path().join("c");
-        let traversal_err = run_gate(&missing_explorer, &config, &traversal, &distinct)
+        let traversal_err = validate_output_dirs(&traversal, &distinct)
             .expect_err("parent traversal '..' in output dir must be rejected");
         match traversal_err {
             GateError::Run(message) => assert!(
@@ -912,7 +780,7 @@ mod tests {
         }
         assert!(
             !distinct.exists(),
-            "run_gate must reject traversal outputs before creating directories"
+            "validate_output_dirs must reject traversal outputs before creating directories"
         );
 
         #[cfg(unix)]
@@ -921,7 +789,7 @@ mod tests {
             std::fs::create_dir(&real_dir).expect("create real dir");
             let link_dir = dir.path().join("link");
             std::os::unix::fs::symlink(&real_dir, &link_dir).expect("create symlink");
-            let err = run_gate(&missing_explorer, &config, &real_dir, &link_dir)
+            let err = validate_output_dirs(&real_dir, &link_dir)
                 .expect_err("symlink-aliased outputs must be rejected");
             match err {
                 GateError::Run(message) => assert_eq!(

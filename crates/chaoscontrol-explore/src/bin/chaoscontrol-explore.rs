@@ -66,6 +66,9 @@ use chaoscontrol_explore::mutator::MutationConfig;
 use chaoscontrol_explore::report::{
     format_campaign_report, format_report, min_assertion_exercise_failures,
 };
+use chaoscontrol_explore::validated_config::{
+    GateMode, MemoryMb, PositiveU64, PositiveUsize, WorkloadName, BYTES_PER_MIB,
+};
 use chaoscontrol_fault::schedule::FaultSchedule;
 use chaoscontrol_protocol::COVERAGE_BITMAP_ADDR;
 use chaoscontrol_vmm::controller::DEFAULT_RANDOM_FAULTS;
@@ -233,60 +236,6 @@ fn mutation_config(schedule_diversity: bool, progress_budget: ProgressBudget) ->
     }
 }
 
-const MEBIBYTE_BYTES: usize = 1024 * 1024;
-
-fn parse_positive_usize(raw: &str) -> Result<usize, String> {
-    let value: usize = raw
-        .parse()
-        .map_err(|error| format!("invalid integer '{raw}': {error}"))?;
-    if value == 0 {
-        return Err("value must be at least 1".to_string());
-    }
-    Ok(value)
-}
-
-fn parse_gate_workload(raw: &str) -> Result<String, String> {
-    chaoscontrol_explore::repeatability_gate::validate_workload(raw)
-        .map(|()| raw.to_string())
-        .map_err(|error| error.to_string())
-}
-
-fn memory_mb_to_bytes(memory_mb: usize) -> Result<usize, String> {
-    if memory_mb == 0 {
-        return Err("memory_mb must be at least 1".to_string());
-    }
-    memory_mb
-        .checked_mul(MEBIBYTE_BYTES)
-        .ok_or_else(|| format!("memory_mb ({memory_mb}) overflows byte size"))
-}
-
-fn parse_memory_mb(raw: &str) -> Result<usize, String> {
-    let value = parse_positive_usize(raw)?;
-    let _ = memory_mb_to_bytes(value)?;
-    Ok(value)
-}
-
-fn estimated_memory_mb(vms: usize, memory_mb: usize) -> Result<usize, String> {
-    vms.checked_mul(memory_mb).ok_or_else(|| {
-        format!("estimated VM memory overflows ({vms} VMs * {memory_mb} MiB exceeds usize::MAX)")
-    })
-}
-
-fn estimated_campaign_memory_mb(
-    seeds: usize,
-    vms: usize,
-    memory_mb: usize,
-) -> Result<usize, String> {
-    seeds
-        .checked_mul(vms)
-        .and_then(|total_vms| total_vms.checked_mul(memory_mb))
-        .ok_or_else(|| {
-            format!(
-                "estimated campaign memory overflows ({seeds} seeds * {vms} VMs * {memory_mb} MiB exceeds usize::MAX)"
-            )
-        })
-}
-
 #[derive(Parser)]
 #[command(name = "chaoscontrol-explore")]
 #[command(about = "Coverage-guided exploration for ChaosControl VMM")]
@@ -317,27 +266,27 @@ enum Commands {
 
         /// Number of VMs per simulation.
         #[arg(short, long, default_value = "2")]
-        vms: usize,
+        vms: PositiveUsize,
 
         /// Total exploration rounds.
         #[arg(short, long, default_value = "100")]
-        rounds: u64,
+        rounds: PositiveU64,
 
         /// Branch factor (variants per round).
         #[arg(short, long, default_value = "8")]
-        branches: usize,
+        branches: PositiveUsize,
 
         /// Ticks per branch (ticks_per_branch).
         #[arg(short, long, default_value = "1000")]
-        ticks: u64,
+        ticks: PositiveU64,
 
         /// Scheduling quantum (exits per VM per round).
         #[arg(short, long, default_value = "100")]
-        quantum: u64,
+        quantum: PositiveU64,
 
         /// Number of vCPUs per VM (1 = single-CPU, 2+ = SMP).
         #[arg(long, default_value = "1")]
-        vcpus: usize,
+        vcpus: PositiveUsize,
 
         #[command(flatten)]
         smp_progress: SmpProgressArgs,
@@ -347,8 +296,8 @@ enum Commands {
         scheduling: String,
 
         /// Max frontier size.
-        #[arg(short, long, default_value = "50", value_parser = parse_positive_usize)]
-        max_frontier: usize,
+        #[arg(short, long, default_value = "50")]
+        max_frontier: PositiveUsize,
 
         /// Output directory for reports and bug artifacts.
         #[arg(short, long)]
@@ -372,13 +321,13 @@ enum Commands {
         /// fault-schedule: mutate fault schedules (original mode).
         /// input-tree:     branch at random_choice_index() decision points.
         /// hybrid:         alternate between both strategies.
-        #[arg(long, default_value = "fault-schedule")]
-        mode: String,
+        #[arg(long, value_enum, default_value_t = GateMode::FaultSchedule)]
+        mode: GateMode,
 
         /// Bootstrap tick budget (kernel boot + guest init).
         /// Exploration waits for setup_complete or this limit.
         #[arg(long, default_value = "10000")]
-        bootstrap_budget: u64,
+        bootstrap_budget: PositiveU64,
 
         /// Directory for determinism log files.
         ///
@@ -430,8 +379,8 @@ enum Commands {
         strict_memory: bool,
 
         /// Guest memory size per VM in MiB.
-        #[arg(long, default_value = "256", value_parser = parse_memory_mb)]
-        memory_mb: usize,
+        #[arg(long, default_value_t = MemoryMb::DEFAULT)]
+        memory_mb: MemoryMb,
 
         /// Run delta-debugging minimizer on each bug after exploration.
         #[arg(long)]
@@ -523,19 +472,19 @@ enum Commands {
 
         /// Number of VMs.
         #[arg(short, long, default_value = "2")]
-        vms: usize,
+        vms: PositiveUsize,
 
         /// Ticks per branch.
         #[arg(short, long, default_value = "1000")]
-        ticks: u64,
+        ticks: PositiveU64,
 
         /// Scheduling quantum.
         #[arg(short, long, default_value = "100")]
-        quantum: u64,
+        quantum: PositiveU64,
 
         /// Number of vCPUs per VM.
         #[arg(long, default_value = "1")]
-        vcpus: usize,
+        vcpus: PositiveUsize,
 
         #[command(flatten)]
         smp_progress: SmpProgressArgs,
@@ -554,11 +503,11 @@ enum Commands {
 
         /// Bootstrap tick budget.
         #[arg(long, default_value = "10000")]
-        bootstrap_budget: u64,
+        bootstrap_budget: PositiveU64,
 
         /// Guest memory size per VM in MiB.
-        #[arg(long, default_value = "256", value_parser = parse_memory_mb)]
-        memory_mb: usize,
+        #[arg(long, default_value_t = MemoryMb::DEFAULT)]
+        memory_mb: MemoryMb,
 
         /// Output file for minimized schedule.
         #[arg(short, long)]
@@ -589,7 +538,7 @@ enum Commands {
 
         /// Number of VMs.
         #[arg(short, long, default_value = "2")]
-        vms: usize,
+        vms: PositiveUsize,
 
         /// Ticks to run after bootstrap.
         #[arg(short, long, default_value = "1000")]
@@ -597,11 +546,11 @@ enum Commands {
 
         /// Scheduling quantum.
         #[arg(short, long, default_value = "100")]
-        quantum: u64,
+        quantum: PositiveU64,
 
         /// Number of vCPUs per VM.
         #[arg(long, default_value = "1")]
-        vcpus: usize,
+        vcpus: PositiveUsize,
 
         #[command(flatten)]
         smp_progress: SmpProgressArgs,
@@ -620,11 +569,11 @@ enum Commands {
 
         /// Bootstrap tick budget.
         #[arg(long, default_value = "10000")]
-        bootstrap_budget: u64,
+        bootstrap_budget: PositiveU64,
 
         /// Guest memory size per VM in MiB.
-        #[arg(long, default_value = "256", value_parser = parse_memory_mb)]
-        memory_mb: usize,
+        #[arg(long, default_value_t = MemoryMb::DEFAULT)]
+        memory_mb: MemoryMb,
 
         /// Show serial output from each VM.
         #[arg(long)]
@@ -643,8 +592,8 @@ enum Commands {
         debug_recording_profile: Option<String>,
 
         /// Capture a checkpoint every this many continuation ticks.
-        #[arg(long, requires = "debug_recording_output", value_parser = clap::value_parser!(u64).range(1..))]
-        debug_recording_checkpoint_interval: Option<u64>,
+        #[arg(long, requires = "debug_recording_output")]
+        debug_recording_checkpoint_interval: Option<PositiveU64>,
     },
 
     /// Run a multi-seed campaign.
@@ -667,27 +616,27 @@ enum Commands {
 
         /// Number of VMs per simulation.
         #[arg(short, long, default_value = "2")]
-        vms: usize,
+        vms: PositiveUsize,
 
         /// Total exploration rounds per seed.
         #[arg(short, long, default_value = "100")]
-        rounds: u64,
+        rounds: PositiveU64,
 
         /// Branch factor (variants per round).
         #[arg(short, long, default_value = "8")]
-        branches: usize,
+        branches: PositiveUsize,
 
         /// Ticks per branch.
         #[arg(short, long, default_value = "1000")]
-        ticks: u64,
+        ticks: PositiveU64,
 
         /// Scheduling quantum (exits per VM per round).
         #[arg(short, long, default_value = "100")]
-        quantum: u64,
+        quantum: PositiveU64,
 
         /// Number of vCPUs per VM.
         #[arg(long, default_value = "1")]
-        vcpus: usize,
+        vcpus: PositiveUsize,
 
         #[command(flatten)]
         smp_progress: SmpProgressArgs,
@@ -697,8 +646,8 @@ enum Commands {
         scheduling: String,
 
         /// Max frontier size.
-        #[arg(short, long, default_value = "50", value_parser = parse_positive_usize)]
-        max_frontier: usize,
+        #[arg(short, long, default_value = "50")]
+        max_frontier: PositiveUsize,
 
         /// Output directory for reports and per-seed artifacts (required).
         #[arg(short, long)]
@@ -713,16 +662,16 @@ enum Commands {
         extra_cmdline: Option<String>,
 
         /// Exploration mode: "fault-schedule", "input-tree", or "hybrid".
-        #[arg(long, default_value = "fault-schedule")]
-        mode: String,
+        #[arg(long, value_enum, default_value_t = GateMode::FaultSchedule)]
+        mode: GateMode,
 
         /// Bootstrap tick budget.
         #[arg(long, default_value = "10000")]
-        bootstrap_budget: u64,
+        bootstrap_budget: PositiveU64,
 
         /// Number of seeds to run in parallel.
         #[arg(long, default_value = "4")]
-        campaign_seeds: usize,
+        campaign_seeds: PositiveUsize,
 
         /// Explicit comma-separated seed list (overrides --seed + --campaign-seeds).
         #[arg(long, value_delimiter = ',')]
@@ -1299,8 +1248,8 @@ enum Commands {
         #[arg(long)]
         initrd: String,
         /// Workload name recorded in the receipt.
-        #[arg(long, value_parser = parse_gate_workload)]
-        workload: String,
+        #[arg(long)]
+        workload: WorkloadName,
         /// Extra guest cmdline, including any `raft_bug=` selector.
         #[arg(long, default_value = "")]
         extra_cmdline: String,
@@ -1308,37 +1257,37 @@ enum Commands {
         #[arg(long, default_value_t = 42)]
         seed: u64,
         /// Rounds per run.
-        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u64).range(1..))]
-        rounds: u64,
+        #[arg(long, default_value = "3")]
+        rounds: PositiveU64,
         /// Branches per round.
-        #[arg(long, default_value_t = 4, value_parser = parse_positive_usize)]
-        branches: usize,
+        #[arg(long, default_value = "4")]
+        branches: PositiveUsize,
         /// Ticks per branch.
-        #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..))]
-        ticks: u64,
+        #[arg(long, default_value = "1000")]
+        ticks: PositiveU64,
         /// Scheduling quantum (exits per VM per round).
-        #[arg(long, default_value_t = chaoscontrol_explore::repeatability_gate::DEFAULT_GATE_QUANTUM, value_parser = clap::value_parser!(u64).range(1..))]
-        quantum: u64,
+        #[arg(long, default_value_t = chaoscontrol_explore::repeatability_gate::DEFAULT_GATE_QUANTUM)]
+        quantum: PositiveU64,
         /// Exploration mode: "fault-schedule", "input-tree", or "hybrid".
-        #[arg(long, default_value = chaoscontrol_explore::repeatability_gate::DEFAULT_GATE_MODE, value_parser = chaoscontrol_explore::repeatability_gate::VALID_GATE_MODES)]
-        mode: String,
+        #[arg(long, value_enum, default_value_t = chaoscontrol_explore::repeatability_gate::DEFAULT_GATE_MODE)]
+        mode: GateMode,
         /// Inject seed-derived random faults in every branch in addition to
         /// its schedule. Defaults to true; `--random-faults false` is the
         /// explicit opt-out.
         #[arg(long, default_value_t = DEFAULT_RANDOM_FAULTS, action = ArgAction::Set)]
         random_faults: bool,
         /// Bootstrap budget.
-        #[arg(long, default_value_t = 5000, value_parser = clap::value_parser!(u64).range(1..))]
-        bootstrap_budget: u64,
+        #[arg(long, default_value = "5000")]
+        bootstrap_budget: PositiveU64,
         /// VM count.
-        #[arg(long, default_value_t = 1, value_parser = parse_positive_usize)]
-        vms: usize,
+        #[arg(long, default_value = "1")]
+        vms: PositiveUsize,
         /// Optional guest memory size per VM in MiB (falls back to `run` default when omitted).
-        #[arg(long, value_parser = parse_memory_mb)]
-        memory_mb: Option<usize>,
+        #[arg(long)]
+        memory_mb: Option<MemoryMb>,
         /// Optional maximum frontier size (falls back to `run` default when omitted).
-        #[arg(long, value_parser = parse_positive_usize)]
-        max_frontier: Option<usize>,
+        #[arg(long)]
+        max_frontier: Option<PositiveUsize>,
         /// Root directory for both run outputs.
         #[arg(long)]
         output_root: String,
@@ -3153,20 +3102,20 @@ fn cmd_run(
     kernel: String,
     initrd: Option<String>,
     seed: u64,
-    vms: usize,
-    rounds: u64,
-    branches: usize,
-    ticks: u64,
-    quantum: u64,
-    vcpus: usize,
+    vms: PositiveUsize,
+    rounds: PositiveU64,
+    branches: PositiveUsize,
+    ticks: PositiveU64,
+    quantum: PositiveU64,
+    vcpus: PositiveUsize,
     smp_progress: SmpProgressArgs,
     scheduling: String,
-    max_frontier: usize,
+    max_frontier: PositiveUsize,
     output: Option<String>,
     disk_image: Option<String>,
     extra_cmdline: Option<String>,
-    mode: String,
-    bootstrap_budget: u64,
+    mode: GateMode,
+    bootstrap_budget: PositiveU64,
     dlog: Option<String>,
     dlog_register_interval: u64,
     dlog_memory_hash: bool,
@@ -3177,7 +3126,7 @@ fn cmd_run(
     havoc_mutations: Vec<u32>,
     stale_round_limit: u64,
     strict_memory: bool,
-    memory_mb: usize,
+    memory_mb: MemoryMb,
     auto_minimize: bool,
     dashboard: bool,
     dashboard_port: u16,
@@ -3192,16 +3141,13 @@ fn cmd_run(
     random_faults: bool,
     json: bool,
 ) {
-    let (smp_progress_mode, smp_progress_budget) = smp_progress.resolve_or_exit(vcpus);
+    let (smp_progress_mode, smp_progress_budget) = smp_progress.resolve_or_exit(vcpus.get());
     eprintln!("SMP progress: {smp_progress_mode:?}, budget {smp_progress_budget:?}");
     let scheduling_strategy = scheduling_strategy(&scheduling, smp_progress_budget);
-    let memory_size = memory_mb_to_bytes(memory_mb).unwrap_or_else(|error| {
-        eprintln!("Error: {error}");
-        std::process::exit(EXIT_ERROR);
-    });
+    let memory_size = memory_mb.bytes();
     let mut vm_config = VmConfig {
         memory_size,
-        num_vcpus: vcpus,
+        num_vcpus: vcpus.get(),
         smp_progress_mode,
         smp_progress_budget,
         scheduling_strategy,
@@ -3223,7 +3169,7 @@ fn cmd_run(
                 eprintln!("Error: unknown scenario family '{}'. Available: network-ring, volatile-write-ring, degraded-io-ring", name);
                 std::process::exit(EXIT_ERROR);
             });
-        chaoscontrol_fault::scenario::ScenarioConfig::new(family, vms, scenario_phase_ticks, scenario_turns)
+        chaoscontrol_fault::scenario::ScenarioConfig::new(family, vms.get(), scenario_phase_ticks, scenario_turns)
     });
 
     // Validate inputs
@@ -3283,9 +3229,10 @@ fn cmd_run(
     }
 
     // Memory check
-    let vm_memory_mb = memory_mb;
-    let estimated_mb = estimated_memory_mb(vms, vm_memory_mb).unwrap_or_else(|error| {
-        eprintln!("Error: {error}");
+    let estimated_mb = memory_mb.aggregate_mb(vms).unwrap_or_else(|| {
+        eprintln!(
+            "Error: estimated VM memory overflows ({vms} VMs * {memory_mb} MiB exceeds usize::MAX)"
+        );
         std::process::exit(EXIT_ERROR);
     });
     if let Err(e) = chaoscontrol_explore::memory::check_memory(estimated_mb, strict_memory) {
@@ -3293,40 +3240,28 @@ fn cmd_run(
         std::process::exit(EXIT_ERROR);
     }
 
-    // Parse exploration mode
-    let exploration_mode = match mode.as_str() {
-        "fault-schedule" | "faults" | "fs" => ExplorationMode::FaultSchedule,
-        "input-tree" | "inputs" | "it" => ExplorationMode::InputTree,
-        "hybrid" | "both" => ExplorationMode::Hybrid,
-        other => {
-            eprintln!(
-                "Error: unknown exploration mode '{}'. Use 'fault-schedule', 'input-tree', or 'hybrid'.",
-                other
-            );
-            std::process::exit(EXIT_ERROR);
-        }
-    };
+    let exploration_mode = mode.into_exploration_mode();
 
     // Build configuration
     let smp = vm_config.num_vcpus > 1;
     let config = ExplorerConfig {
-        num_vms: vms,
+        num_vms: vms.get(),
         vm_config,
         kernel_path: kernel.clone(),
         initrd_path: initrd.clone(),
         seed,
-        branch_factor: branches,
-        ticks_per_branch: ticks,
-        max_rounds: rounds,
-        max_frontier,
-        quantum,
+        branch_factor: branches.get(),
+        ticks_per_branch: ticks.get(),
+        max_rounds: rounds.get(),
+        max_frontier: max_frontier.get(),
+        quantum: quantum.get(),
         scheduling_strategy,
         mutation: mutation_config(smp, smp_progress_budget),
         exploration_mode,
         coverage_gpa: COVERAGE_BITMAP_ADDR,
         output_dir: output.clone(),
         disk_image_path: disk_image.clone(),
-        bootstrap_budget,
+        bootstrap_budget: bootstrap_budget.get(),
         dlog_dir: dlog.as_ref().map(std::path::PathBuf::from),
         dlog_register_interval,
         dlog_memory_hash,
@@ -3447,7 +3382,7 @@ fn cmd_run(
             std::process::exit(EXIT_ERROR);
         }
     };
-    let assertion_summary = match validate_exploration_output(&report, vms) {
+    let assertion_summary = match validate_exploration_output(&report, vms.get()) {
         Ok(summary) => summary,
         Err(error) => {
             eprintln!("Exploration evidence is invalid: {error}");
@@ -3483,10 +3418,15 @@ fn cmd_run(
 
     // Save output if requested.
     if let Some(ref output_dir) = output {
-        if let Err(error) =
-            persist_exploration_outputs(output_dir, &report, &formatted, &assertion_summary, vms)
-                .and_then(|()| persist_marker_coverage(output_dir, &marker_coverage))
-                .and_then(|()| persist_run_summary(output_dir, &run_summary_json))
+        if let Err(error) = persist_exploration_outputs(
+            output_dir,
+            &report,
+            &formatted,
+            &assertion_summary,
+            vms.get(),
+        )
+        .and_then(|()| persist_marker_coverage(output_dir, &marker_coverage))
+        .and_then(|()| persist_run_summary(output_dir, &run_summary_json))
         {
             eprintln!("Exploration output failed: {error}");
             std::process::exit(EXIT_ERROR);
@@ -3549,21 +3489,21 @@ fn cmd_campaign(
     kernel: String,
     initrd: Option<String>,
     seed: u64,
-    vms: usize,
-    rounds: u64,
-    branches: usize,
-    ticks: u64,
-    quantum: u64,
-    vcpus: usize,
+    vms: PositiveUsize,
+    rounds: PositiveU64,
+    branches: PositiveUsize,
+    ticks: PositiveU64,
+    quantum: PositiveU64,
+    vcpus: PositiveUsize,
     smp_progress: SmpProgressArgs,
     scheduling: String,
-    max_frontier: usize,
+    max_frontier: PositiveUsize,
     output: String,
     disk_image: Option<String>,
     extra_cmdline: Option<String>,
-    mode: String,
-    bootstrap_budget: u64,
-    campaign_seeds: usize,
+    mode: GateMode,
+    bootstrap_budget: PositiveU64,
+    campaign_seeds: PositiveUsize,
     seeds: Option<Vec<u64>>,
     workers: usize,
     workers_per_seed: usize,
@@ -3584,11 +3524,11 @@ fn cmd_campaign(
     frontier_policy: FrontierPolicy,
     random_faults: bool,
 ) {
-    let (smp_progress_mode, smp_progress_budget) = smp_progress.resolve_or_exit(vcpus);
+    let (smp_progress_mode, smp_progress_budget) = smp_progress.resolve_or_exit(vcpus.get());
     eprintln!("SMP progress: {smp_progress_mode:?}, budget {smp_progress_budget:?}");
     let scheduling_strategy = scheduling_strategy(&scheduling, smp_progress_budget);
     let mut vm_config = VmConfig {
-        num_vcpus: vcpus,
+        num_vcpus: vcpus.get(),
         smp_progress_mode,
         smp_progress_budget,
         scheduling_strategy,
@@ -3603,7 +3543,7 @@ fn cmd_campaign(
                 eprintln!("Error: unknown scenario family '{}'. Available: network-ring, volatile-write-ring, degraded-io-ring", name);
                 std::process::exit(EXIT_ERROR);
             });
-        chaoscontrol_fault::scenario::ScenarioConfig::new(family, vms, scenario_phase_ticks, scenario_turns)
+        chaoscontrol_fault::scenario::ScenarioConfig::new(family, vms.get(), scenario_phase_ticks, scenario_turns)
     });
 
     // Start dashboard if requested.
@@ -3643,12 +3583,12 @@ fn cmd_campaign(
     }
 
     // Compute effective workers per seed.
-    let seed_list_len = seeds.as_ref().map_or(campaign_seeds, |s| s.len());
+    let seed_list_len = seeds.as_ref().map_or(campaign_seeds.get(), |s| s.len());
     let effective_workers_per_seed = if workers_per_seed == 0 {
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
-        let auto = (cores / seed_list_len.saturating_mul(vms).max(1)).max(1);
+        let auto = (cores / seed_list_len.saturating_mul(vms.get()).max(1)).max(1);
         eprintln!(
             "Auto workers-per-seed: {} ({} cores / ({} seeds × {} VMs))",
             auto, cores, seed_list_len, vms
@@ -3659,10 +3599,14 @@ fn cmd_campaign(
     };
 
     // Memory check
-    let vm_memory_mb = vm_config.memory_size / MEBIBYTE_BYTES;
-    let estimated_mb =
-        estimated_campaign_memory_mb(seed_list_len, vms, vm_memory_mb).unwrap_or_else(|error| {
-            eprintln!("Error: {error}");
+    let vm_memory_mb =
+        MemoryMb::try_new(vm_config.memory_size / BYTES_PER_MIB).unwrap_or(MemoryMb::DEFAULT);
+    let estimated_mb = vm_memory_mb
+        .campaign_aggregate_mb(seed_list_len, vms)
+        .unwrap_or_else(|| {
+            eprintln!(
+                "Error: estimated campaign memory overflows ({seed_list_len} seeds * {vms} VMs * {vm_memory_mb} MiB exceeds usize::MAX)"
+            );
             std::process::exit(EXIT_ERROR);
         });
     if let Err(e) = chaoscontrol_explore::memory::check_memory(estimated_mb, strict_memory) {
@@ -3670,35 +3614,27 @@ fn cmd_campaign(
         std::process::exit(EXIT_ERROR);
     }
 
-    let exploration_mode = match mode.as_str() {
-        "fault-schedule" => ExplorationMode::FaultSchedule,
-        "input-tree" => ExplorationMode::InputTree,
-        "hybrid" => ExplorationMode::Hybrid,
-        other => {
-            eprintln!("Error: unknown exploration mode: {}", other);
-            std::process::exit(EXIT_ERROR);
-        }
-    };
+    let exploration_mode = mode.into_exploration_mode();
 
     let smp = vm_config.num_vcpus > 1;
     let base_config = ExplorerConfig {
-        num_vms: vms,
+        num_vms: vms.get(),
         vm_config,
         kernel_path: kernel,
         initrd_path: initrd,
         seed, // overridden per-seed by CampaignRunner
-        branch_factor: branches,
-        ticks_per_branch: ticks,
-        max_rounds: rounds,
-        max_frontier,
-        quantum,
+        branch_factor: branches.get(),
+        ticks_per_branch: ticks.get(),
+        max_rounds: rounds.get(),
+        max_frontier: max_frontier.get(),
+        quantum: quantum.get(),
         scheduling_strategy,
         mutation: mutation_config(smp, smp_progress_budget),
         exploration_mode,
         coverage_gpa: COVERAGE_BITMAP_ADDR,
         output_dir: None, // set per-seed by CampaignRunner
         disk_image_path: disk_image,
-        bootstrap_budget,
+        bootstrap_budget: bootstrap_budget.get(),
         dlog_dir: None,
         dlog_register_interval: 0,
         dlog_memory_hash: false,
@@ -3719,7 +3655,7 @@ fn cmd_campaign(
         random_faults,
     };
 
-    let seed_list = match generate_seeds(seed, campaign_seeds, seeds.as_deref()) {
+    let seed_list = match generate_seeds(seed, campaign_seeds.get(), seeds.as_deref()) {
         Ok(seed_list) => seed_list,
         Err(error) => {
             eprintln!("Error: {error}");
@@ -4561,27 +4497,24 @@ fn cmd_minimize(
     initrd: Option<String>,
     bug_path: String,
     seed: u64,
-    vms: usize,
-    ticks: u64,
-    quantum: u64,
-    vcpus: usize,
+    vms: PositiveUsize,
+    ticks: PositiveU64,
+    quantum: PositiveU64,
+    vcpus: PositiveUsize,
     smp_progress: SmpProgressArgs,
     scheduling: String,
     disk_image: Option<String>,
     extra_cmdline: Option<String>,
-    bootstrap_budget: u64,
-    memory_mb: usize,
+    bootstrap_budget: PositiveU64,
+    memory_mb: MemoryMb,
     output: Option<String>,
 ) {
-    let (smp_progress_mode, smp_progress_budget) = smp_progress.resolve_or_exit(vcpus);
+    let (smp_progress_mode, smp_progress_budget) = smp_progress.resolve_or_exit(vcpus.get());
     let scheduling_strategy = scheduling_strategy(&scheduling, smp_progress_budget);
-    let memory_size = memory_mb_to_bytes(memory_mb).unwrap_or_else(|error| {
-        eprintln!("Error: {error}");
-        std::process::exit(EXIT_ERROR);
-    });
+    let memory_size = memory_mb.bytes();
     let mut vm_config = VmConfig {
         memory_size,
-        num_vcpus: vcpus,
+        num_vcpus: vcpus.get(),
         smp_progress_mode,
         smp_progress_budget,
         scheduling_strategy,
@@ -4618,16 +4551,16 @@ fn cmd_minimize(
     bug.snapshot = load_replay_parent_snapshot(&bug_path, &serialized_bug).map(std::sync::Arc::new);
 
     let config = MinimizeConfig {
-        num_vms: vms,
+        num_vms: vms.get(),
         vm_config,
         kernel_path: kernel.clone(),
         initrd_path: initrd.clone(),
         seed,
-        quantum,
+        quantum: quantum.get(),
         scheduling_strategy,
-        ticks_per_branch: ticks,
+        ticks_per_branch: ticks.get(),
         disk_image_path: disk_image.clone(),
-        bootstrap_budget,
+        bootstrap_budget: bootstrap_budget.get(),
         coverage_gpa: COVERAGE_BITMAP_ADDR,
     };
 
@@ -4851,33 +4784,30 @@ fn cmd_reproduce(
     initrd: Option<String>,
     bug_path: String,
     seed: u64,
-    vms: usize,
+    vms: PositiveUsize,
     ticks: u64,
-    quantum: u64,
-    vcpus: usize,
+    quantum: PositiveU64,
+    vcpus: PositiveUsize,
     smp_progress: SmpProgressArgs,
     scheduling: String,
     disk_image: Option<String>,
     extra_cmdline: Option<String>,
-    bootstrap_budget: u64,
-    memory_mb: usize,
+    bootstrap_budget: PositiveU64,
+    memory_mb: MemoryMb,
     show_serial: bool,
     verdict_output: Option<String>,
     debug_recording_output: Option<String>,
     debug_recording_profile: Option<String>,
-    debug_recording_checkpoint_interval: Option<u64>,
+    debug_recording_checkpoint_interval: Option<PositiveU64>,
 ) {
     use chaoscontrol_fault::oracle::Verdict;
     use chaoscontrol_vmm::controller::{SimulationConfig, SimulationController};
-    let (smp_progress_mode, smp_progress_budget) = smp_progress.resolve_or_exit(vcpus);
+    let (smp_progress_mode, smp_progress_budget) = smp_progress.resolve_or_exit(vcpus.get());
     let scheduling_strategy = scheduling_strategy(&scheduling, smp_progress_budget);
-    let memory_size = memory_mb_to_bytes(memory_mb).unwrap_or_else(|error| {
-        eprintln!("Error: {error}");
-        std::process::exit(EXIT_ERROR);
-    });
+    let memory_size = memory_mb.bytes();
     let mut vm_config = VmConfig {
         memory_size,
-        num_vcpus: vcpus,
+        num_vcpus: vcpus.get(),
         smp_progress_mode,
         smp_progress_budget,
         scheduling_strategy,
@@ -4915,7 +4845,7 @@ fn cmd_reproduce(
     let (replay_parent_snapshot, mut snapshot_validation) =
         load_replay_parent_snapshot_for_verdict(&bug_path, &serialized_bug);
     if let Some(snapshot) = replay_parent_snapshot.as_ref() {
-        if let Err(error) = snapshot.validate_assertion_evidence(vms, &target_identity) {
+        if let Err(error) = snapshot.validate_assertion_evidence(vms.get(), &target_identity) {
             snapshot_validation.status =
                 chaoscontrol_explore::replay_verdict::SnapshotValidationStatus::InvalidRef;
             snapshot_validation.diagnostic = Some(format!(
@@ -4984,8 +4914,8 @@ fn cmd_reproduce(
                 .expect("validated parent")
                 .tick,
             ticks,
-            debug_recording_checkpoint_interval.unwrap_or(0),
-            vms,
+            debug_recording_checkpoint_interval.map_or(0, PositiveU64::get),
+            vms.get(),
             recording_memory_bytes,
             recording_limits,
         ) {
@@ -5044,12 +4974,12 @@ fn cmd_reproduce(
 
     // Create simulation controller
     let sim_config = SimulationConfig {
-        num_vms: vms,
+        num_vms: vms.get(),
         vm_config,
         kernel_path: kernel.clone(),
         initrd_path: initrd.clone(),
         seed,
-        quantum,
+        quantum: quantum.get(),
         schedule: FaultSchedule::new(), // empty during bootstrap
         disk_image_path: disk_image,
         bootstrap_budget: None,
@@ -5075,7 +5005,7 @@ fn cmd_reproduce(
         snapshot
     } else {
         // Bootstrap
-        if let Err(e) = controller.run_until_setup_complete(bootstrap_budget) {
+        if let Err(e) = controller.run_until_setup_complete(bootstrap_budget.get()) {
             eprintln!("Error: bootstrap failed: {}", e);
             std::process::exit(1);
         }
@@ -5094,7 +5024,7 @@ fn cmd_reproduce(
         }
     };
 
-    if let Err(error) = snapshot.validate_assertion_evidence(vms, &target_identity) {
+    if let Err(error) = snapshot.validate_assertion_evidence(vms.get(), &target_identity) {
         eprintln!("Error: replay snapshot assertion identity mismatch: {error:?}");
         std::process::exit(EXIT_ERROR);
     }
@@ -5159,7 +5089,8 @@ fn cmd_reproduce(
                 initrd_path: config.initrd_path.clone(),
                 quantum: config.quantum,
                 checkpoint_interval: debug_recording_checkpoint_interval
-                    .expect("required recording cadence"),
+                    .expect("required recording cadence")
+                    .get(),
                 disk_image_path: config.disk_image_path.clone(),
                 random_faults: config.random_faults,
             },
@@ -5627,8 +5558,7 @@ fn cmd_repeatability_gate(
     json: bool,
 ) {
     use chaoscontrol_explore::repeatability_gate::{
-        default_outputs, exit_status, run_gate, validate_config, validate_output_dirs,
-        write_receipt,
+        default_outputs, exit_status, run_gate, validate_config, write_receipt,
     };
     if let Err(error) = validate_config(&config) {
         eprintln!("Error: {error}");
@@ -5641,12 +5571,14 @@ fn cmd_repeatability_gate(
             std::process::exit(2);
         }
     };
-    let (first, second) = default_outputs(std::path::Path::new(&output_root), &config.workload);
-    if let Err(error) = validate_output_dirs(&first, &second) {
-        eprintln!("Error: {error}");
-        std::process::exit(2);
-    }
-    for output in [&first, &second] {
+    let outputs = match default_outputs(std::path::Path::new(&output_root), &config.workload) {
+        Ok(outputs) => outputs,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            std::process::exit(2);
+        }
+    };
+    for output in [outputs.first(), outputs.second()] {
         if output.exists() {
             if let Err(error) = std::fs::remove_dir_all(output) {
                 eprintln!("Error: clear {}: {error}", output.display());
@@ -5654,7 +5586,7 @@ fn cmd_repeatability_gate(
             }
         }
     }
-    let receipt = match run_gate(&explorer, &config, &first, &second) {
+    let receipt = match run_gate(&explorer, &config, &outputs) {
         Ok(receipt) => receipt,
         Err(error) => {
             eprintln!("Error: {error}");
@@ -5949,8 +5881,11 @@ mod tests {
             } => {
                 assert_eq!(debug_recording_output.as_deref(), Some("session"));
                 assert_eq!(debug_recording_profile.as_deref(), Some("exact-local-v1"));
-                assert_eq!(debug_recording_checkpoint_interval, Some(7));
-                assert_eq!((vcpus, quantum), (2, 37));
+                assert_eq!(
+                    debug_recording_checkpoint_interval.map(PositiveU64::get),
+                    Some(7)
+                );
+                assert_eq!((vcpus.get(), quantum.get()), (2, 37));
             }
             _ => panic!("expected reproduction"),
         }
@@ -6439,8 +6374,8 @@ mod tests {
                 json,
                 ..
             } => {
-                assert_eq!(quantum, 100);
-                assert_eq!(mode, "fault-schedule");
+                assert_eq!(quantum.get(), 100);
+                assert_eq!(mode, GateMode::FaultSchedule);
                 assert_eq!(random_faults, DEFAULT_RANDOM_FAULTS);
                 assert_eq!(memory_mb, None);
                 assert_eq!(max_frontier, None);
@@ -6476,11 +6411,11 @@ mod tests {
                 json,
                 ..
             } => {
-                assert_eq!(quantum, 250);
-                assert_eq!(mode, "hybrid");
+                assert_eq!(quantum.get(), 250);
+                assert_eq!(mode, GateMode::Hybrid);
                 assert!(!random_faults);
-                assert_eq!(memory_mb, Some(512));
-                assert_eq!(max_frontier, Some(16));
+                assert_eq!(memory_mb.map(MemoryMb::get), Some(512));
+                assert_eq!(max_frontier.map(PositiveUsize::get), Some(16));
                 assert!(json);
             }
             _ => panic!("expected repeatability-gate"),
@@ -6615,17 +6550,93 @@ mod tests {
 
     #[test]
     fn checked_memory_helpers_reject_overflow_and_zero() {
-        assert_eq!(memory_mb_to_bytes(256), Ok(256 * MEBIBYTE_BYTES));
-        assert!(memory_mb_to_bytes(0).is_err());
-        assert!(memory_mb_to_bytes(usize::MAX / MEBIBYTE_BYTES + 1).is_err());
-        assert!(memory_mb_to_bytes(usize::MAX).is_err());
+        let mem_256 = MemoryMb::try_new(256).expect("256 MiB is valid");
+        assert_eq!(mem_256.bytes(), 256 * BYTES_PER_MIB);
+        assert!(MemoryMb::try_new(0).is_err());
+        assert!(MemoryMb::try_new(usize::MAX / BYTES_PER_MIB + 1).is_err());
+        assert!(MemoryMb::try_new(usize::MAX).is_err());
 
-        assert_eq!(estimated_memory_mb(4, 256), Ok(1024));
-        assert!(estimated_memory_mb(usize::MAX / 2 + 1, 2).is_err());
-        assert!(estimated_memory_mb(usize::MAX, 256).is_err());
+        assert_eq!(
+            mem_256.aggregate_mb(PositiveUsize::try_new(4).unwrap()),
+            Some(1024)
+        );
+        assert_eq!(
+            MemoryMb::try_new(2)
+                .unwrap()
+                .aggregate_mb(PositiveUsize::try_new(usize::MAX / 2 + 1).unwrap()),
+            None
+        );
+        assert_eq!(
+            mem_256.aggregate_mb(PositiveUsize::try_new(usize::MAX).unwrap()),
+            None
+        );
 
-        assert_eq!(estimated_campaign_memory_mb(4, 3, 256), Ok(3072));
-        assert!(estimated_campaign_memory_mb(usize::MAX / 2 + 1, 2, 1).is_err());
-        assert!(estimated_campaign_memory_mb(2, 2, usize::MAX / 2 + 1).is_err());
+        assert_eq!(
+            mem_256.campaign_aggregate_mb(4, PositiveUsize::try_new(3).unwrap()),
+            Some(3072)
+        );
+        assert_eq!(
+            MemoryMb::try_new(1)
+                .unwrap()
+                .campaign_aggregate_mb(usize::MAX / 2 + 1, PositiveUsize::try_new(2).unwrap()),
+            None
+        );
+        assert_eq!(
+            MemoryMb::try_new(usize::MAX / BYTES_PER_MIB)
+                .unwrap()
+                .campaign_aggregate_mb(2, PositiveUsize::try_new(BYTES_PER_MIB).unwrap()),
+            None
+        );
+    }
+
+    #[test]
+    fn shared_validated_bounds_and_gate_mode_enforce_across_subcommands() {
+        for base in [
+            &["run", "--kernel", "vmlinux"][..],
+            &["campaign", "--kernel", "vmlinux", "--output", "/tmp/out"][..],
+        ] {
+            for invalid in [
+                ["--vms", "0"],
+                ["--rounds", "0"],
+                ["--branches", "0"],
+                ["--ticks", "0"],
+                ["--quantum", "0"],
+                ["--vcpus", "0"],
+                ["--bootstrap-budget", "0"],
+            ] {
+                let mut args = base.to_vec();
+                args.extend(invalid);
+                let error = parse(&args)
+                    .err()
+                    .unwrap_or_else(|| panic!("{base:?} must reject {invalid:?}"));
+                assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+            }
+
+            let mut bad_mode = base.to_vec();
+            bad_mode.extend(["--mode", "invalid-mode"]);
+            let error = parse(&bad_mode)
+                .err()
+                .unwrap_or_else(|| panic!("{base:?} must reject invalid --mode"));
+            assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
+        }
+
+        for base in [
+            &["minimize", "--kernel", "vmlinux", "--bug", "bug.json"][..],
+            &["reproduce", "--kernel", "vmlinux", "--bug", "bug.json"][..],
+        ] {
+            for invalid in [
+                ["--vms", "0"],
+                ["--quantum", "0"],
+                ["--vcpus", "0"],
+                ["--bootstrap-budget", "0"],
+            ] {
+                let mut args = base.to_vec();
+                args.extend(invalid);
+                let error = parse(&args)
+                    .err()
+                    .unwrap_or_else(|| panic!("{base:?} must reject {invalid:?}"));
+                assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+            }
+        }
     }
 }

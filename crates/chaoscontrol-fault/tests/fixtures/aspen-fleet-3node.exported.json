@@ -1,0 +1,182 @@
+{
+  "assertions": [
+    {
+      "assertion_id": "kiln-raft-fencing",
+      "category": "safety",
+      "description": "Kiln Raft claim fencing never grants overlapping active leases to two writers across partitions.",
+      "required": true,
+      "sdk_macro": "cc_assert_always"
+    },
+    {
+      "assertion_id": "aspen-molten-raft-consensus-snapshot",
+      "category": "safety",
+      "description": "Aspen/Molten Raft log agreement and snapshot integrity hold across crash, restart, and asymmetric partition.",
+      "required": true,
+      "sdk_macro": "cc_assert_always"
+    },
+    {
+      "assertion_id": "grub-trial-rollback",
+      "category": "safety",
+      "description": "Uncommitted trial boot generation rolls back cleanly to the last committed generation after power-cut.",
+      "required": true,
+      "sdk_macro": "cc_assert_always"
+    },
+    {
+      "assertion_id": "zero-downtime-drain",
+      "category": "liveness",
+      "description": "Rolling node drain completes without quorum loss or unserved control-plane requests.",
+      "required": true,
+      "sdk_macro": "cc_assert_sometimes"
+    },
+    {
+      "assertion_id": "mantle-cas-blake3-corruption-rejection",
+      "category": "safety",
+      "description": "Mantle CAS rejects corrupted on-disk blocks via BLAKE3 verification and never serves corrupted bytes.",
+      "required": true,
+      "sdk_macro": "cc_assert_always"
+    },
+    {
+      "assertion_id": "iroh-only-liveness",
+      "category": "liveness",
+      "description": "3-node fleet converges and serves quorum writes over Iroh-only transport with zero Tailscale interfaces.",
+      "required": true,
+      "sdk_macro": "cc_assert_sometimes"
+    }
+  ],
+  "cohort": {
+    "nodes": [
+      {
+        "ipv4": "10.0.0.1",
+        "name": "node-a",
+        "role": "control-plane-voter",
+        "services": [
+          "systemd",
+          "iroh-fleet",
+          "kiln-raft",
+          "mantle-cas",
+          "aspen-molten"
+        ],
+        "vm_id": 0
+      },
+      {
+        "ipv4": "10.0.0.2",
+        "name": "node-b",
+        "role": "control-plane-voter",
+        "services": [
+          "systemd",
+          "iroh-fleet",
+          "kiln-raft",
+          "mantle-cas",
+          "aspen-molten"
+        ],
+        "vm_id": 1
+      },
+      {
+        "ipv4": "10.0.0.3",
+        "name": "node-c",
+        "role": "control-plane-voter",
+        "services": [
+          "systemd",
+          "iroh-fleet",
+          "kiln-raft",
+          "mantle-cas",
+          "aspen-molten"
+        ],
+        "vm_id": 2
+      }
+    ]
+  },
+  "deploy_disk_fault_windows": [
+    {
+      "fault_variant": "DiskTornWrite",
+      "label": "torn write during onix deploy generation switch on node-b",
+      "length_bytes": 512,
+      "offset_bytes": 4096,
+      "phase": "onix-deploy-switch",
+      "target": 1,
+      "time_ns": 400000000,
+      "window_id": "deploy-switch-torn-write"
+    },
+    {
+      "fault_variant": "ProcessKill",
+      "label": "power-cut during GRUB trial boot before boot-commit",
+      "length_bytes": 0,
+      "offset_bytes": 0,
+      "phase": "boot-commit-trial",
+      "target": 1,
+      "time_ns": 450000000,
+      "window_id": "boot-commit-power-cut"
+    },
+    {
+      "fault_variant": "DiskCorruption",
+      "label": "corrupt Mantle CAS object bytes on node-c to verify BLAKE3 rejection",
+      "length_bytes": 64,
+      "offset_bytes": 8192,
+      "phase": "mantle-cas-write",
+      "target": 2,
+      "time_ns": 550000000,
+      "window_id": "mantle-cas-bitflip"
+    }
+  ],
+  "hypervisor": {
+    "bootstrap_budget": 10000,
+    "branches": 4,
+    "disk_image_package": ".#molten-cohort-disk-image",
+    "disk_mib_per_vm": 256,
+    "explorer_package": ".#chaoscontrol-vmm",
+    "initrd_package": ".#initrd-molten-cohort-node",
+    "kernel_package": ".#net-vmlinux",
+    "memory_mib_per_vm": 512,
+    "mode": "fault-schedule",
+    "progress_mode": "ExactSingleStep",
+    "quantum": 100,
+    "rounds": 8,
+    "scenario": "network-ring",
+    "seed": 42,
+    "ticks": 2000,
+    "vcpus_per_vm": 1
+  },
+  "network_fault_profile": {
+    "faults": [
+      {
+        "direction": "egress",
+        "disruption": "drop",
+        "duration_ns": 50000000,
+        "fault_variant": "NetworkDirectional",
+        "kind": "asymmetric-partition",
+        "label": "drop node-a -> node-c while node-c -> node-a stays open",
+        "node": 0,
+        "peer": 2,
+        "time_ns": 100000000
+      },
+      {
+        "direct_fallback_required": true,
+        "duration_ns": 75000000,
+        "fault_variant": "ProcessKill",
+        "kind": "relay-kill",
+        "label": "kill virtualized Iroh relay and require direct peer convergence",
+        "relay_target": "iroh-relay-virtual",
+        "time_ns": 200000000
+      },
+      {
+        "fault_variant": "PacketReorder",
+        "kind": "packet-reorder",
+        "label": "reorder virtio-net frames on node-b during Raft heartbeat exchange",
+        "target": 1,
+        "time_ns": 300000000,
+        "window_ns": 25000000
+      }
+    ],
+    "iroh_only_transport": true,
+    "relay_simulation_mode": "virtio-net-direct-plus-relay-vm",
+    "tailscale_allowed": false
+  },
+  "non_claims": [
+    "This profile declares pre-run cohort intent and does not prove that kernel, initrd, or disk artifact builds exist or succeeded.",
+    "Passing Nickel contract checks grants no release authority and does not prove guest correctness or deterministic replay.",
+    "Virtualized Iroh relay simulation and GRUB trial-boot hooks are subject to documented ChaosControl VMM upstream gaps until implemented."
+  ],
+  "profile_id": "aspen-fleet-3node-v1",
+  "schema": "chaoscontrol.onixos-fleet-cohort-profile.v1",
+  "scope": "pre-run OnixOS 3-node fleet cohort intent; not KVM availability, artifact build proof, guest correctness, or release authority"
+}

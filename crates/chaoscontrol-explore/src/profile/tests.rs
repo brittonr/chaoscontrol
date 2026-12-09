@@ -384,3 +384,18 @@ fn profile_loader_accepts_regular_files_and_rejects_symlinks() {
         assert!(super::load_run_profile(&link).is_err());
     }
 }
+
+#[test]
+fn onixos_fleet_cohort_profile_loader_validates_and_lowers() {
+    let fixture =
+        include_str!("../../../chaoscontrol-fault/tests/fixtures/aspen-fleet-3node.exported.json");
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("aspen-fleet-3node.json");
+    std::fs::write(&path, fixture).expect("write cohort profile");
+    let profile = super::load_onixos_fleet_cohort_profile(&path)
+        .expect("bounded loader must accept valid cohort profile");
+    let schedule = profile
+        .lower_to_fault_schedule()
+        .expect("cohort profile must lower cleanly");
+    assert_eq!(schedule.total(), 8);
+}

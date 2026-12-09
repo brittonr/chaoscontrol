@@ -24,6 +24,7 @@ pub mod evidence;
 mod evidence_tests;
 pub mod faults;
 pub mod mechanisms;
+pub mod onixos_cohort;
 pub mod oracle;
 mod oracle_event_validation;
 mod oracle_record_validation;

@@ -4,6 +4,7 @@
 mod evidence;
 mod fault_assertion;
 pub mod framework;
+pub mod onixos_fleet_cohort;
 mod scheduler_snapshot;
 mod virtio;
 

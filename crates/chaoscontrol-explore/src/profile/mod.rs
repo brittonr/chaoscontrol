@@ -5,6 +5,9 @@ mod schedule;
 mod tests;
 
 pub use campaign::{CampaignProfile, PreparedScenario};
+pub use chaoscontrol_fault::onixos_cohort::{
+    CohortProfileError, OnixosFleetCohortProfile, ONIXOS_FLEET_COHORT_PROFILE_SCHEMA,
+};
 pub use run::RunProfile;
 pub use schedule::FaultScheduleProfile;
 
@@ -87,6 +90,13 @@ pub fn load_fault_schedule_profile(
     path: &std::path::Path,
 ) -> std::io::Result<FaultScheduleProfile> {
     load_profile(path)
+}
+
+pub fn load_onixos_fleet_cohort_profile(
+    path: &std::path::Path,
+) -> std::io::Result<OnixosFleetCohortProfile> {
+    let input = crate::bounded_json::read_bounded_json(path, MAX_PROFILE_JSON_BYTES)?;
+    OnixosFleetCohortProfile::from_json_str(&input).map_err(std::io::Error::other)
 }
 
 fn load_profile<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> std::io::Result<T> {

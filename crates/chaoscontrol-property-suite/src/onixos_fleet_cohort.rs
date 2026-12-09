@@ -5,7 +5,7 @@
 //! fail-closed evaluator verifying that run assertion telemetry exercises and
 //! satisfies all 6 assertions with zero failures and zero Tailscale fallback.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use chaoscontrol_fault::onixos_cohort::{
@@ -138,6 +138,120 @@ impl CohortAssertionTelemetry {
             tailscale_fallback_detected,
             observed_network_interfaces,
         )
+    }
+
+    /// Parse local SDK JSONL output (`CHAOSCONTROL_SDK_LOCAL_OUTPUT`) emitted by
+    /// `chaoscontrol-onixos-cohort-guest` into [`CohortAssertionTelemetry`].
+    pub fn from_local_sdk_jsonl(jsonl: &str) -> Result<Self, String> {
+        let mut records_by_msg: BTreeMap<String, AssertionRecord> = BTreeMap::new();
+        let mut tailscale_fallback_detected = false;
+        let mut observed_network_interfaces = Vec::new();
+
+        for (idx, line) in jsonl.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let value: serde_json::Value = serde_json::from_str(trimmed)
+                .map_err(|e| format!("line {}: invalid JSON: {e}", idx + 1))?;
+
+            if let Some(assert_obj) = value.get("antithesis_assert") {
+                let hit = assert_obj
+                    .get("hit")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if !hit {
+                    continue;
+                }
+                let message = assert_obj
+                    .get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| format!("line {}: missing antithesis_assert.message", idx + 1))?
+                    .to_string();
+                let assert_type = assert_obj
+                    .get("assert_type")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("always");
+                let must_hit = assert_obj
+                    .get("must_hit")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(true);
+                let kind = match (assert_type, must_hit) {
+                    ("always", _) => AssertionKind::Always,
+                    ("sometimes", _) => AssertionKind::Sometimes,
+                    ("reachability", true) => AssertionKind::Reachable,
+                    ("reachability", false) => AssertionKind::Unreachable,
+                    _ => AssertionKind::Always,
+                };
+                let condition = assert_obj
+                    .get("condition")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+
+                let record = records_by_msg
+                    .entry(message.clone())
+                    .or_insert_with(|| AssertionRecord {
+                        message,
+                        kind,
+                        hit_count: 0,
+                        true_count: 0,
+                        false_count: 0,
+                        runs_hit: 1,
+                        runs_satisfied: 0,
+                        first_failure_run: None,
+                        last_failure_details: None,
+                        guest: "onixos-fleet-cohort".to_string(),
+                        category: match kind {
+                            AssertionKind::Always => "safety".to_string(),
+                            _ => "liveness".to_string(),
+                        },
+                        identity: None,
+                        compatibility_id: None,
+                        must_hit: Some(must_hit),
+                        catalog_tokens: BTreeSet::new(),
+                        vm_instances: BTreeSet::from([0]),
+                        process_instances: BTreeSet::new(),
+                        fallback_scope: None,
+                    });
+                record.hit_count = record.hit_count.saturating_add(1);
+                if condition {
+                    record.true_count = record.true_count.saturating_add(1);
+                    record.runs_satisfied = 1;
+                } else {
+                    record.false_count = record.false_count.saturating_add(1);
+                    if record.first_failure_run.is_none() {
+                        record.first_failure_run = Some(1);
+                    }
+                }
+            }
+
+            if let Some(event_obj) = value.get("chaoscontrol_event").or_else(|| value.get("event")) {
+                let details = event_obj.get("details").unwrap_or(event_obj);
+                if details
+                    .get("tailscale_fallback_detected")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    tailscale_fallback_detected = true;
+                }
+                if let Some(ifaces) = details
+                    .get("observed_network_interfaces")
+                    .and_then(serde_json::Value::as_array)
+                {
+                    for iface in ifaces.iter().filter_map(serde_json::Value::as_str) {
+                        if !observed_network_interfaces.iter().any(|existing| existing == iface) {
+                            observed_network_interfaces.push(iface.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            records: records_by_msg.into_values().collect(),
+            tailscale_fallback_detected,
+            observed_network_interfaces,
+        })
     }
 }
 
@@ -442,5 +556,37 @@ mod tests {
             verdict.failed_assertions[0].assertion_id,
             MANTLE_CAS_BLAKE3_CORRUPTION_REJECTION_ID
         );
+    }
+
+    #[test]
+    fn guest_local_sdk_jsonl_passes_evaluate_cohort_assertions() {
+        let jsonl = [
+            serde_json::json!({
+                "chaoscontrol_event": {
+                    "name": "onixos_cohort_transport",
+                    "details": {
+                        "tailscale_fallback_detected": false,
+                        "observed_network_interfaces": ["lo", "eth0"]
+                    }
+                }
+            }),
+            serde_json::json!({"antithesis_assert": {"assert_type": "always", "condition": true, "hit": true, "must_hit": true, "message": KILN_RAFT_FENCING_ID}}),
+            serde_json::json!({"antithesis_assert": {"assert_type": "always", "condition": true, "hit": true, "must_hit": true, "message": ASPEN_MOLTEN_RAFT_CONSENSUS_SNAPSHOT_ID}}),
+            serde_json::json!({"antithesis_assert": {"assert_type": "always", "condition": true, "hit": true, "must_hit": true, "message": GRUB_TRIAL_ROLLBACK_ID}}),
+            serde_json::json!({"antithesis_assert": {"assert_type": "sometimes", "condition": true, "hit": true, "must_hit": true, "message": ZERO_DOWNTIME_DRAIN_ID}}),
+            serde_json::json!({"antithesis_assert": {"assert_type": "always", "condition": true, "hit": true, "must_hit": true, "message": MANTLE_CAS_BLAKE3_CORRUPTION_REJECTION_ID}}),
+            serde_json::json!({"antithesis_assert": {"assert_type": "sometimes", "condition": true, "hit": true, "must_hit": true, "message": IROH_ONLY_LIVENESS_ID}}),
+        ]
+        .into_iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        let telemetry = CohortAssertionTelemetry::from_local_sdk_jsonl(&jsonl)
+            .expect("parse guest local SDK JSONL");
+        assert_eq!(telemetry.observed_network_interfaces, vec!["lo", "eth0"]);
+        let verdict = evaluate_cohort_assertions(&telemetry);
+        assert!(verdict.is_pass(), "expected PASS, got {verdict:?}");
+        assert_eq!(verdict.evaluated_canonical_count, 6);
     }
 }

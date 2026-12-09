@@ -7,6 +7,7 @@
 // r[impl chaoscontrol.architecture_modules.boundary]
 
 use chaoscontrol_fault::faults::Fault;
+use chaoscontrol_fault::onixos_cohort::{COHORT_NODE_COUNT, VIRTUAL_RELAY_VM_ID};
 use chaoscontrol_fault::outcomes::{
     validate_pending_fault_effect, FaultApplicationFailureDisposition,
     FaultApplicationFailureReason, FaultAttemptId, FaultOutcomeLedger, FaultPlanEffect,
@@ -15,6 +16,247 @@ use chaoscontrol_fault::outcomes::{
 use chaoscontrol_fault::schedule::ScheduledFault;
 use chaoscontrol_sim_core::CoreVmStatus;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+/// Deterministic state of the virtualized Iroh relay slot (`VIRTUAL_RELAY_VM_ID`).
+///
+/// In a 3-node OnixOS fleet cohort (`num_vms == COHORT_NODE_COUNT`), faults
+/// targeting `VIRTUAL_RELAY_VM_ID` (`vm_id == num_vms`) toggle relay forwarding
+/// without indexing into the real VM table, forcing direct P2P fallback or
+/// relay outage deterministically.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualRelayState {
+    forwarding_enabled: bool,
+    process_killed: bool,
+    partitioned_from_vms: BTreeSet<usize>,
+    kill_count: u64,
+    restart_count: u64,
+    partition_count: u64,
+    heal_count: u64,
+}
+
+impl Default for VirtualRelayState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VirtualRelayState {
+    /// Create a healthy virtual relay with forwarding enabled.
+    pub fn new() -> Self {
+        Self {
+            forwarding_enabled: true,
+            process_killed: false,
+            partitioned_from_vms: BTreeSet::new(),
+            kill_count: 0,
+            restart_count: 0,
+            partition_count: 0,
+            heal_count: 0,
+        }
+    }
+
+    /// Returns `true` when `target` addresses the virtual Iroh relay slot for `num_vms`.
+    pub const fn is_virtual_relay_slot(target: usize, num_vms: usize) -> bool {
+        target == VIRTUAL_RELAY_VM_ID && num_vms == COHORT_NODE_COUNT
+    }
+
+    /// Returns `true` when relay forwarding is globally enabled (not killed and not partitioned).
+    pub const fn is_forwarding_enabled(&self) -> bool {
+        self.forwarding_enabled
+    }
+
+    /// Returns `true` when the virtual relay process is currently killed.
+    pub const fn is_process_killed(&self) -> bool {
+        self.process_killed
+    }
+
+    /// Returns `true` when relay outage forces direct P2P fallback for at least one VM.
+    pub fn is_direct_p2p_fallback_active(&self) -> bool {
+        self.process_killed || !self.partitioned_from_vms.is_empty()
+    }
+
+    /// Returns `true` iff `vm_id` can currently reach the virtual Iroh relay.
+    pub fn can_vm_reach_relay(&self, vm_id: usize) -> bool {
+        !self.process_killed && !self.partitioned_from_vms.contains(&vm_id)
+    }
+
+    /// VMs currently partitioned from the virtual relay.
+    pub fn partitioned_vms(&self) -> &BTreeSet<usize> {
+        &self.partitioned_from_vms
+    }
+
+    pub const fn kill_count(&self) -> u64 {
+        self.kill_count
+    }
+
+    pub const fn restart_count(&self) -> u64 {
+        self.restart_count
+    }
+
+    pub const fn partition_count(&self) -> u64 {
+        self.partition_count
+    }
+
+    pub const fn heal_count(&self) -> u64 {
+        self.heal_count
+    }
+
+    /// Apply `ProcessKill` to the virtual relay. Returns `false` if already killed.
+    pub fn kill(&mut self) -> bool {
+        if self.process_killed {
+            return false;
+        }
+        self.process_killed = true;
+        self.forwarding_enabled = false;
+        self.kill_count = self.kill_count.saturating_add(1);
+        true
+    }
+
+    /// Apply `ProcessRestart` to the virtual relay. Returns `false` if not killed.
+    pub fn restart(&mut self) -> bool {
+        if !self.process_killed {
+            return false;
+        }
+        self.process_killed = false;
+        self.forwarding_enabled = self.partitioned_from_vms.is_empty();
+        self.restart_count = self.restart_count.saturating_add(1);
+        true
+    }
+
+    /// Partition the given cohort VMs from the virtual relay.
+    pub fn partition_from(&mut self, vms: &[usize]) {
+        for &vm_id in vms {
+            self.partitioned_from_vms.insert(vm_id);
+        }
+        if !self.partitioned_from_vms.is_empty() {
+            self.forwarding_enabled = false;
+        }
+        self.partition_count = self.partition_count.saturating_add(1);
+    }
+
+    /// Clear all network partitions involving the virtual relay.
+    pub fn heal_partitions(&mut self) {
+        let had_partitions = !self.partitioned_from_vms.is_empty();
+        self.partitioned_from_vms.clear();
+        self.forwarding_enabled = !self.process_killed;
+        if had_partitions {
+            self.heal_count = self.heal_count.saturating_add(1);
+        }
+    }
+}
+
+/// Outcome of a deterministic reboot / power-cut evaluated against [`TrialBootState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrialBootRebootOutcome {
+    /// Uncommitted trial generation rolled back to the previous committed generation.
+    RolledBack {
+        from_candidate: u64,
+        to_gen: u64,
+    },
+    /// Already committed generation preserved across reboot/power-cut.
+    PreservedCommitted {
+        active_gen: u64,
+    },
+}
+
+/// Deterministic GRUB trial-boot / `boot-commit` generation state for one VM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrialBootState {
+    /// Currently booted generation.
+    pub active_gen: u64,
+    /// Last committed fallback generation.
+    pub previous_gen: u64,
+    /// Candidate generation staged for an armed trial boot.
+    pub candidate_gen: Option<u64>,
+    /// Whether GRUB one-shot trial boot is armed and awaiting `remote_ack`.
+    pub trial_armed: bool,
+    /// Whether `boot-commit` has received `remote_ack` for the active generation.
+    pub remote_ack_committed: bool,
+    /// Total automatic GRUB rollbacks triggered by reboot/power-cut before `remote_ack`.
+    pub rollback_count: u64,
+    /// Total committed upgrades finalized after `remote_ack`.
+    pub commit_count: u64,
+}
+
+impl Default for TrialBootState {
+    fn default() -> Self {
+        Self::new(1)
+    }
+}
+
+impl TrialBootState {
+    /// Initialize committed generation state for a VM.
+    pub const fn new(initial_gen: u64) -> Self {
+        Self {
+            active_gen: initial_gen,
+            previous_gen: initial_gen,
+            candidate_gen: None,
+            trial_armed: false,
+            remote_ack_committed: true,
+            rollback_count: 0,
+            commit_count: 0,
+        }
+    }
+
+    /// Arm a one-shot GRUB trial boot for `candidate_gen` (uncommitted until `remote_ack`).
+    pub fn arm_trial(&mut self, candidate_gen: u64) -> Result<(), &'static str> {
+        if candidate_gen == 0 {
+            return Err("candidate generation must be >= 1");
+        }
+        if self.trial_armed {
+            return Err("trial boot is already armed");
+        }
+        if candidate_gen == self.active_gen {
+            return Err("candidate generation must differ from active generation");
+        }
+        self.previous_gen = self.active_gen;
+        self.active_gen = candidate_gen;
+        self.candidate_gen = Some(candidate_gen);
+        self.trial_armed = true;
+        self.remote_ack_committed = false;
+        Ok(())
+    }
+
+    /// Commit the armed trial generation once `boot-commit` receives `remote_ack`.
+    pub fn commit_remote_ack(&mut self) -> Result<u64, &'static str> {
+        if !self.trial_armed || self.remote_ack_committed {
+            return Err("no armed uncommitted trial boot to commit");
+        }
+        let committed_gen = self
+            .candidate_gen
+            .ok_or("armed trial boot missing candidate generation")?;
+        self.active_gen = committed_gen;
+        self.previous_gen = committed_gen;
+        self.candidate_gen = None;
+        self.trial_armed = false;
+        self.remote_ack_committed = true;
+        self.commit_count = self.commit_count.saturating_add(1);
+        Ok(committed_gen)
+    }
+
+    /// Apply a deterministic power-cut or `ProcessRestart` transition.
+    ///
+    /// If a trial is armed without `remote_ack`, GRUB automatically rolls back
+    /// `active_gen` to `previous_gen`. If already committed, `active_gen` is preserved.
+    pub fn on_power_cut_or_restart(&mut self) -> TrialBootRebootOutcome {
+        if self.trial_armed && !self.remote_ack_committed {
+            let from_candidate = self.candidate_gen.unwrap_or(self.active_gen);
+            self.active_gen = self.previous_gen;
+            self.candidate_gen = None;
+            self.trial_armed = false;
+            self.remote_ack_committed = true;
+            self.rollback_count = self.rollback_count.saturating_add(1);
+            TrialBootRebootOutcome::RolledBack {
+                from_candidate,
+                to_gen: self.active_gen,
+            }
+        } else {
+            TrialBootRebootOutcome::PreservedCommitted {
+                active_gen: self.active_gen,
+            }
+        }
+    }
+}
 
 /// Current status of one VM in a controller round.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -438,5 +680,104 @@ mod tests {
             Some(RestartBootOutcome::Crashed)
         );
         assert_eq!(RestartBootOutcome::Crashed.target_status(), VmStatus::Crashed);
+    }
+
+    #[test]
+    fn virtual_relay_state_toggles_forwarding_and_direct_p2p_fallback() {
+        assert!(VirtualRelayState::is_virtual_relay_slot(
+            VIRTUAL_RELAY_VM_ID,
+            COHORT_NODE_COUNT
+        ));
+        assert!(!VirtualRelayState::is_virtual_relay_slot(0, COHORT_NODE_COUNT));
+        assert!(!VirtualRelayState::is_virtual_relay_slot(
+            VIRTUAL_RELAY_VM_ID,
+            2
+        ));
+
+        let mut relay = VirtualRelayState::new();
+        assert!(relay.is_forwarding_enabled());
+        assert!(!relay.is_direct_p2p_fallback_active());
+        assert!(relay.can_vm_reach_relay(0));
+
+        assert!(relay.kill());
+        assert!(!relay.kill());
+        assert!(!relay.is_forwarding_enabled());
+        assert!(relay.is_process_killed());
+        assert!(relay.is_direct_p2p_fallback_active());
+        assert!(!relay.can_vm_reach_relay(0));
+        assert_eq!(relay.kill_count(), 1);
+
+        assert!(relay.restart());
+        assert!(!relay.restart());
+        assert!(relay.is_forwarding_enabled());
+        assert!(!relay.is_direct_p2p_fallback_active());
+        assert!(relay.can_vm_reach_relay(0));
+        assert_eq!(relay.restart_count(), 1);
+
+        relay.partition_from(&[0, 1, 2]);
+        assert!(!relay.is_forwarding_enabled());
+        assert!(relay.is_direct_p2p_fallback_active());
+        assert!(!relay.can_vm_reach_relay(2));
+        assert_eq!(relay.partition_count(), 1);
+
+        relay.heal_partitions();
+        assert!(relay.is_forwarding_enabled());
+        assert!(!relay.is_direct_p2p_fallback_active());
+        assert!(relay.can_vm_reach_relay(2));
+        assert_eq!(relay.heal_count(), 1);
+    }
+
+    #[test]
+    fn trial_boot_rolls_back_before_remote_ack_and_commits_after_remote_ack() {
+        let mut state = TrialBootState::new(1);
+        assert_eq!(state.active_gen, 1);
+        assert!(state.remote_ack_committed);
+        assert!(!state.trial_armed);
+
+        state.arm_trial(2).expect("arm candidate gen 2");
+        assert_eq!(state.active_gen, 2);
+        assert_eq!(state.previous_gen, 1);
+        assert_eq!(state.candidate_gen, Some(2));
+        assert!(state.trial_armed);
+        assert!(!state.remote_ack_committed);
+
+        // Power-cut before remote_ack must automatically roll back to gen 1.
+        assert_eq!(
+            state.on_power_cut_or_restart(),
+            TrialBootRebootOutcome::RolledBack {
+                from_candidate: 2,
+                to_gen: 1,
+            }
+        );
+        assert_eq!(state.active_gen, 1);
+        assert_eq!(state.candidate_gen, None);
+        assert!(!state.trial_armed);
+        assert!(state.remote_ack_committed);
+        assert_eq!(state.rollback_count, 1);
+
+        // Second reboot after rollback is idempotent and stays on gen 1.
+        assert_eq!(
+            state.on_power_cut_or_restart(),
+            TrialBootRebootOutcome::PreservedCommitted { active_gen: 1 }
+        );
+        assert_eq!(state.rollback_count, 1);
+
+        // Arm candidate gen 3 and receive remote_ack before reboot.
+        state.arm_trial(3).expect("arm candidate gen 3");
+        assert_eq!(state.commit_remote_ack(), Ok(3));
+        assert_eq!(state.active_gen, 3);
+        assert_eq!(state.previous_gen, 3);
+        assert_eq!(state.candidate_gen, None);
+        assert!(!state.trial_armed);
+        assert!(state.remote_ack_committed);
+        assert_eq!(state.commit_count, 1);
+
+        // Subsequent power-cut / restart must preserve committed gen 3.
+        assert_eq!(
+            state.on_power_cut_or_restart(),
+            TrialBootRebootOutcome::PreservedCommitted { active_gen: 3 }
+        );
+        assert_eq!(state.active_gen, 3);
+        assert_eq!(state.rollback_count, 1);
     }
 }

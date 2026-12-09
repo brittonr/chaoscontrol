@@ -6,6 +6,14 @@ authors.workspace = true
 license.workspace = true
 description = "ChaosControl guest wrapper for Aspen's collaboration-native qualification driver"
 
+[[bin]]
+name = "chaoscontrol-molten-guest"
+path = "src/main.rs"
+
+[[bin]]
+name = "chaoscontrol-onixos-cohort-guest"
+path = "src/bin/onixos_cohort_guest.rs"
+
 [dependencies]
 chaoscontrol-sdk = { path = "../chaoscontrol-sdk" }
 libc = "0.2"

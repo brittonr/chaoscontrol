@@ -1175,7 +1175,7 @@ fn normalize_partition_side(
 ) -> Result<Vec<u32>, FaultRejectionReason> {
     let mut normalized = Vec::with_capacity(side.len());
     for target in side {
-        normalized.push(checked_target(*target, facts)?);
+        normalized.push(checked_partition_target(*target, facts)?);
     }
     normalized.sort_unstable();
     for pair in normalized.windows(2) {
@@ -1184,6 +1184,23 @@ fn normalize_partition_side(
         }
     }
     Ok(normalized)
+}
+
+fn is_virtual_relay_target(target: usize, facts: &FaultPlanningFacts) -> bool {
+    target == crate::onixos_cohort::VIRTUAL_RELAY_VM_ID
+        && facts.vms.len() == crate::onixos_cohort::COHORT_NODE_COUNT
+}
+
+fn checked_partition_target(
+    target: usize,
+    facts: &FaultPlanningFacts,
+) -> Result<u32, FaultRejectionReason> {
+    if is_virtual_relay_target(target, facts) {
+        return u32::try_from(target).map_err(|_| FaultRejectionReason::MissingVm {
+            target: u64::try_from(target).unwrap_or(u64::MAX),
+        });
+    }
+    checked_target(target, facts)
 }
 
 fn plan_disk_fault(
@@ -1284,6 +1301,12 @@ fn plan_process_fault(
 ) -> Result<FaultPlanEffect, FaultRejectionReason> {
     match fault {
         Fault::ProcessKill { target } => {
+            if is_virtual_relay_target(*target, facts) {
+                let target = u32::try_from(*target).map_err(|_| FaultRejectionReason::MissingVm {
+                    target: u64::try_from(*target).unwrap_or(u64::MAX),
+                })?;
+                return Ok(FaultPlanEffect::ProcessKill { target });
+            }
             let target = checked_running_target(*target, facts)?;
             Ok(FaultPlanEffect::ProcessKill { target })
         }
@@ -1329,6 +1352,19 @@ fn plan_process_fault(
             })
         }
         Fault::ProcessRestart { target } => {
+            if is_virtual_relay_target(*target, facts) {
+                let target = u32::try_from(*target).map_err(|_| FaultRejectionReason::MissingVm {
+                    target: u64::try_from(*target).unwrap_or(u64::MAX),
+                })?;
+                let restart_at_tick = facts
+                    .current_tick
+                    .checked_add(PROCESS_RESTART_DELAY_TICKS)
+                    .ok_or(FaultRejectionReason::ArithmeticOverflow)?;
+                return Ok(FaultPlanEffect::ProcessRestart {
+                    target,
+                    restart_at_tick,
+                });
+            }
             let target = checked_target(*target, facts)?;
             let vm = &facts.vms[target as usize];
             if vm.status != FaultVmStatus::Crashed {

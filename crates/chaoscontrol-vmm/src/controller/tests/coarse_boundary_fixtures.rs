@@ -46,6 +46,7 @@ fn coarse_controller() -> SimulationController {
             clock_freeze: None,
             clock_jitter_bound: 0,
             process_fault_attempt: None,
+            trial_boot: TrialBootState::default(),
         });
     }
     let mut fault_engine = FaultEngine::new(fault_engine_config(&config));
@@ -54,6 +55,7 @@ fn coarse_controller() -> SimulationController {
         vms,
         fault_engine,
         network: NetworkFabric::new(VM_COUNT, config.seed),
+        virtual_relay: VirtualRelayState::new(),
         tick: 0,
         quantum: config.quantum,
         config,

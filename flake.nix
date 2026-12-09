@@ -597,7 +597,24 @@
           guest-net = mkGuestPackage { pname = "chaoscontrol-net-guest"; };
           guest-redb = mkGuestPackage { pname = "chaoscontrol-redb-guest"; };
           guest-rust-workload = mkGuestPackage { pname = "chaoscontrol-rust-workload-guest"; };
-          guest-molten = mkGuestPackage { pname = "chaoscontrol-molten-guest"; };
+          guest-molten = mkGuestPackage {
+            pname = "chaoscontrol-molten-guest";
+            cargoExtraArgs = "-p chaoscontrol-molten-guest --bin chaoscontrol-molten-guest";
+            doNotPostBuildInstallCargoBinaries = true;
+            installPhaseCommand = ''
+              mkdir -p $out/bin
+              cp target/x86_64-unknown-linux-musl/release/chaoscontrol-molten-guest $out/bin/
+            '';
+          };
+          guest-onixos-cohort = mkGuestPackage {
+            pname = "chaoscontrol-onixos-cohort-guest";
+            cargoExtraArgs = "-p chaoscontrol-molten-guest --bin chaoscontrol-onixos-cohort-guest";
+            doNotPostBuildInstallCargoBinaries = true;
+            installPhaseCommand = ''
+              mkdir -p $out/bin
+              cp target/x86_64-unknown-linux-musl/release/chaoscontrol-onixos-cohort-guest $out/bin/
+            '';
+          };
           guest-molten-cohort = mkGuestPackage { pname = "chaoscontrol-molten-cohort-guest"; };
           guest-supervisor = mkGuestPackage {
             pname = "chaoscontrol-sdk";
@@ -753,6 +770,37 @@
             wrapper = guest-molten-cohort;
             launch = ./fixtures/molten-cohort/node-launch.json;
             name = "chaoscontrol-initrd-molten-cohort-node";
+          };
+
+          # Per-VM data device for the 3-node OnixOS fleet cohort. Every VM gets
+          # its own copy-on-write view of this empty ext4 image for Kiln, Mantle
+          # CAS, and GRUB trial-boot generation state.
+          onixosFleetCohortDiskMiB = 256;
+          onixos-fleet-cohort-disk-image =
+            pkgs.runCommand "onixos-fleet-cohort-disk-image"
+              {
+                nativeBuildInputs = [ pkgs.e2fsprogs ];
+              }
+              ''
+                dd if=/dev/zero of=$out bs=1M count=${toString onixosFleetCohortDiskMiB}
+                mkfs.ext4 -F -q -E root_owner=0:0 $out
+              '';
+
+          # Initrd for the 6-assertion OnixOS 3-node fleet cohort guest probe.
+          initrd-onixos-fleet-cohort = mkChaosInitrd {
+            init = guest-onixos-cohort;
+            name = "chaoscontrol-initrd-onixos-fleet-cohort";
+            extraDirs = [
+              "dev"
+              "proc"
+              "sys"
+              "sys/kernel/debug"
+              "etc/onixos-cohort"
+              "run"
+              "root"
+              "tmp"
+              "var/lib/onixos-cohort"
+            ];
           };
 
           # --- Kernel builder ---
@@ -1844,6 +1892,7 @@
               guest-redb
               guest-rust-workload
               guest-molten
+              guest-onixos-cohort
               guest-molten-cohort
               guest-supervisor
               ;
@@ -1857,8 +1906,9 @@
               initrd-multiprocess
               initrd-molten-cohort-probe
               initrd-molten-cohort-node
+              initrd-onixos-fleet-cohort
               ;
-            inherit redb-disk-image molten-cohort-disk-image;
+            inherit redb-disk-image molten-cohort-disk-image onixos-fleet-cohort-disk-image;
 
             raft-accepted-verdict-dogfood = acceptedVerdictDogfood.raft;
             redb-accepted-verdict-dogfood = acceptedVerdictDogfood.redb;

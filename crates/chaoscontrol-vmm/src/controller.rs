@@ -4,7 +4,9 @@
 //! in a single deterministic simulation, handling fault injection, network
 //! routing, and deterministic scheduling.
 
-pub use crate::controller_core::VmStatus;
+pub use crate::controller_core::{
+    TrialBootRebootOutcome, TrialBootState, VirtualRelayState, VmStatus,
+};
 use crate::controller_core::{
     all_setup_complete, checked_usize, checked_usize_u64, core_vm_status,
     device_disappeared_application_error, evaluate_restart_boot_step, fault_vm_status,
@@ -249,6 +251,8 @@ pub struct VmSlot {
     pub clock_jitter_bound: u64,
     /// Attempt that armed the current process-status effect.
     pub process_fault_attempt: Option<FaultAttemptId>,
+    /// Deterministic GRUB trial-boot / `boot-commit` generation state.
+    pub trial_boot: TrialBootState,
 }
 
 //  Simulation Controller
@@ -279,6 +283,8 @@ pub struct SimulationController {
     fault_engine: FaultEngine,
     /// Virtual network fabric.
     network: NetworkFabric,
+    /// Virtualized Iroh relay slot (`VIRTUAL_RELAY_VM_ID`) state for 3-node cohorts.
+    virtual_relay: VirtualRelayState,
     /// Global simulation tick counter.
     tick: u64,
     /// Exits per VM per round.
@@ -750,6 +756,7 @@ impl SimulationController {
                 clock_freeze: None,
                 clock_jitter_bound: 0,
                 process_fault_attempt: None,
+                trial_boot: TrialBootState::default(),
             });
         }
 
@@ -760,6 +767,7 @@ impl SimulationController {
             vms,
             fault_engine,
             network,
+            virtual_relay: VirtualRelayState::new(),
             tick: 0,
             quantum: config.quantum,
             config,
@@ -1572,11 +1580,41 @@ impl SimulationController {
         plan: &FaultPlan,
     ) -> Result<Vec<FaultObservation>, FaultApplicationError> {
         let applied = match &plan.effect {
-            FaultPlanEffect::NetworkPartition { side_a, side_b } => self.network.arm_partition(
-                u32_targets_to_usize(side_a)?,
-                u32_targets_to_usize(side_b)?,
-                plan.attempt_id,
-            ),
+            FaultPlanEffect::NetworkPartition { side_a, side_b } => {
+                let side_a_idx = u32_targets_to_usize(side_a)?;
+                let side_b_idx = u32_targets_to_usize(side_b)?;
+                let num_vms = self.vms.len();
+                let relay_in_a = side_a_idx
+                    .iter()
+                    .any(|&id| VirtualRelayState::is_virtual_relay_slot(id, num_vms));
+                let relay_in_b = side_b_idx
+                    .iter()
+                    .any(|&id| VirtualRelayState::is_virtual_relay_slot(id, num_vms));
+                if relay_in_a || relay_in_b {
+                    let real_a: Vec<usize> = side_a_idx
+                        .into_iter()
+                        .filter(|&id| !VirtualRelayState::is_virtual_relay_slot(id, num_vms))
+                        .collect();
+                    let real_b: Vec<usize> = side_b_idx
+                        .into_iter()
+                        .filter(|&id| !VirtualRelayState::is_virtual_relay_slot(id, num_vms))
+                        .collect();
+                    if relay_in_a {
+                        self.virtual_relay.partition_from(&real_b);
+                    }
+                    if relay_in_b {
+                        self.virtual_relay.partition_from(&real_a);
+                    }
+                    if !real_a.is_empty() && !real_b.is_empty() {
+                        self.network.arm_partition(real_a, real_b, plan.attempt_id)
+                    } else {
+                        true
+                    }
+                } else {
+                    self.network
+                        .arm_partition(side_a_idx, side_b_idx, plan.attempt_id)
+                }
+            }
             FaultPlanEffect::NetworkLatency {
                 target,
                 latency_ticks,
@@ -1614,7 +1652,10 @@ impl SimulationController {
                 self.network
                     .arm_duplicate(checked_usize(*target)?, *rate_ppm, plan.attempt_id)
             }
-            FaultPlanEffect::NetworkHeal => self.network.clear_partitions(),
+            FaultPlanEffect::NetworkHeal => {
+                self.virtual_relay.heal_partitions();
+                self.network.clear_partitions()
+            }
             FaultPlanEffect::NetworkDirectional {
                 node,
                 peer,
@@ -1754,6 +1795,17 @@ impl SimulationController {
     ) -> Result<Vec<FaultObservation>, FaultApplicationError> {
         match &plan.effect {
             FaultPlanEffect::ProcessKill { target } => {
+                let target_idx = checked_usize(*target)?;
+                if VirtualRelayState::is_virtual_relay_slot(target_idx, self.vms.len()) {
+                    if !self.virtual_relay.kill() {
+                        return Err(target_state_application_error());
+                    }
+                    info!(
+                        "ProcessKill: virtual Iroh relay (slot {}) disabled; forcing direct P2P fallback",
+                        target_idx
+                    );
+                    return Ok(Vec::new());
+                }
                 let slot = self.vm_slot_mut_checked(*target)?;
                 if slot.process_fault_attempt.is_some() {
                     return Err(target_state_application_error());
@@ -1761,6 +1813,16 @@ impl SimulationController {
                 slot.status = VmStatus::Crashed;
                 slot.process_fault_attempt = Some(plan.attempt_id);
                 slot.vm.discard_disk_volatile();
+                if let TrialBootRebootOutcome::RolledBack {
+                    from_candidate,
+                    to_gen,
+                } = slot.trial_boot.on_power_cut_or_restart()
+                {
+                    info!(
+                        "ProcessKill: VM{} power-cut before remote_ack rolled back trial gen {} -> {}",
+                        target_idx, from_candidate, to_gen
+                    );
+                }
             }
             FaultPlanEffect::ProcessPause {
                 target,
@@ -1779,6 +1841,18 @@ impl SimulationController {
                 target,
                 restart_at_tick,
             } => {
+                let target_idx = checked_usize(*target)?;
+                if VirtualRelayState::is_virtual_relay_slot(target_idx, self.vms.len()) {
+                    if !self.virtual_relay.restart() {
+                        return Err(target_state_application_error());
+                    }
+                    info!(
+                        "ProcessRestart: virtual Iroh relay (slot {}) restored (forwarding={})",
+                        target_idx,
+                        self.virtual_relay.is_forwarding_enabled()
+                    );
+                    return Ok(Vec::new());
+                }
                 let slot = self.vm_slot_mut_checked(*target)?;
                 if matches!(
                     slot.status,
@@ -1790,6 +1864,16 @@ impl SimulationController {
                     restart_at_tick: *restart_at_tick,
                 };
                 slot.process_fault_attempt = Some(plan.attempt_id);
+                if let TrialBootRebootOutcome::RolledBack {
+                    from_candidate,
+                    to_gen,
+                } = slot.trial_boot.on_power_cut_or_restart()
+                {
+                    info!(
+                        "ProcessRestart: VM{} reboot before remote_ack rolled back trial gen {} -> {}",
+                        target_idx, from_candidate, to_gen
+                    );
+                }
             }
             _ => return Err(internal_application_error()),
         }
@@ -2567,6 +2651,7 @@ impl SimulationController {
             slot.disk_faults = DiskFaultFlags::default();
             slot.tsc_skew = 0;
             slot.memory_limit_bytes = None;
+            let _ = slot.trial_boot.on_power_cut_or_restart();
 
             // Run until setup_complete so the guest finishes booting.
             slot.vm.fault_engine_mut().reset_setup_complete();
@@ -3540,6 +3625,40 @@ impl SimulationController {
         &self.network.stats
     }
 
+    /// Inspect the virtualized Iroh relay slot (`VIRTUAL_RELAY_VM_ID`) state.
+    pub fn virtual_relay(&self) -> &VirtualRelayState {
+        &self.virtual_relay
+    }
+
+    /// Mutably inspect the virtualized Iroh relay slot state.
+    pub fn virtual_relay_mut(&mut self) -> &mut VirtualRelayState {
+        self.assert_controller_healthy();
+        &mut self.virtual_relay
+    }
+
+    /// Inspect the deterministic GRUB trial-boot generation state for `vm_id`.
+    pub fn vm_trial_boot(&self, vm_id: usize) -> Option<&TrialBootState> {
+        self.vms.get(vm_id).map(|slot| &slot.trial_boot)
+    }
+
+    /// Arm a one-shot GRUB trial boot for `candidate_gen` on `vm_id`.
+    pub fn arm_vm_trial_boot(
+        &mut self,
+        vm_id: usize,
+        candidate_gen: u64,
+    ) -> Result<(), &'static str> {
+        self.assert_controller_healthy();
+        let slot = self.vms.get_mut(vm_id).ok_or("VM index out of range")?;
+        slot.trial_boot.arm_trial(candidate_gen)
+    }
+
+    /// Record `boot-commit` `remote_ack` for `vm_id`, permanently committing its trial generation.
+    pub fn commit_vm_trial_boot_ack(&mut self, vm_id: usize) -> Result<u64, &'static str> {
+        self.assert_controller_healthy();
+        let slot = self.vms.get_mut(vm_id).ok_or("VM index out of range")?;
+        slot.trial_boot.commit_remote_ack()
+    }
+
     /// Replace the fault schedule (used by the explorer between branches).
     pub fn set_schedule(&mut self, schedule: FaultSchedule) -> Result<(), VmError> {
         self.ensure_controller_healthy()?;
@@ -4124,11 +4243,13 @@ mod tests {
             clock_freeze: None,
             clock_jitter_bound: 0,
             process_fault_attempt: None,
+            trial_boot: TrialBootState::default(),
         };
         let mut controller = SimulationController {
             vms: vec![slot],
             fault_engine: FaultEngine::new(EngineConfig::default()),
             network: NetworkFabric::new(NETWORK_NODE_COUNT, config.seed),
+            virtual_relay: VirtualRelayState::new(),
             tick: 0,
             quantum: config.quantum,
             config,
@@ -4346,12 +4467,14 @@ mod tests {
                 clock_freeze: None,
                 clock_jitter_bound: 0,
                 process_fault_attempt: None,
+                trial_boot: TrialBootState::default(),
             });
         }
         SimulationController {
             vms,
             fault_engine: FaultEngine::new(EngineConfig::default()),
             network: NetworkFabric::new(VM_COUNT, config.seed),
+            virtual_relay: VirtualRelayState::new(),
             tick: 0,
             quantum: config.quantum,
             config,
@@ -4486,6 +4609,7 @@ mod tests {
             vms: Vec::new(),
             fault_engine: FaultEngine::new(EngineConfig::default()),
             network: NetworkFabric::new(0, ORIGINAL_SEED),
+            virtual_relay: VirtualRelayState::new(),
             tick: ORIGINAL_TICK,
             quantum: config.quantum,
             config,
@@ -7719,6 +7843,7 @@ mod tests {
                 clock_freeze: None,
                 clock_jitter_bound: 0,
                 process_fault_attempt: None,
+                trial_boot: TrialBootState::default(),
             });
         }
         let mut fault_engine = FaultEngine::new(fault_engine_config(&config));
@@ -7728,6 +7853,7 @@ mod tests {
             vms: slots,
             fault_engine,
             network: NetworkFabric::new(num_vms.max(1), config.seed),
+            virtual_relay: VirtualRelayState::new(),
             tick: 0,
             quantum,
             config,
@@ -8004,6 +8130,92 @@ mod tests {
             .expect("restart VM that signals setup_complete");
         assert_eq!(setup_single.vms[0].status, VmStatus::Running);
         assert!(setup_single.vms[0].vm.fault_engine().is_setup_complete());
+    }
+
+    #[test]
+    fn virtual_relay_faults_toggle_relay_forwarding_without_oob_panic() {
+        use chaoscontrol_fault::onixos_cohort::VIRTUAL_RELAY_VM_ID;
+
+        const HLT_PROG: &[u8] = &[0xF4];
+        let mut controller = restart_test_controller(&[HLT_PROG, HLT_PROG, HLT_PROG], Some(10), 10);
+        assert_eq!(controller.vms.len(), VIRTUAL_RELAY_VM_ID);
+        assert!(controller.virtual_relay().is_forwarding_enabled());
+
+        // ProcessKill on VIRTUAL_RELAY_VM_ID disables relay forwarding without OOB panic.
+        controller
+            .apply_fault(&Fault::ProcessKill {
+                target: VIRTUAL_RELAY_VM_ID,
+            })
+            .expect("virtual relay ProcessKill");
+        assert!(!controller.virtual_relay().is_forwarding_enabled());
+        assert!(controller.virtual_relay().is_direct_p2p_fallback_active());
+        assert!(controller.vms.iter().all(|s| s.status == VmStatus::Running));
+
+        // ProcessRestart on VIRTUAL_RELAY_VM_ID restores relay forwarding.
+        controller
+            .apply_fault(&Fault::ProcessRestart {
+                target: VIRTUAL_RELAY_VM_ID,
+            })
+            .expect("virtual relay ProcessRestart");
+        assert!(controller.virtual_relay().is_forwarding_enabled());
+        assert!(!controller.virtual_relay().is_direct_p2p_fallback_active());
+
+        // NetworkPartition separating [0, 1, 2] from VIRTUAL_RELAY_VM_ID keeps direct P2P intact.
+        controller
+            .apply_fault(&Fault::NetworkPartition {
+                side_a: vec![0, 1, 2],
+                side_b: vec![VIRTUAL_RELAY_VM_ID],
+            })
+            .expect("virtual relay NetworkPartition");
+        assert!(!controller.virtual_relay().is_forwarding_enabled());
+        assert!(controller.virtual_relay().is_direct_p2p_fallback_active());
+        assert!(!controller.virtual_relay().can_vm_reach_relay(0));
+        // Real cohort VMs remain directly reachable for P2P fallback.
+        assert!(controller.network().partitions.is_empty());
+
+        // NetworkHeal restores relay reachability.
+        controller
+            .apply_fault(&Fault::NetworkHeal)
+            .expect("virtual relay NetworkHeal");
+        assert!(controller.virtual_relay().is_forwarding_enabled());
+        assert!(controller.virtual_relay().can_vm_reach_relay(0));
+    }
+
+    #[test]
+    fn trial_boot_controller_hooks_rollback_on_power_cut_and_commit_after_remote_ack() {
+        const HLT_PROG: &[u8] = &[0xF4];
+        let mut controller = restart_test_controller(&[HLT_PROG, HLT_PROG, HLT_PROG], Some(10), 10);
+
+        // VM 0: arm trial gen 2 and cut power (ProcessKill + ProcessRestart) BEFORE remote_ack.
+        controller
+            .arm_vm_trial_boot(0, 2)
+            .expect("arm trial boot on VM 0");
+        assert_eq!(controller.vm_trial_boot(0).unwrap().active_gen, 2);
+        assert!(controller.vm_trial_boot(0).unwrap().trial_armed);
+
+        controller
+            .apply_fault(&Fault::ProcessKill { target: 0 })
+            .expect("power-cut VM 0 during uncommitted trial");
+        let vm0_state = controller.vm_trial_boot(0).unwrap();
+        assert_eq!(vm0_state.active_gen, 1);
+        assert!(!vm0_state.trial_armed);
+        assert!(vm0_state.remote_ack_committed);
+        assert_eq!(vm0_state.rollback_count, 1);
+
+        // VM 1: arm trial gen 2, commit remote_ack, then cut power -> must stay on gen 2.
+        controller
+            .arm_vm_trial_boot(1, 2)
+            .expect("arm trial boot on VM 1");
+        assert_eq!(controller.commit_vm_trial_boot_ack(1), Ok(2));
+        controller
+            .apply_fault(&Fault::ProcessKill { target: 1 })
+            .expect("power-cut VM 1 after remote_ack");
+        let vm1_state = controller.vm_trial_boot(1).unwrap();
+        assert_eq!(vm1_state.active_gen, 2);
+        assert!(!vm1_state.trial_armed);
+        assert!(vm1_state.remote_ack_committed);
+        assert_eq!(vm1_state.rollback_count, 0);
+        assert_eq!(vm1_state.commit_count, 1);
     }
 
     #[path = "fault_snapshot_fixtures.rs"]

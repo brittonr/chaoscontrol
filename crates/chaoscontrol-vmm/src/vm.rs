@@ -173,6 +173,8 @@ const HPET_REG_COUNTER: u64 = 0x0F0;
 const SERIAL_IRQ: u32 = 4;
 /// UART 16550 input FIFO capacity used by vm-superio.
 const SERIAL_FIFO_CAPACITY: usize = 0x40;
+/// Standard 16550A UART RX FIFO chunk size (16 bytes).
+pub const SERIAL_RX_CHUNK_BYTES: usize = 16;
 
 /// Serial crash detection patterns (big-endian u64 sliding windows).
 ///
@@ -663,6 +665,9 @@ pub enum VmError {
 
     #[snafu(display("Failed to get dirty page log"))]
     GetDirtyLog { source: kvm_ioctls::Error },
+
+    #[snafu(display("Serial RX input failed: {message}"))]
+    SerialInput { message: String },
 }
 
 /// Dependency order of exact restore effects. Preflight is deliberately not an effect phase.
@@ -820,6 +825,19 @@ impl io::Write for CapturingWriter {
             SerialMirrorTarget::CaptureOnly => Ok(()),
         }
     }
+}
+
+/// Outcome of a bounded serial prompt wait or chunked COM1 RX input exchange.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SerialStepOutcome {
+    /// Serial output captured during this operation.
+    pub serial_output: String,
+    /// Number of guest VM exits executed during this operation.
+    pub exits_executed: u64,
+    /// Whether the requested prompt/pattern was observed in `serial_output`.
+    pub pattern_matched: bool,
+    /// Whether the VM halted (or panicked) during this operation.
+    pub halted: bool,
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -2401,7 +2419,263 @@ impl DeterministicVm {
         Ok((self.exit_count - start_exits, false))
     }
 
-    // ─── Public API: serial output ───────────────────────────────────
+    // ─── Public API: serial I/O ──────────────────────────────────────
+
+    /// Available free space (in bytes) in the COM1 16550 RX FIFO.
+    #[must_use]
+    pub fn serial_input_fifo_capacity(&self) -> usize {
+        self.serial.fifo_capacity()
+    }
+
+    /// Number of unread bytes currently queued in the COM1 16550 RX FIFO.
+    #[must_use]
+    pub fn serial_input_pending_bytes(&self) -> usize {
+        SERIAL_FIFO_CAPACITY.saturating_sub(self.serial.fifo_capacity())
+    }
+
+    /// Enqueue raw bytes into the guest COM1 (`0x3F8`) RX FIFO.
+    ///
+    /// Bytes are submitted in chunks of at most [`SERIAL_RX_CHUNK_BYTES`]
+    /// (16 bytes, matching standard 16550A FIFO depth) after verifying that
+    /// the entire slice fits in the available FIFO capacity. On overflow or
+    /// invalid UART state (such as loopback mode), returns an explicit
+    /// [`VmError::SerialInput`] without panicking.
+    ///
+    /// If the guest has enabled COM1 RDA interrupts (`IER.RDA`), IRQ 4 is
+    /// deterministically delivered via the VM's interrupt ledger.
+    pub fn enqueue_serial_input(&mut self, bytes: &[u8]) -> Result<usize, VmError> {
+        self.ensure_schedule_execution_healthy()?;
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+
+        let available = self.serial.fifo_capacity();
+        if bytes.len() > available {
+            return Err(VmError::SerialInput {
+                message: format!(
+                    "COM1 RX FIFO overflow: requested {} bytes with only {} bytes free (capacity {})",
+                    bytes.len(),
+                    available,
+                    SERIAL_FIFO_CAPACITY,
+                ),
+            });
+        }
+
+        let mut total_written = 0usize;
+        for chunk in bytes.chunks(SERIAL_RX_CHUNK_BYTES) {
+            let written =
+                self.serial
+                    .enqueue_raw_bytes(chunk)
+                    .map_err(|e| VmError::SerialInput {
+                        message: format!("COM1 RX enqueue failed after {total_written} bytes: {e}"),
+                    })?;
+            if written != chunk.len() {
+                return Err(VmError::SerialInput {
+                    message: format!(
+                        "COM1 RX short enqueue (written {written}/{} bytes; UART may be in loopback mode)",
+                        chunk.len(),
+                    ),
+                });
+            }
+            total_written += written;
+        }
+
+        if self.serial.interrupt_evt().0.replace(false) {
+            self.inject_irq_from(SERIAL_IRQ, crate::snapshot::InjectionSource::Serial)?;
+        }
+
+        Ok(total_written)
+    }
+
+    /// Run until serial output contains `pattern`, the VM halts, or `max_exits`
+    /// guest VM exits have been consumed.
+    ///
+    /// Drains and returns all serial output produced during the wait (including
+    /// any previously unread bytes in the capture buffer).
+    pub fn run_until_bounded(
+        &mut self,
+        pattern: &str,
+        max_exits: u64,
+    ) -> Result<SerialStepOutcome, VmError> {
+        self.ensure_schedule_execution_healthy()?;
+        if pattern.is_empty() {
+            return Err(VmError::SerialInput {
+                message: "serial wait pattern must not be empty".to_string(),
+            });
+        }
+        if self.exit_count == 0 {
+            self.reset_time_state()?;
+        }
+
+        let start_exits = self.exit_count;
+        let mut serial_output = self.take_serial_output();
+        if serial_output.contains(pattern) {
+            return Ok(SerialStepOutcome {
+                serial_output,
+                exits_executed: 0,
+                pattern_matched: true,
+                halted: false,
+            });
+        }
+
+        while self.exit_count - start_exits < max_exits {
+            let step_halted = self.step()?;
+            let chunk = self.take_serial_output();
+            if !chunk.is_empty() {
+                serial_output.push_str(&chunk);
+            }
+            let matched = serial_output.contains(pattern);
+            if matched || step_halted {
+                self.disarm_preemption_timer();
+                return Ok(SerialStepOutcome {
+                    serial_output,
+                    exits_executed: self.exit_count - start_exits,
+                    pattern_matched: matched,
+                    halted: step_halted,
+                });
+            }
+        }
+
+        self.disarm_preemption_timer();
+        Ok(SerialStepOutcome {
+            serial_output,
+            exits_executed: self.exit_count - start_exits,
+            pattern_matched: false,
+            halted: false,
+        })
+    }
+
+    /// Feed `bytes` into COM1 RX in chunks of at most [`SERIAL_RX_CHUNK_BYTES`]
+    /// (16 bytes), stepping the VM until each chunk is drained by the guest,
+    /// and optionally step until `wait_pattern` appears in serial output or the
+    /// VM halts — all within a deterministic `max_exits` budget.
+    pub fn send_serial_input_bounded(
+        &mut self,
+        bytes: &[u8],
+        wait_pattern: Option<&str>,
+        max_exits: u64,
+    ) -> Result<SerialStepOutcome, VmError> {
+        self.ensure_schedule_execution_healthy()?;
+        if wait_pattern.is_some_and(str::is_empty) {
+            return Err(VmError::SerialInput {
+                message: "serial wait pattern must not be empty".to_string(),
+            });
+        }
+        if self.exit_count == 0 {
+            self.reset_time_state()?;
+        }
+
+        let start_exits = self.exit_count;
+        let mut serial_output = self.take_serial_output();
+        let mut halted = false;
+        let mut offset = 0usize;
+
+        while offset < bytes.len() {
+            // Drain any previously queued bytes first so occupancy stays <= 16 bytes.
+            while self.serial_input_pending_bytes() > 0 {
+                if self.exit_count - start_exits >= max_exits {
+                    self.disarm_preemption_timer();
+                    return Err(VmError::SerialInput {
+                        message: format!(
+                            "exhausted exit budget ({max_exits}) while draining COM1 RX FIFO ({offset}/{} bytes sent, {} pending)",
+                            bytes.len(),
+                            self.serial_input_pending_bytes(),
+                        ),
+                    });
+                }
+                let step_halted = self.step()?;
+                let chunk = self.take_serial_output();
+                if !chunk.is_empty() {
+                    serial_output.push_str(&chunk);
+                }
+                if step_halted {
+                    halted = true;
+                    break;
+                }
+            }
+            if halted {
+                break;
+            }
+
+            let end = (offset + SERIAL_RX_CHUNK_BYTES).min(bytes.len());
+            let written = self.enqueue_serial_input(&bytes[offset..end])?;
+            offset += written;
+
+            // Step until the guest consumes this <=16-byte chunk from the FIFO.
+            while self.serial_input_pending_bytes() > 0 {
+                if self.exit_count - start_exits >= max_exits {
+                    self.disarm_preemption_timer();
+                    return Err(VmError::SerialInput {
+                        message: format!(
+                            "exhausted exit budget ({max_exits}) while guest drained COM1 RX chunk ({offset}/{} bytes sent, {} pending)",
+                            bytes.len(),
+                            self.serial_input_pending_bytes(),
+                        ),
+                    });
+                }
+                let step_halted = self.step()?;
+                let chunk = self.take_serial_output();
+                if !chunk.is_empty() {
+                    serial_output.push_str(&chunk);
+                }
+                if step_halted {
+                    halted = true;
+                    break;
+                }
+            }
+            if halted {
+                break;
+            }
+        }
+
+        if halted {
+            let pattern_matched = wait_pattern.is_some_and(|p| serial_output.contains(p));
+            self.disarm_preemption_timer();
+            return Ok(SerialStepOutcome {
+                serial_output,
+                exits_executed: self.exit_count - start_exits,
+                pattern_matched,
+                halted: true,
+            });
+        }
+
+        if let Some(pattern) = wait_pattern {
+            if serial_output.contains(pattern) {
+                self.disarm_preemption_timer();
+                return Ok(SerialStepOutcome {
+                    serial_output,
+                    exits_executed: self.exit_count - start_exits,
+                    pattern_matched: true,
+                    halted: false,
+                });
+            }
+            while self.exit_count - start_exits < max_exits {
+                let step_halted = self.step()?;
+                let chunk = self.take_serial_output();
+                if !chunk.is_empty() {
+                    serial_output.push_str(&chunk);
+                }
+                let matched = serial_output.contains(pattern);
+                if matched || step_halted {
+                    self.disarm_preemption_timer();
+                    return Ok(SerialStepOutcome {
+                        serial_output,
+                        exits_executed: self.exit_count - start_exits,
+                        pattern_matched: matched,
+                        halted: step_halted,
+                    });
+                }
+            }
+        }
+
+        self.disarm_preemption_timer();
+        Ok(SerialStepOutcome {
+            serial_output,
+            exits_executed: self.exit_count - start_exits,
+            pattern_matched: false,
+            halted: false,
+        })
+    }
 
     /// Take all serial output captured since the last call.
     ///
@@ -2417,6 +2691,12 @@ impl DeterministicVm {
     /// no longer available.
     pub fn serial_dropped_byte_count(&self) -> u64 {
         self.serial_writer.dropped_byte_count()
+    }
+
+    /// Whether a serial kernel panic / crash signature has been detected.
+    #[must_use]
+    pub const fn is_panic_detected(&self) -> bool {
+        self.panic_detected
     }
 
     // ─── Public API: determinism state ───────────────────────────────

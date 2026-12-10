@@ -88,7 +88,7 @@ const BSS_ZERO_CHUNK_BYTES: usize = 64 * 1024;
 // ═══════════════════════════════════════════════════════════════════════
 
 /// ELF address-width class of a validated PVH image.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ElfClass {
     /// 32-bit ELF (`ELFCLASS32`).
     Elf32,
@@ -221,7 +221,7 @@ impl HvmStartInfo {
 }
 
 /// Summary of a loaded Static-PVH kernel returned by `DeterministicVm::load_pvh_kernel`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PvhBootInfo {
     /// ELF32 or ELF64 class of the loaded image.
     pub class: ElfClass,

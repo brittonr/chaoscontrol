@@ -408,3 +408,370 @@ fn pvh_boots_real_noble_os_unikernel_if_present() {
     assert_eq!(tsc1, tsc2);
     assert_eq!(regs1, regs2);
 }
+
+/// Assemble a freestanding 32-bit protected-mode PVH guest that prints `"READY> "`,
+/// polls COM1 LSR/RBR (`0x3FD`/`0x3F8`) for newline-terminated lines stored at
+/// `BSS_COUNTER_PADDR`, echoes `"ECHO:<line>\nREADY> "`, and on a line starting
+/// with `'Q'` prints `"BYE\n"` and halts cleanly via `cli; hlt`.
+fn assemble_pvh_interactive_echo_guest_code() -> Vec<u8> {
+    let mut code = Vec::new();
+
+    // cld
+    code.push(0xfc);
+
+    // print_ready:
+    let print_ready_pos = code.len();
+    // mov dx, 0x03f8 (COM1 THR)
+    code.extend_from_slice(&[0x66, 0xba, 0xf8, 0x03]);
+    // mov esi, ready_str_addr
+    code.push(0xbe);
+    let ready_imm_pos = code.len();
+    code.extend_from_slice(&0u32.to_le_bytes());
+    emit_com1_print_cstr(&mut code);
+
+    // mov edi, BSS_COUNTER_PADDR (line buffer)
+    code.push(0xbf);
+    code.extend_from_slice(&BSS_COUNTER_PADDR.to_le_bytes());
+
+    // read_loop:
+    let read_loop_pos = code.len();
+    // mov dx, 0x03fd (COM1 LSR)
+    code.extend_from_slice(&[0x66, 0xba, 0xfd, 0x03]);
+    // in al, dx
+    code.push(0xec);
+    // test al, 0x01 (Data Ready)
+    code.extend_from_slice(&[0xa8, 0x01]);
+    // jz read_loop
+    let jz_rel = (read_loop_pos as isize) - ((code.len() + 2) as isize);
+    code.push(0x74);
+    code.push(i8::try_from(jz_rel).unwrap() as u8);
+
+    // mov dx, 0x03f8 (COM1 RBR)
+    code.extend_from_slice(&[0x66, 0xba, 0xf8, 0x03]);
+    // in al, dx
+    code.push(0xec);
+    // cmp al, '\n'
+    code.extend_from_slice(&[0x3c, b'\n']);
+    // je got_line
+    code.push(0x74);
+    let got_line_patch = code.len();
+    code.push(0x00);
+    // stosb
+    code.push(0xaa);
+    // jmp read_loop
+    let jmp_read_rel = (read_loop_pos as isize) - ((code.len() + 2) as isize);
+    code.push(0xeb);
+    code.push(i8::try_from(jmp_read_rel).unwrap() as u8);
+
+    // got_line:
+    let got_line_pos = code.len();
+    code[got_line_patch] = u8::try_from(got_line_pos - (got_line_patch + 1)).unwrap();
+    // mov byte ptr [edi], 0
+    code.extend_from_slice(&[0xc6, 0x07, 0x00]);
+    // cmp byte ptr [BSS_COUNTER_PADDR], 'Q'
+    code.extend_from_slice(&[0x80, 0x3d]);
+    code.extend_from_slice(&BSS_COUNTER_PADDR.to_le_bytes());
+    code.push(b'Q');
+    // je do_bye
+    code.push(0x74);
+    let do_bye_patch = code.len();
+    code.push(0x00);
+
+    // mov dx, 0x03f8
+    code.extend_from_slice(&[0x66, 0xba, 0xf8, 0x03]);
+    // mov esi, echo_str_addr
+    code.push(0xbe);
+    let echo_imm_pos = code.len();
+    code.extend_from_slice(&0u32.to_le_bytes());
+    emit_com1_print_cstr(&mut code);
+
+    // mov esi, BSS_COUNTER_PADDR
+    code.push(0xbe);
+    code.extend_from_slice(&BSS_COUNTER_PADDR.to_le_bytes());
+    emit_com1_print_cstr(&mut code);
+
+    // mov al, '\n'; out dx, al
+    code.extend_from_slice(&[0xb0, b'\n', 0xee]);
+
+    // jmp rel32 print_ready
+    code.push(0xe9);
+    let jmp_ready_rel = (print_ready_pos as isize) - ((code.len() + 4) as isize);
+    code.extend_from_slice(&i32::try_from(jmp_ready_rel).unwrap().to_le_bytes());
+
+    // do_bye:
+    let do_bye_pos = code.len();
+    code[do_bye_patch] = u8::try_from(do_bye_pos - (do_bye_patch + 1)).unwrap();
+    // mov dx, 0x03f8
+    code.extend_from_slice(&[0x66, 0xba, 0xf8, 0x03]);
+    // mov esi, bye_str_addr
+    code.push(0xbe);
+    let bye_imm_pos = code.len();
+    code.extend_from_slice(&0u32.to_le_bytes());
+    emit_com1_print_cstr(&mut code);
+    // cli; hlt; jmp -4
+    code.extend_from_slice(&[0xfa, 0xf4, 0xeb, 0xfc]);
+
+    // Embedded strings
+    let ready_addr = (ENTRY_PADDR as u32) + u32::try_from(code.len()).unwrap();
+    code.extend_from_slice(b"READY> \0");
+    let echo_addr = (ENTRY_PADDR as u32) + u32::try_from(code.len()).unwrap();
+    code.extend_from_slice(b"ECHO:\0");
+    let bye_addr = (ENTRY_PADDR as u32) + u32::try_from(code.len()).unwrap();
+    code.extend_from_slice(b"BYE\n\0");
+
+    code[ready_imm_pos..ready_imm_pos + 4].copy_from_slice(&ready_addr.to_le_bytes());
+    code[echo_imm_pos..echo_imm_pos + 4].copy_from_slice(&echo_addr.to_le_bytes());
+    code[bye_imm_pos..bye_imm_pos + 4].copy_from_slice(&bye_addr.to_le_bytes());
+    code
+}
+
+#[test]
+fn pvh_serial_rx_interactive_chunked_and_snapshot_replay() {
+    let elf = build_pvh_test_elf(&assemble_pvh_interactive_echo_guest_code());
+    let mut vm = DeterministicVm::new(pvh_vm_config()).expect("create deterministic VM");
+    vm.load_pvh_kernel(&elf, None).expect("load PVH echo ELF");
+
+    // Empty enqueue is a no-op; oversized enqueue fails closed atomically.
+    assert_eq!(vm.enqueue_serial_input(&[]).expect("empty enqueue"), 0);
+    let cap = vm.serial_input_fifo_capacity();
+    assert!(cap >= 16);
+    let overflow = vec![b'x'; cap + 1];
+    let overflow_err = vm.enqueue_serial_input(&overflow).unwrap_err();
+    assert!(
+        matches!(overflow_err, VmError::SerialInput { .. }),
+        "expected SerialInput overflow error, got {overflow_err:?}"
+    );
+    assert_eq!(
+        vm.serial_input_pending_bytes(),
+        0,
+        "failed overflow enqueue must not partially mutate FIFO"
+    );
+
+    // Empty wait pattern must fail closed.
+    assert!(matches!(
+        vm.run_until_bounded("", 100),
+        Err(VmError::SerialInput { .. })
+    ));
+
+    // Boot to initial interactive prompt.
+    let boot = vm
+        .run_until_bounded("READY> ", 5_000)
+        .expect("boot to READY> prompt");
+    assert!(boot.pattern_matched, "must observe initial READY> prompt");
+    assert!(!boot.halted);
+    assert_eq!(boot.serial_output, "READY> ");
+
+    // Capture snapshot right after initial prompt.
+    let post_boot_snap = vm.snapshot().expect("capture post-boot snapshot");
+
+    // Run a >16-byte command (31 bytes, spans two 16-byte 16550 chunks) + quit.
+    let long_cmd = b"LONG_CMD_0123456789_ABCDEFGHIJ\n";
+    assert!(long_cmd.len() > 16);
+
+    let run_script = |vm: &mut DeterministicVm| {
+        let r1 = vm
+            .send_serial_input_bounded(long_cmd, Some("READY> "), 10_000)
+            .expect("send >16B chunked command");
+        assert!(r1.pattern_matched, "must return to READY> after echo");
+        assert!(!r1.halted);
+
+        let r2 = vm
+            .send_serial_input_bounded(b"Q\n", Some("READY> "), 10_000)
+            .expect("send quit command");
+        assert!(r2.halted, "Q command must halt via cli; hlt");
+        assert!(!r2.pattern_matched);
+
+        let full_serial = format!("{}{}", r1.serial_output, r2.serial_output);
+        let regs = vm.read_vcpu_registers(0).expect("read final regs");
+        let ram_hash = blake3::hash(&vm.memory().dump());
+        (
+            full_serial,
+            vm.exit_count(),
+            vm.io_exit_count(),
+            vm.virtual_tsc(),
+            regs,
+            ram_hash,
+        )
+    };
+
+    let (serial_a, exits_a, io_a, tsc_a, regs_a, ram_a) = run_script(&mut vm);
+    assert_eq!(
+        serial_a,
+        "ECHO:LONG_CMD_0123456789_ABCDEFGHIJ\nREADY> BYE\n"
+    );
+
+    // Restore snapshot and replay exact same scripted commands.
+    vm.restore(&post_boot_snap)
+        .expect("restore post-boot snapshot");
+    let _ = vm.take_serial_output();
+    let (serial_b, exits_b, io_b, tsc_b, regs_b, ram_b) = run_script(&mut vm);
+
+    assert_eq!(serial_a, serial_b, "interactive serial replay must match");
+    assert_eq!(exits_a, exits_b, "interactive exit count must match");
+    assert_eq!(io_a, io_b, "interactive I/O exit count must match");
+    assert_eq!(tsc_a, tsc_b, "interactive virtual TSC must match");
+    assert_eq!(regs_a, regs_b, "interactive final regs must match");
+    assert_eq!(ram_a, ram_b, "interactive RAM hash must match");
+}
+
+#[test]
+fn pvh_noble_os_interactive_commands_and_snapshot_replay_if_present() {
+    let default_path = "/tmp/cc-noble-pvh-test.elf";
+    let elf_path =
+        std::env::var("CHAOSCONTROL_PVH_NOBLE_ELF").unwrap_or_else(|_| default_path.to_string());
+    if !Path::new(&elf_path).exists() {
+        eprintln!(
+            "Skipping real Noble OS interactive PVH check ({elf_path} not present; set CHAOSCONTROL_PVH_NOBLE_ELF to run)"
+        );
+        return;
+    }
+
+    let mut vm = DeterministicVm::new(pvh_vm_config()).expect("create deterministic VM");
+    vm.load_pvh_kernel_file(&elf_path, None)
+        .expect("load Noble OS Static-PVH ELF");
+
+    let boot = vm
+        .run_until_bounded("noble> ", 20_000)
+        .expect("boot Noble OS to prompt");
+    assert!(boot.pattern_matched, "must reach noble> prompt");
+    assert!(!boot.halted);
+    assert!(boot.serial_output.contains("NOBLE_PURE_OS_READY"));
+
+    let boot_snap = vm.snapshot().expect("snapshot Noble OS at noble> prompt");
+
+    let commands = [
+        "ps\n",
+        "mem\n",
+        "set alpha beta\n",
+        "get alpha\n",
+        "hotswap escalate\n", // 17 bytes (>16-byte 16550 FIFO chunk boundary)
+        "mesh deny\n",
+        "shutdown\n",
+    ];
+
+    let run_commands = |vm: &mut DeterministicVm| {
+        let mut combined = String::new();
+        let mut halted = false;
+        for cmd in commands {
+            let outcome = vm
+                .send_serial_input_bounded(cmd.as_bytes(), Some("noble> "), 50_000)
+                .unwrap_or_else(|e| panic!("command {cmd:?} failed: {e}"));
+            combined.push_str(&outcome.serial_output);
+            halted = outcome.halted;
+            if cmd != "shutdown\n" {
+                assert!(
+                    outcome.pattern_matched,
+                    "expected noble> prompt after {cmd:?}, got {:?}",
+                    outcome.serial_output
+                );
+                assert!(!halted);
+            }
+        }
+        assert!(halted, "shutdown command must halt Noble OS cleanly");
+        assert!(!vm.is_panic_detected());
+        let regs = vm.read_vcpu_registers(0).expect("read final regs");
+        let ram_hash = blake3::hash(&vm.memory().dump());
+        (
+            combined,
+            vm.exit_count(),
+            vm.io_exit_count(),
+            vm.virtual_tsc(),
+            regs,
+            ram_hash,
+        )
+    };
+
+    let (serial_a, exits_a, io_a, tsc_a, regs_a, ram_a) = run_commands(&mut vm);
+    assert!(
+        serial_a.contains("ERR_HOTSWAP_ESCALATION"),
+        "expected ERR_HOTSWAP_ESCALATION in serial output: {serial_a:?}"
+    );
+    assert!(
+        serial_a.contains("ERR_CAP_DENIED"),
+        "expected ERR_CAP_DENIED in serial output: {serial_a:?}"
+    );
+    assert!(
+        serial_a.contains("NOBLE_PURE_OS_SHUTDOWN"),
+        "expected NOBLE_PURE_OS_SHUTDOWN in serial output: {serial_a:?}"
+    );
+
+    vm.restore(&boot_snap)
+        .expect("restore Noble OS post-boot snapshot");
+    let _ = vm.take_serial_output();
+    let (serial_b, exits_b, io_b, tsc_b, regs_b, ram_b) = run_commands(&mut vm);
+
+    assert_eq!(serial_a, serial_b);
+    assert_eq!(exits_a, exits_b);
+    assert_eq!(io_a, io_b);
+    assert_eq!(tsc_a, tsc_b);
+    assert_eq!(regs_a, regs_b);
+    assert_eq!(ram_a, ram_b);
+}
+
+#[test]
+fn pvh_cli_binary_interactive_json_and_snapshot_replay() {
+    let bin_path = env!("CARGO_BIN_EXE_chaoscontrol-pvh-run");
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let elf_path = dir.path().join("interactive_echo.elf");
+    let elf = build_pvh_test_elf(&assemble_pvh_interactive_echo_guest_code());
+    std::fs::write(&elf_path, &elf).expect("write test PVH ELF");
+
+    let output = std::process::Command::new(bin_path)
+        .args([
+            "--elf",
+            elf_path.to_str().expect("utf8 path"),
+            "--seed",
+            "12345",
+            "--memory-mb",
+            "16",
+            "--max-exits",
+            "50000",
+            "--prompt",
+            "READY> ",
+            "--serial-cmd",
+            "LONG_CLI_LINE_0123456789_XYZ",
+            "--serial-cmd",
+            "Q",
+            "--snapshot-replay",
+            "--json",
+        ])
+        .output()
+        .expect("run chaoscontrol-pvh-run");
+
+    assert!(
+        output.status.success(),
+        "chaoscontrol-pvh-run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("parse JSON receipt");
+    assert_eq!(receipt["status"], "ok");
+    assert_eq!(receipt["seed"], 12345);
+    assert_eq!(
+        receipt["elf_blake3"].as_str().unwrap(),
+        blake3::hash(&elf).to_hex().as_str()
+    );
+    assert_eq!(receipt["boot_info"]["class"], "Elf64");
+    assert_eq!(receipt["halted"], true);
+    assert_eq!(receipt["panic_detected"], false);
+    assert_eq!(
+        receipt["serial_output"],
+        "READY> ECHO:LONG_CLI_LINE_0123456789_XYZ\nREADY> BYE\n"
+    );
+    assert_eq!(receipt["snapshot_replay"]["enabled"], true);
+    assert_eq!(receipt["snapshot_replay"]["matched"], true);
+    assert_eq!(
+        receipt["snapshot_replay"]["replay_execution_digest"],
+        receipt["execution_digest"]
+    );
+    assert_eq!(
+        receipt["snapshot_replay"]["replay_serial_blake3"],
+        receipt["serial_blake3"]
+    );
+    assert!(receipt["final_regs"]["rip"].is_u64());
+    assert!(receipt["ram_blake3"]
+        .as_str()
+        .is_some_and(|s| s.len() == 64));
+}

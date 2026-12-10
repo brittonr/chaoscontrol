@@ -201,10 +201,56 @@
           cargoExactRevisions = import ./nix/cargo-exact-revisions.nix {
             inherit pkgs rustToolchain;
           };
+          # Resolve locked flake inputs directly during Crane git vendoring so
+          # hosts without local Radicle storage (~/.radicle/storage/...) build
+          # reproducibly from the already-locked /nix/store inputs.
+          lockedGitSources = [
+            {
+              urls = [
+                "rad://z2QJLUqyAZnnHPiZQ1BFjLsX9ush3"
+              ];
+              input = vm-cohort-src;
+            }
+            {
+              urls = [
+                "rad://z2scC9MCm3pxk9mX4FEidRKabQ5LN"
+                "https://seed.radicle.garden/z2scC9MCm3pxk9mX4FEidRKabQ5LN.git"
+              ];
+              input = campaign-src;
+            }
+            {
+              urls = [
+                "rad://zL2ncTUeASVYwcoGkEXv9JKgGbAF"
+                "https://seed.radicle.garden/zL2ncTUeASVYwcoGkEXv9JKgGbAF.git"
+              ];
+              input = choregraph-history-src;
+            }
+          ];
+          findLockedGitSource =
+            git: rev:
+            let
+              matched = builtins.filter (
+                entry: builtins.elem git entry.urls && entry.input.rev == rev
+              ) lockedGitSources;
+            in
+            if matched == [ ] then null else (builtins.head matched).input;
+          mkCraneScopeOverrides =
+            _final: prev: {
+              cargo = cargoExactRevisions;
+              downloadCargoPackageFromGit =
+                args@{ git, rev, ... }:
+                let
+                  lockedSrc = findLockedGitSource git rev;
+                in
+                if lockedSrc != null then
+                  (prev.downloadCargoPackageFromGit args).overrideAttrs (_: {
+                    src = lockedSrc;
+                  })
+                else
+                  prev.downloadCargoPackageFromGit args;
+            };
           # Metadata must preserve pathless Radicle package IDs in every host check.
-          craneLib = ((crane.mkLib pkgs).overrideToolchain rustToolchain).overrideScope (
-            _final: _prev: { cargo = cargoExactRevisions; }
-          );
+          craneLib = ((crane.mkLib pkgs).overrideToolchain rustToolchain).overrideScope mkCraneScopeOverrides;
 
           # Keep Octet's compiler/Dylint cohort; repair only its Cargo client.
           mkOctetConsumerCheck =
@@ -235,9 +281,7 @@
           muslRustToolchain = pkgs.rust-bin.stable.latest.default.override {
             targets = [ "x86_64-unknown-linux-musl" ];
           };
-          muslCraneLib = ((crane.mkLib pkgs).overrideToolchain muslRustToolchain).overrideScope (
-            _final: _prev: { cargo = cargoExactRevisions; }
-          );
+          muslCraneLib = ((crane.mkLib pkgs).overrideToolchain muslRustToolchain).overrideScope mkCraneScopeOverrides;
           muslCC = pkgs.pkgsCross.musl64.stdenv.cc;
 
           # Filter source to include Rust-relevant files, BPF sources, and

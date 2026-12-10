@@ -30,6 +30,7 @@ pub mod dlog;
 pub mod memory;
 pub mod perf;
 pub mod protocol_observation;
+pub mod pvh;
 pub mod registers;
 pub mod scheduler;
 pub mod sim_adapter;

@@ -561,6 +561,9 @@ pub enum VmError {
     #[snafu(display("Failed to load kernel"))]
     KernelLoad { source: linux_loader::loader::Error },
 
+    #[snafu(display("PVH kernel load error: {source}"), context(false))]
+    Pvh { source: crate::pvh::PvhError },
+
     #[snafu(display("Failed to write to guest memory"))]
     GuestMemoryWrite,
 
@@ -1927,6 +1930,102 @@ impl DeterministicVm {
         Ok(())
     }
 
+    /// Load a Static-PVH bare-metal ELF32/ELF64 unikernel image from bytes
+    /// and configure the BSP vCPU for 32-bit flat protected-mode entry per the
+    /// Xen PVH v1 boot protocol.
+    ///
+    /// This preserves [`load_kernel`](Self::load_kernel) unchanged for Linux
+    /// kernels while enabling direct deterministic KVM boot, snapshotting, and
+    /// replay of bare-metal Static-PVH unikernels.
+    pub fn load_pvh_kernel(
+        &mut self,
+        elf_bytes: &[u8],
+        cmdline: Option<&str>,
+    ) -> Result<crate::pvh::PvhBootInfo, VmError> {
+        let memory_size = self.memory.size() as u64;
+        // Validate ELF structure fail-closed before mutating guest memory.
+        let _validated = crate::pvh::parse_pvh_elf(elf_bytes, memory_size)?;
+
+        let rsdp_paddr = if self.vcpus.len() > 1 {
+            let rsdp =
+                acpi::write_acpi_tables(self.memory.inner(), self.vcpus.len()).map_err(|e| {
+                    SnapshotSnafu {
+                        message: format!("ACPI table generation: {e}"),
+                    }
+                    .build()
+                })?;
+            info!(
+                "ACPI tables written for {} vCPUs (RSDP={:#x})",
+                self.vcpus.len(),
+                rsdp
+            );
+            rsdp
+        } else {
+            0
+        };
+
+        let (boot_info, load_segments) = crate::pvh::load_pvh_into_memory_with_segments(
+            &self.memory,
+            elf_bytes,
+            cmdline,
+            rsdp_paddr,
+        )?;
+
+        self.setup_pvh_sregs()?;
+        self.setup_pvh_regs(boot_info.phys32_entry, boot_info.hvm_start_info_paddr)?;
+        self.setup_fpu()?;
+
+        // Populate SDK transport mode in the reserved hypercall page when the
+        // page fits in guest RAM and does not collide with any PT_LOAD segment.
+        let hypercall_end = HYPERCALL_PAGE_ADDR + HYPERCALL_PAGE_SIZE as u64;
+        if hypercall_end <= memory_size
+            && !crate::pvh::load_segments_overlap_range(
+                &load_segments,
+                HYPERCALL_PAGE_ADDR,
+                hypercall_end,
+            )
+        {
+            let transport = if self.vmcall_enabled {
+                chaoscontrol_protocol::TRANSPORT_VMCALL
+            } else {
+                chaoscontrol_protocol::TRANSPORT_PORT_IO
+            };
+            self.memory
+                .inner()
+                .write_slice(
+                    &[transport],
+                    GuestAddress(
+                        HYPERCALL_PAGE_ADDR + chaoscontrol_protocol::TRANSPORT_MODE_OFFSET,
+                    ),
+                )
+                .map_err(|_| GuestMemoryWriteSnafu.build())?;
+        }
+
+        info!(
+            "Loaded Static-PVH {:?} kernel: phys32_entry={:#x}, hvm_start_info={:#x}, segments={}, end={:#x}",
+            boot_info.class,
+            boot_info.phys32_entry,
+            boot_info.hvm_start_info_paddr,
+            boot_info.load_segment_count,
+            boot_info.highest_paddr_end,
+        );
+
+        Ok(boot_info)
+    }
+
+    /// Load a Static-PVH bare-metal ELF32/ELF64 unikernel image from a bounded
+    /// regular file path (retaining `O_NOFOLLOW` policy).
+    pub fn load_pvh_kernel_file(
+        &mut self,
+        elf_path: &str,
+        cmdline: Option<&str>,
+    ) -> Result<crate::pvh::PvhBootInfo, VmError> {
+        info!("Loading Static-PVH kernel from {}", elf_path);
+        let elf_file = open_boot_file(std::path::Path::new(elf_path), MAX_KERNEL_FILE_BYTES)?;
+        let elf_bytes = read_boot_handle(&elf_file, MAX_KERNEL_FILE_BYTES)?;
+        self.load_pvh_kernel(&elf_bytes, cmdline)
+    }
+
     /// Return the exact guest operating-system determinism profile.
     #[must_use]
     pub fn guest_determinism_profile(&self) -> &GuestDeterminismProfile {
@@ -2118,6 +2217,46 @@ impl DeterministicVm {
             rbp: BOOT_STACK_POINTER,
             rsi: ZERO_PAGE_START, // Pointer to boot params
             rflags: 0x2,          // Reserved bit must be set
+            ..Default::default()
+        };
+        self.vcpus[0].set_regs(&regs).context(SetRegistersSnafu)?;
+        Ok(())
+    }
+
+    /// Set up 32-bit flat protected-mode special registers for Xen PVH boot on BSP (vCPU 0).
+    fn setup_pvh_sregs(&self) -> Result<(), VmError> {
+        let mut sregs = self.vcpus[0].get_sregs().context(GetSregsSnafu)?;
+
+        sregs.cs = crate::pvh::pvh_code32_segment();
+        let data_seg = crate::pvh::pvh_data32_segment();
+        sregs.ds = data_seg;
+        sregs.es = data_seg;
+        sregs.fs = data_seg;
+        sregs.gs = data_seg;
+        sregs.ss = data_seg;
+        sregs.tr = crate::pvh::pvh_tss_segment();
+
+        sregs.gdt.base = BOOT_GDT_OFFSET;
+        sregs.gdt.limit = (GDT_ENTRY_COUNT as u16) * 8 - 1;
+        sregs.idt.base = BOOT_IDT_OFFSET;
+        sregs.idt.limit = 8 - 1;
+
+        // Xen PVH boot protocol: CR0.PE=1, CR0.PG=0, CR3=0, CR4=0, EFER=0.
+        sregs.cr0 = X86_CR0_PE;
+        sregs.cr3 = 0;
+        sregs.cr4 = 0;
+        sregs.efer = 0;
+
+        self.vcpus[0].set_sregs(&sregs).context(SetSregsSnafu)?;
+        Ok(())
+    }
+
+    /// Set up general-purpose registers for Xen PVH boot on BSP (vCPU 0).
+    fn setup_pvh_regs(&self, phys32_entry: u32, hvm_start_info_paddr: u64) -> Result<(), VmError> {
+        let regs = kvm_regs {
+            rip: u64::from(phys32_entry),
+            rbx: hvm_start_info_paddr,
+            rflags: 0x2, // IF=0, reserved bit 1 set (deterministic)
             ..Default::default()
         };
         self.vcpus[0].set_regs(&regs).context(SetRegistersSnafu)?;
@@ -4263,29 +4402,40 @@ impl DeterministicVm {
         self.exits_since_last_sdk += 1;
 
         let (halted, wake_vcpu) = if self.vcpus.len() == 1 {
-            // KVM consumes HLT internally with an in-kernel LAPIC. Whether
-            // observed directly or through MP_STATE_HALTED after a host
-            // interrupt, only the architectural halt permits this time jump.
-            // Mirror guest PIT programming that occurred within KVM_RUN.
-            let mut delivered = self.sync_and_suppress_pit()?;
-            if !delivered {
-                if let Some(deadline) = self.pit.next_irq_tsc() {
-                    // Generic advance_to rounds up to an exit-time quantum.
-                    // Architectural idle instead reaches this exact deadline.
-                    if !self.virtual_tsc.is_frozen() {
-                        self.virtual_tsc.set(self.virtual_tsc.read().max(deadline));
-                    }
-                    delivered = self.sync_and_suppress_pit()?;
-                    if delivered {
-                        log::debug!(
-                            "HLT woken by PIT deadline={} tsc={}",
-                            deadline,
-                            self.virtual_tsc.read()
-                        );
+            // Architecturally, `cli; hlt` (RFLAGS.IF == 0) cannot be woken by
+            // maskable external interrupts such as PIT IRQ 0; treat it as a
+            // terminal halt rather than advancing virtual time forever.
+            const X86_RFLAGS_IF: u64 = 0x200;
+            let interrupts_enabled = self.vcpus[self.active_vcpu]
+                .get_regs()
+                .map_or(true, |regs| (regs.rflags & X86_RFLAGS_IF) != 0);
+            if !interrupts_enabled {
+                (true, None)
+            } else {
+                // KVM consumes HLT internally with an in-kernel LAPIC. Whether
+                // observed directly or through MP_STATE_HALTED after a host
+                // interrupt, only the architectural halt permits this time jump.
+                // Mirror guest PIT programming that occurred within KVM_RUN.
+                let mut delivered = self.sync_and_suppress_pit()?;
+                if !delivered {
+                    if let Some(deadline) = self.pit.next_irq_tsc() {
+                        // Generic advance_to rounds up to an exit-time quantum.
+                        // Architectural idle instead reaches this exact deadline.
+                        if !self.virtual_tsc.is_frozen() {
+                            self.virtual_tsc.set(self.virtual_tsc.read().max(deadline));
+                        }
+                        delivered = self.sync_and_suppress_pit()?;
+                        if delivered {
+                            log::debug!(
+                                "HLT woken by PIT deadline={} tsc={}",
+                                deadline,
+                                self.virtual_tsc.read()
+                            );
+                        }
                     }
                 }
+                (!delivered, delivered.then_some(BSP_VCPU_INDEX))
             }
-            (!delivered, delivered.then_some(BSP_VCPU_INDEX))
         } else {
             self.virtual_tsc.tick();
             let delivered = self.sync_and_suppress_pit()?;
@@ -4697,7 +4847,7 @@ impl DeterministicVm {
         // their existing operational-error meaning, before and after setup.
         // Coarse SMP uses a separately checked thread watchdog for abort only.
         if num_vcpus == 1 {
-            Self::install_sigalrm_handler()?;
+            self.init_thread_timer()?;
             self.arm_preemption_timer(self.watchdog_microseconds);
         }
         if coarse {

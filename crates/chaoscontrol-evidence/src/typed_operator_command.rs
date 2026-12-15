@@ -356,7 +356,7 @@ fn validate_relative_directory(value: &str) -> Result<(), String> {
 }
 
 fn valid_blake3(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LENGTH && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    value.len() == BLAKE3_HEX_LENGTH && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 fn require(condition: bool, message: &str) -> Result<(), String> {

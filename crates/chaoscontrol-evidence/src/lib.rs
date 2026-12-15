@@ -2454,7 +2454,7 @@ fn validate_fresh_proof_receipt(
 
 fn valid_sha256(value: &str) -> bool {
     value.strip_prefix("sha256:").is_some_and(|hex| {
-        hex.len() == SHA256_HEX_LENGTH && hex.chars().all(|ch| ch.is_ascii_hexdigit())
+        hex.len() == SHA256_HEX_LENGTH && hex.chars().all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
     })
 }
 

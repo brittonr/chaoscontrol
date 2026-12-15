@@ -1,0 +1,17 @@
+{
+  "depends_on": [
+    "add-adversarial-wasm-component-rail",
+    "add-onixos-iroh-molten-fleet-cohort",
+    "evaluate-page-addressed-snapshots",
+    "repair-incremental-snapshot-lineage"
+  ],
+  "groups": [
+    "derive-world",
+    "wave-10"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

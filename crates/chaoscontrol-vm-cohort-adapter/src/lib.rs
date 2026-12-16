@@ -13,12 +13,14 @@
 //! Fault, scheduler, assertion, coverage, exploration, replay, guest, and
 //! evidence meaning remains in ChaosControl.
 
+pub mod cohort_rebase;
 mod execution;
 mod mapping;
 mod model;
 mod parity;
 mod selection;
 
+pub use cohort_rebase::*;
 pub use execution::*;
 pub use mapping::*;
 pub use model::*;

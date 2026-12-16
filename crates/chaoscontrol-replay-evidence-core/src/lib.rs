@@ -18,6 +18,7 @@
 pub mod claims;
 pub mod classify;
 pub mod dto;
+pub mod hypervisor_continuum;
 pub mod non_null_option;
 pub mod schedule_derivation;
 pub mod validate;
@@ -26,6 +27,14 @@ pub use dto::{
     ArtifactHash, ReplayClass, ReplayCommandContext, ReplayParentSnapshotRef,
     ReplayScheduleVariant, ReplaySnapshotValidation, ReplayVerdict, SnapshotValidationStatus,
     NOT_REPRODUCED_EXIT_STATUS, REPLAY_VERDICT_SCHEMA_VERSION, REPRODUCED_EXIT_STATUS,
+};
+pub use hypervisor_continuum::{
+    require_single_vcpu, AdversarialFaultClass, CampaignOutcome, CampaignSummaryV1,
+    CanonicalSdkAssertion, HypervisorContinuumError, KilnFailureTraceEventV1, KilnFailureTraceV1,
+    PvhDerivationReceiptV1, RepeatabilityGateReceiptV1, RepeatabilityGateStatus,
+    SdkAssertionOutcome, VeinInvariantBinding, CONTINUUM_CAMPAIGN_SUMMARY_SCHEMA_V1,
+    KILN_FAILURE_TRACE_SCHEMA_V1, PVH_DERIVATION_RECEIPT_SCHEMA_V1, REPEATABILITY_GATE_FAIL_TOKEN,
+    REPEATABILITY_GATE_PASS_TOKEN, REPEATABILITY_GATE_RECEIPT_SCHEMA_V1,
 };
 pub use schedule_derivation::{
     canonical_fault_schedule_digest, enforce_single_vcpu, is_canonical_blake3_hex,

@@ -19,12 +19,19 @@ pub mod claims;
 pub mod classify;
 pub mod dto;
 pub mod non_null_option;
+pub mod schedule_derivation;
 pub mod validate;
 
 pub use dto::{
     ArtifactHash, ReplayClass, ReplayCommandContext, ReplayParentSnapshotRef,
     ReplayScheduleVariant, ReplaySnapshotValidation, ReplayVerdict, SnapshotValidationStatus,
     NOT_REPRODUCED_EXIT_STATUS, REPLAY_VERDICT_SCHEMA_VERSION, REPRODUCED_EXIT_STATUS,
+};
+pub use schedule_derivation::{
+    canonical_fault_schedule_digest, enforce_single_vcpu, is_canonical_blake3_hex,
+    FaultScheduleEvent, MantleCommitDerivationWireV1, ScheduleDerivationError,
+    ScheduleDerivationV1, ScheduleRebaseVerdict, ScheduleTraceVerdict,
+    COMMIT_DERIVATION_DOMAIN_V1, COMMIT_DERIVATION_SCHEMA_V1, REQUIRED_VCPUS,
 };
 pub use validate::{
     ValidationError, CURRENT_SNAPSHOT_CODEC, CURRENT_SNAPSHOT_SCHEMA_VERSION, FILE_STORE_KIND,

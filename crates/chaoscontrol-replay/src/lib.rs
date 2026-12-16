@@ -170,6 +170,7 @@ pub mod moment;
 pub mod observation;
 pub mod recording;
 pub mod replay;
+pub mod schedule_rebase;
 pub mod serialize;
 pub mod session;
 pub mod snapshot_store;
@@ -184,6 +185,12 @@ pub use recording::{RecordedEvent, Recorder, Recording, RecordingConfig};
 pub use replay::{
     MemoryModification, RealSimulationRunner, ReplayEngine, ReplayError, ReplayResult,
     SimulationRunner,
+};
+pub use schedule_rebase::{
+    events_from_fault_schedule, rebase_fault_schedule, ScheduleExecutionObservation,
+    ScheduleRebaseError, ScheduleRebaseExecutor, ScheduleRebaseReceiptV1, ScheduleRebaseRequest,
+    DEFAULT_NANOSECONDS_PER_TICK, SCHEDULE_REBASE_RECEIPT_DOMAIN_V1,
+    SCHEDULE_REBASE_RECEIPT_SCHEMA_V1,
 };
 
 pub use serialize::{

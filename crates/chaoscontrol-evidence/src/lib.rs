@@ -104,6 +104,15 @@ pub use causality_shell::{
     MinimizationExecution, CAUSALITY_RECEIPT_SCHEMA_VERSION, CAUSALITY_REQUEST_SCHEMA_VERSION,
     MAX_CAUSALITY_ARTIFACT_BYTES,
 };
+pub use chaoscontrol_protocol::fleet_profiles::{
+    self, validate_fleet_profile_spec, validate_mantle_guest_image_manifest,
+    validate_mantle_guest_image_manifest_with_policy, validate_rising_tide_verdict,
+    EvidenceClass as RisingTideEvidenceClass, FleetChaosProfileId, FleetChaosProfileSpec,
+    FleetFaultClass, FleetProfileError, MantleGuestImageManifest, MantleImagePolicy,
+    MantleManifestError, PathValidationError, RisingTideEvidenceVerdict, RisingTideVerdictError,
+    TcbTamperTarget, VerdictOutcome, FLEET_PROFILE_SPEC_SCHEMA, MANTLE_GUEST_IMAGE_SCHEMA,
+    ONIXOS_RESCUE_BINARY_PATH, ONIXOS_RESCUE_PROTOCOL, RISING_TIDE_VERDICT_SCHEMA,
+};
 pub use chaoscontrol_smr;
 pub use consistency_checker::{
     check_history_path as check_consistency_history_path, history_digest,

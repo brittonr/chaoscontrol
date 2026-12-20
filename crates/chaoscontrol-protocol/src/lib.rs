@@ -19,6 +19,7 @@
 //! so the Linux kernel will never allocate it, but it is backed by the
 //! KVM memory region and identity-mapped by the guest page tables.
 
+#![forbid(unsafe_code)]
 #![cfg_attr(not(feature = "std"), no_std)]
 
 #[cfg(feature = "std")]
@@ -33,6 +34,8 @@ mod canonical;
 pub mod diagnostic;
 #[cfg(feature = "std")]
 pub mod fallback;
+#[cfg(feature = "std")]
+pub mod fleet_profiles;
 #[cfg(feature = "std")]
 pub mod guest_process;
 #[cfg(feature = "std")]

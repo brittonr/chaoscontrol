@@ -25,6 +25,9 @@ pub const ONIXOS_RESCUE_BINARY_PATH: &str = "/var/lib/onixos-rescue/bin/onixos-r
 /// Anti-lockout rescue protocol asserted by [`FleetChaosProfileId::OnixosSwitchV1`].
 pub const ONIXOS_RESCUE_PROTOCOL: &str = "/onix/rescue/1";
 
+/// Exact length of a lowercase hex-encoded Git SHA-1 commit revision.
+pub const GIT_SHA1_HEX_LENGTH: usize = 40;
+
 /// Exact length of a lowercase hex-encoded BLAKE3-256 / SHA-256 digest.
 pub const HEX_64_LENGTH: usize = 64;
 
@@ -270,6 +273,7 @@ pub enum FleetProfileError {
     InvalidVmCount { expected: u8, actual: u8 },
     DeterministicSingleVcpuRequired { actual: u8 },
     EmptyCohortRoles,
+    InvalidCohortRole,
     DuplicateCohortRole,
     MissingRequiredCohortRole { role: &'static str },
     DuplicateFaultClass,
@@ -300,6 +304,9 @@ impl fmt::Display for FleetProfileError {
                 )
             }
             Self::EmptyCohortRoles => formatter.write_str("cohort_roles must not be empty"),
+            Self::InvalidCohortRole => {
+                formatter.write_str("cohort_roles contains an empty, oversized, or control entry")
+            }
             Self::DuplicateCohortRole => formatter.write_str("cohort_roles contains a duplicate"),
             Self::MissingRequiredCohortRole { role } => {
                 write!(formatter, "missing required cohort role: {role}")
@@ -352,7 +359,13 @@ pub fn validate_fleet_profile_spec(spec: &FleetChaosProfileSpec) -> Result<(), F
     }
     let mut role_set = BTreeSet::new();
     for role in &spec.cohort_roles {
-        if role.trim().is_empty() || !role_set.insert(role.as_str()) {
+        if role.trim().is_empty()
+            || role.len() > MAX_NON_CLAIM_BYTES
+            || has_forbidden_control_bytes(role)
+        {
+            return Err(FleetProfileError::InvalidCohortRole);
+        }
+        if !role_set.insert(role.as_str()) {
             return Err(FleetProfileError::DuplicateCohortRole);
         }
     }
@@ -458,8 +471,16 @@ pub fn validate_fleet_profile_spec(spec: &FleetChaosProfileSpec) -> Result<(), F
 /// Admission policy for [`MantleGuestImageManifest`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MantleImagePolicy {
-    /// Reject `nix_free == false` and any `/nix/` store path references.
+    /// Enforce zero-Nix admission (`nix_free == true`): admits immutable Mantle
+    /// CA store paths under `/nix/store/<entry>` (from `--nix-compat --store /nix/store`),
+    /// `/mantle/store/...`, and `/var/lib/mantle/...`, while rejecting Nix
+    /// daemon/DB/profile runtime paths (`/nix/var/...`, `/nix/store/.links/...`,
+    /// `/nix/profile/...`, etc.) and any `nix_free == false` manifest.
     ZeroNix,
+    /// Stricter zero-Nix admission requiring native Mantle paths only: rejects
+    /// `nix_free == false` and any `/nix` or `/nix/...` path (including
+    /// `/nix/store/...`).
+    MantleNativePrefixOnly,
     /// Allow transitional Nix-backed images while still enforcing path hygiene
     /// and 64-hex BLAKE3 digests.
     AllowNixTransition,
@@ -550,7 +571,7 @@ impl fmt::Display for MantleManifestError {
             Self::ForbiddenNixPath { field } => {
                 write!(
                     formatter,
-                    "mantle guest image field {field} must not reference /nix under zero-Nix policy"
+                    "mantle guest image field {field} references a forbidden Nix runtime/store path under the active policy"
                 )
             }
             Self::InvalidPath { field, reason } => {
@@ -587,7 +608,11 @@ pub fn validate_mantle_guest_image_manifest_with_policy(
     if manifest.schema != MANTLE_GUEST_IMAGE_SCHEMA {
         return Err(MantleManifestError::InvalidSchema);
     }
-    if policy == MantleImagePolicy::ZeroNix && !manifest.nix_free {
+    if matches!(
+        policy,
+        MantleImagePolicy::ZeroNix | MantleImagePolicy::MantleNativePrefixOnly
+    ) && !manifest.nix_free
+    {
         return Err(MantleManifestError::NixFreeRequired);
     }
     if !SUPPORTED_TARGET_ARCHS.contains(&manifest.target_arch.as_str()) {
@@ -601,8 +626,14 @@ pub fn validate_mantle_guest_image_manifest_with_policy(
     ] {
         validate_clean_absolute_file_path(path)
             .map_err(|reason| MantleManifestError::InvalidPath { field, reason })?;
-        if (policy == MantleImagePolicy::ZeroNix || manifest.nix_free) && is_nix_prefixed_path(path)
-        {
+        let forbidden = match policy {
+            MantleImagePolicy::ZeroNix => is_forbidden_nix_runtime_path(path),
+            MantleImagePolicy::MantleNativePrefixOnly => is_any_nix_prefixed_path(path),
+            MantleImagePolicy::AllowNixTransition => {
+                manifest.nix_free && is_forbidden_nix_runtime_path(path)
+            }
+        };
+        if forbidden {
             return Err(MantleManifestError::ForbiddenNixPath { field });
         }
     }
@@ -725,6 +756,7 @@ pub enum RisingTideVerdictError {
     InvalidHex64Field {
         field: &'static str,
     },
+    InvalidSourceRev,
     UnexpectedNotApplicableReason,
     InvalidNotApplicableReason,
 }
@@ -758,6 +790,9 @@ impl fmt::Display for RisingTideVerdictError {
                     "missing or non-64-hex lowercase digest for {field}"
                 )
             }
+            Self::InvalidSourceRev => formatter.write_str(
+                "missing or invalid source_rev (expected 40-hex Git SHA-1 or 64-hex Git SHA-256/BLAKE3 lowercase)",
+            ),
             Self::UnexpectedNotApplicableReason => formatter.write_str(
                 "not_applicable_reason is only valid when outcome is not_applicable",
             ),
@@ -784,8 +819,9 @@ impl std::error::Error for RisingTideVerdictError {}
 /// 5. Passing `FleetQuorumV1` verdicts must have
 ///    `single_member_disk_loss_exercised == true` (reboot does not satisfy
 ///    disk loss).
-/// 6. Mandatory 64-hex lowercase bindings for `replay_capsule_blake3`,
-///    `executing_bin_blake3`, and `source_rev`.
+/// 6. Mandatory 64-hex lowercase bindings for `replay_capsule_blake3` and
+///    `executing_bin_blake3`, and 40-hex (Git SHA-1) or 64-hex (Git SHA-256 /
+///    BLAKE3) lowercase binding for `source_rev`.
 pub fn validate_rising_tide_verdict(
     verdict: &RisingTideEvidenceVerdict,
 ) -> Result<(), RisingTideVerdictError> {
@@ -842,11 +878,14 @@ pub fn validate_rising_tide_verdict(
             "executing_bin_blake3",
             verdict.executing_bin_blake3.as_str(),
         ),
-        ("source_rev", verdict.source_rev.as_str()),
     ] {
         if !is_lower_hex_64(value) {
             return Err(RisingTideVerdictError::InvalidHex64Field { field });
         }
+    }
+
+    if !is_valid_source_rev(&verdict.source_rev) {
+        return Err(RisingTideVerdictError::InvalidSourceRev);
     }
 
     if let Some(reason) = &verdict.not_applicable_reason {
@@ -864,11 +903,23 @@ pub fn validate_rising_tide_verdict(
     Ok(())
 }
 
-fn is_lower_hex_64(value: &str) -> bool {
-    value.len() == HEX_64_LENGTH
+fn is_lower_hex_len(value: &str, expected_len: usize) -> bool {
+    value.len() == expected_len
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
+fn is_lower_hex_40(value: &str) -> bool {
+    is_lower_hex_len(value, GIT_SHA1_HEX_LENGTH)
+}
+
+fn is_lower_hex_64(value: &str) -> bool {
+    is_lower_hex_len(value, HEX_64_LENGTH)
+}
+
+fn is_valid_source_rev(value: &str) -> bool {
+    is_lower_hex_40(value) || is_lower_hex_64(value)
 }
 
 fn has_forbidden_control_bytes(value: &str) -> bool {
@@ -877,8 +928,23 @@ fn has_forbidden_control_bytes(value: &str) -> bool {
         .any(|byte| byte == 0 || (byte.is_ascii_control() && byte != b'\t'))
 }
 
-fn is_nix_prefixed_path(path: &str) -> bool {
+fn is_any_nix_prefixed_path(path: &str) -> bool {
     path == "/nix" || path.starts_with("/nix/")
+}
+
+/// Rejects Nix daemon/DB/profile/state paths under `/nix/` (such as
+/// `/nix/var/nix/...`, `/nix/var/nix/db/...`, `/nix/var/nix/daemon-socket/...`,
+/// `/nix/store/.links/...`, or bare `/nix/store`), while admitting immutable
+/// Mantle CA store entries materialized at `/nix/store/<hash>-<name>` via
+/// `--nix-compat --store /nix/store`.
+fn is_forbidden_nix_runtime_path(path: &str) -> bool {
+    if !is_any_nix_prefixed_path(path) {
+        return false;
+    }
+    let Some(store_entry) = path.strip_prefix("/nix/store/") else {
+        return true;
+    };
+    store_entry.is_empty() || store_entry.starts_with('.')
 }
 
 fn validate_clean_absolute_file_path(value: &str) -> Result<(), PathValidationError> {
@@ -915,6 +981,10 @@ fn validate_clean_absolute_file_path(value: &str) -> Result<(), PathValidationEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hex40(ch: char) -> String {
+        std::iter::repeat_n(ch, GIT_SHA1_HEX_LENGTH).collect()
+    }
 
     fn hex64(ch: char) -> String {
         std::iter::repeat_n(ch, HEX_64_LENGTH).collect()
@@ -1086,14 +1156,72 @@ mod tests {
     }
 
     #[test]
+    fn cohort_roles_reject_blank_control_and_duplicate_entries_distinctly() {
+        let mut blank_role = FleetChaosProfileId::OnixosSwitchV1.canonical_spec();
+        blank_role.cohort_roles = vec!["   ".to_string()];
+        assert_eq!(
+            validate_fleet_profile_spec(&blank_role),
+            Err(FleetProfileError::InvalidCohortRole)
+        );
+
+        let mut control_role = FleetChaosProfileId::OnixosSwitchV1.canonical_spec();
+        control_role.cohort_roles = vec!["onixos\nhost".to_string()];
+        assert_eq!(
+            validate_fleet_profile_spec(&control_role),
+            Err(FleetProfileError::InvalidCohortRole)
+        );
+
+        let mut dup_role = FleetChaosProfileId::OnixosSwitchV1.canonical_spec();
+        dup_role.cohort_roles.push("onixos-host".to_string());
+        assert_eq!(
+            validate_fleet_profile_spec(&dup_role),
+            Err(FleetProfileError::DuplicateCohortRole)
+        );
+    }
+
+    #[test]
     fn mantle_guest_image_manifest_validates_zero_nix_and_rejects_violations() {
         let valid = valid_mantle_manifest();
         valid.validate().expect("valid zero-Nix manifest");
+
+        // Zero-Nix OnixOS Mantle `--nix-compat --store /nix/store` and `/mantle/store/`
+        // paths are admitted under ZeroNix when nix_free == true.
+        let mut nix_compat_mantle = valid_mantle_manifest();
+        nix_compat_mantle.kernel_path =
+            "/nix/store/8ki40sdb3cb8zyg7zsvjlmybgir46z6b-chaoscontrol-vmlinux".to_string();
+        nix_compat_mantle.initrd_path =
+            "/mantle/store/d6vq1pg2m33sgz3w3ycysnwkvf7ghn2n-initrd/initrd.cpio.zst".to_string();
+        nix_compat_mantle.guest_bin_path = "/var/lib/mantle/images/x86_64/onixos-guest".to_string();
+        validate_mantle_guest_image_manifest(&nix_compat_mantle)
+            .expect("zero-Nix Mantle --nix-compat /nix/store CA path must admit");
+
+        // Stricter native-only mode rejects /nix/store paths while admitting /mantle/store.
+        assert_eq!(
+            validate_mantle_guest_image_manifest_with_policy(
+                &nix_compat_mantle,
+                MantleImagePolicy::MantleNativePrefixOnly,
+            ),
+            Err(MantleManifestError::ForbiddenNixPath {
+                field: "kernel_path"
+            })
+        );
+        validate_mantle_guest_image_manifest_with_policy(
+            &valid,
+            MantleImagePolicy::MantleNativePrefixOnly,
+        )
+        .expect("native-only policy admits /var/lib/mantle paths");
 
         let mut not_nix_free = valid_mantle_manifest();
         not_nix_free.nix_free = false;
         assert_eq!(
             validate_mantle_guest_image_manifest(&not_nix_free),
+            Err(MantleManifestError::NixFreeRequired)
+        );
+        assert_eq!(
+            validate_mantle_guest_image_manifest_with_policy(
+                &not_nix_free,
+                MantleImagePolicy::MantleNativePrefixOnly,
+            ),
             Err(MantleManifestError::NixFreeRequired)
         );
         validate_mantle_guest_image_manifest_with_policy(
@@ -1102,14 +1230,23 @@ mod tests {
         )
         .expect("explicit transition policy allows nix_free=false");
 
-        let mut nix_store_sneak = valid_mantle_manifest();
-        nix_store_sneak.kernel_path = "/nix/store/aaa-vmlinux".to_string();
-        assert_eq!(
-            validate_mantle_guest_image_manifest(&nix_store_sneak),
-            Err(MantleManifestError::ForbiddenNixPath {
-                field: "kernel_path"
-            })
-        );
+        // Nix daemon, DB, profile, and internal store paths are rejected under ZeroNix.
+        for forbidden_path in [
+            "/nix/var/nix/profiles/system/kernel",
+            "/nix/var/nix/db/db.sqlite",
+            "/nix/var/nix/daemon-socket/socket",
+            "/nix/store/.links/deadbeef",
+            "/nix/store",
+        ] {
+            let mut bad_nix_runtime = valid_mantle_manifest();
+            bad_nix_runtime.kernel_path = forbidden_path.to_string();
+            assert_eq!(
+                validate_mantle_guest_image_manifest(&bad_nix_runtime),
+                Err(MantleManifestError::ForbiddenNixPath {
+                    field: "kernel_path"
+                })
+            );
+        }
 
         let mut relative_path = valid_mantle_manifest();
         relative_path.initrd_path = "images/initrd.cpio.zst".to_string();
@@ -1248,27 +1385,27 @@ mod tests {
     }
 
     #[test]
-    fn rising_tide_rejects_missing_or_non_64_hex_provenance_fields() {
-        let cases = [
-            "replay_capsule_blake3",
-            "executing_bin_blake3",
-            "source_rev",
-        ];
-        let bad_values = [
+    fn rising_tide_rejects_missing_or_malformed_provenance_fields_and_admits_git_sha1() {
+        let mut sha1_verdict = valid_verdict(FleetChaosProfileId::OnixosSwitchV1);
+        sha1_verdict.source_rev = hex40('d');
+        validate_rising_tide_verdict(&sha1_verdict)
+            .expect("40-lower-hex Git SHA-1 source_rev must admit");
+
+        let bad_hex64_values = [
             "",
             "deadbeef",
+            &"a".repeat(40),
             &"g".repeat(64),
             &"A".repeat(64),
             &"a".repeat(63),
         ];
 
-        for field in cases {
-            for bad in bad_values {
+        for field in ["replay_capsule_blake3", "executing_bin_blake3"] {
+            for bad in bad_hex64_values {
                 let mut verdict = valid_verdict(FleetChaosProfileId::OnixosSwitchV1);
                 match field {
                     "replay_capsule_blake3" => verdict.replay_capsule_blake3 = bad.to_string(),
                     "executing_bin_blake3" => verdict.executing_bin_blake3 = bad.to_string(),
-                    "source_rev" => verdict.source_rev = bad.to_string(),
                     _ => unreachable!(),
                 }
                 assert_eq!(
@@ -1276,6 +1413,26 @@ mod tests {
                     Err(RisingTideVerdictError::InvalidHex64Field { field })
                 );
             }
+        }
+
+        let bad_source_revs = [
+            "",
+            "deadbeef",
+            &"a".repeat(39),
+            &"a".repeat(41),
+            &"A".repeat(40),
+            &"g".repeat(40),
+            &"g".repeat(64),
+            &"A".repeat(64),
+            &"a".repeat(63),
+        ];
+        for bad in bad_source_revs {
+            let mut verdict = valid_verdict(FleetChaosProfileId::OnixosSwitchV1);
+            verdict.source_rev = bad.to_string();
+            assert_eq!(
+                validate_rising_tide_verdict(&verdict),
+                Err(RisingTideVerdictError::InvalidSourceRev)
+            );
         }
     }
 

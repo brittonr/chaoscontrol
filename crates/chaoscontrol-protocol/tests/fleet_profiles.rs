@@ -142,6 +142,20 @@ fn profile_spec_rejects_multi_vcpu_and_duplicate_entries() {
         validate_fleet_profile_spec(&bad_disk_loss_flag),
         Err(FleetProfileError::DiskLossRequirementMismatch)
     );
+
+    let mut blank_role = FleetChaosProfileId::OnixosSwitchV1.canonical_spec();
+    blank_role.cohort_roles = vec!["\t  ".to_string()];
+    assert_eq!(
+        validate_fleet_profile_spec(&blank_role),
+        Err(FleetProfileError::InvalidCohortRole)
+    );
+
+    let mut ctrl_role = FleetChaosProfileId::OnixosSwitchV1.canonical_spec();
+    ctrl_role.cohort_roles = vec!["onixos\0host".to_string()];
+    assert_eq!(
+        validate_fleet_profile_spec(&ctrl_role),
+        Err(FleetProfileError::InvalidCohortRole)
+    );
 }
 
 #[test]
@@ -220,7 +234,26 @@ fn mantle_manifest_negative_controls_cover_all_path_digest_and_nix_free_failures
         );
     }
 
-    // Zero-Nix enforcement
+    // Zero-Nix enforcement: admits Mantle `--nix-compat --store /nix/store` and `/mantle/store`
+    // while rejecting `nix_free == false` and Nix daemon/DB/profile runtime paths.
+    let mut nix_compat_manifest = sample_manifest();
+    nix_compat_manifest.kernel_path =
+        "/nix/store/8ki40sdb3cb8zyg7zsvjlmybgir46z6b-chaoscontrol-vmlinux".to_string();
+    nix_compat_manifest.initrd_path =
+        "/mantle/store/d6vq1pg2m33sgz3w3ycysnwkvf7ghn2n-initrd/initrd.cpio.zst".to_string();
+    nix_compat_manifest.guest_bin_path = "/nix/store/00000-guest/bin/guest".to_string();
+    validate_mantle_guest_image_manifest(&nix_compat_manifest)
+        .expect("ZeroNix admits immutable Mantle --nix-compat /nix/store CA paths");
+    assert_eq!(
+        validate_mantle_guest_image_manifest_with_policy(
+            &nix_compat_manifest,
+            MantleImagePolicy::MantleNativePrefixOnly,
+        ),
+        Err(MantleManifestError::ForbiddenNixPath {
+            field: "kernel_path"
+        })
+    );
+
     let mut non_zero_nix = sample_manifest();
     non_zero_nix.nix_free = false;
     assert_eq!(
@@ -233,14 +266,21 @@ fn mantle_manifest_negative_controls_cover_all_path_digest_and_nix_free_failures
     )
     .expect("transition policy admits nix_free=false");
 
-    let mut disguised_nix_store = sample_manifest();
-    disguised_nix_store.guest_bin_path = "/nix/store/00000-guest/bin/guest".to_string();
-    assert_eq!(
-        validate_mantle_guest_image_manifest(&disguised_nix_store),
-        Err(MantleManifestError::ForbiddenNixPath {
-            field: "guest_bin_path"
-        })
-    );
+    for forbidden_nix_runtime in [
+        "/nix/var/nix/daemon-socket/socket",
+        "/nix/var/nix/db/db.sqlite",
+        "/nix/var/nix/profiles/default/bin/guest",
+        "/nix/store/.links/abc123",
+    ] {
+        let mut forbidden = sample_manifest();
+        forbidden.guest_bin_path = forbidden_nix_runtime.to_string();
+        assert_eq!(
+            validate_mantle_guest_image_manifest(&forbidden),
+            Err(MantleManifestError::ForbiddenNixPath {
+                field: "guest_bin_path"
+            })
+        );
+    }
 
     // Unsupported target architecture
     let mut bad_arch = sample_manifest();
@@ -319,6 +359,18 @@ fn rising_tide_anti_substitution_negative_controls() {
     assert_eq!(
         validate_rising_tide_verdict(&bloated),
         Err(RisingTideVerdictError::TooManyNonClaims)
+    );
+
+    // 7. 40-lower-hex Git SHA-1 source_rev is admitted; malformed revisions fail closed
+    let mut git_sha1 = sample_verdict(FleetChaosProfileId::OnixosSwitchV1);
+    git_sha1.source_rev = "d8d4851f0123456789abcdef0123456789abcdef".to_string();
+    validate_rising_tide_verdict(&git_sha1).expect("40-hex Git SHA-1 source_rev admits");
+
+    let mut bad_rev = sample_verdict(FleetChaosProfileId::OnixosSwitchV1);
+    bad_rev.source_rev = "d8d4851f".to_string();
+    assert_eq!(
+        validate_rising_tide_verdict(&bad_rev),
+        Err(RisingTideVerdictError::InvalidSourceRev)
     );
 }
 

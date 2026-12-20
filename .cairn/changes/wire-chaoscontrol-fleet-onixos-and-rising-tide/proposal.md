@@ -15,14 +15,14 @@ Without typed upstream profile and evidence contracts, downstream runners can ac
     - `chaoscontrol-npkg-tcb-v1` (`NpkgTcbV1`): deterministic 1-bit tamper fault class on `NFAT`, `NPTB`, `NLD1`, and `fleet-tcb-pins.json` on disk and wire, asserting deterministic fail-closed rejection across `onix verify-tcb` and `mantle store verify-tcb`.
   - **`MantleGuestImageManifest` (`chaoscontrol.mantle-guest-image.v1`)**:
     - Pure zero-Nix Mantle guest-image descriptor binding `kernel_path`/`kernel_blake3`, `initrd_path`/`initrd_blake3`, `guest_bin_path`/`guest_bin_blake3`, `target_arch`, `nix_free`, and `closure_digest_blake3`.
-    - Fail-closed validation rejecting relative paths, `.`/`..` traversal, empty segments, control bytes, non-64-hex digests, unknown JSON fields, `nix_free == false`, and `/nix/` store paths under zero-Nix policy.
+    - Fail-closed validation rejecting relative paths, `.`/`..` traversal, empty segments, control bytes, non-64-hex digests, unknown JSON fields, `nix_free == false`, and Nix daemon/DB/profile runtime paths (`/nix/var/...`, `/nix/store/.links/...`) under `MantleImagePolicy::ZeroNix`, while admitting immutable zero-Nix Mantle CA store paths under `/nix/store/<entry>` (`--nix-compat --store /nix/store`), `/mantle/store/`, and `/var/lib/mantle/` (with `MantleImagePolicy::MantleNativePrefixOnly` available for strict native-prefix enforcement).
   - **`RisingTideEvidenceVerdict` (`chaoscontrol.rising-tide-verdict.v1`) + `EvidenceClass` + `validate_rising_tide_verdict()`**:
     - Explicit evidence tiers (`DeterministicChaosControlVm`, `FreshPhysicalHost`, `HermeticLocalVm`, `CassetteReplay`, `LoopbackUnit`) with strict anti-substitution enforcement.
     - Mandatory non-empty explicit `non_claims`.
     - Rejects `verify_kvm == false` claiming a `DeterministicChaosControlVm` `Pass` (requires honest `NotApplicable`).
     - Rejects `LoopbackUnit`, `CassetteReplay`, or `HermeticLocalVm` claiming `DeterministicChaosControlVm` or `FreshPhysicalHost` qualification (and any cross-tier substitution).
     - Rejects passing `FleetQuorumV1` verdicts with `single_member_disk_loss_exercised == false` (reboot does not satisfy disk loss).
-    - Rejects missing or non-64-hex `replay_capsule_blake3`, `executing_bin_blake3`, and `source_rev`.
+    - Rejects missing or non-64-hex `replay_capsule_blake3` / `executing_bin_blake3`, and rejects missing or malformed `source_rev` (accepting 40-lower-hex Git SHA-1 or 64-lower-hex Git SHA-256 / BLAKE3).
     - Rejects unknown JSON fields on all wire structs via `#[serde(deny_unknown_fields)]`.
 
 ## Impact

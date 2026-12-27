@@ -217,6 +217,9 @@ pub struct LocalDryRunReport {
     pub random_choice_calls: usize,
     pub assertion_coverage: Vec<AssertionCoverage>,
     pub unobserved_assertions: Vec<String>,
+    /// Unobserved assertions whose `must_hit` obligation is not explicitly `false`
+    /// (excludes `cc_assert_unreachable*` and `cc_assert_always_or_unreachable*`).
+    pub required_unobserved_assertions: Vec<String>,
     pub adoption_tracks: BTreeMap<String, usize>,
 }
 
@@ -442,8 +445,27 @@ impl LocalDryRunReport {
                     }
                 } else if event == "chaoscontrol_assertion_catalog" {
                     handle_catalog_record(payload, line_no, &mut descriptor_categories)?;
+                } else if event == "antithesis_guidance" {
+                    let object = payload.as_object().ok_or_else(|| {
+                        invalid_data(format!(
+                            "antithesis_guidance payload must be a JSON object at line {}",
+                            line_no + 1
+                        ))
+                    })?;
+                    let hit = match object.get("hit") {
+                        None => None,
+                        Some(raw) => Some(raw.as_bool().ok_or_else(|| {
+                            invalid_data(format!(
+                                "antithesis_guidance hit must be a boolean at line {}",
+                                line_no + 1
+                            ))
+                        })?),
+                    };
+                    if hit == Some(false) {
+                        continue;
+                    }
                 } else if (event == chaoscontrol_protocol::branch_marker::BRANCH_MARKER_EVENT
-                    || matches!(event.as_str(), "branch_marker" | "antithesis_guidance"))
+                    || event == "branch_marker")
                     && !payload.is_object()
                 {
                     return Err(invalid_data(format!(
@@ -457,24 +479,23 @@ impl LocalDryRunReport {
         }
 
         for (id, site) in &mut catalog {
-            let mut descriptor_category: Option<&str> = None;
+            let mut raw_descriptor_category: Option<&str> = None;
             for fp in &site.fingerprints {
                 if let Some(cat) = descriptor_categories.get(fp).map(String::as_str) {
-                    if cat == "uncategorized" {
-                        continue;
-                    }
-                    if let Some(previous) = descriptor_category {
+                    if let Some(previous) = raw_descriptor_category {
                         if previous != cat {
                             return Err(invalid_data(format!(
                                 "conflicting catalog descriptor categories for ID {id}: {previous:?} vs {cat:?}"
                             )));
                         }
                     } else {
-                        descriptor_category = Some(cat);
+                        raw_descriptor_category = Some(cat);
                     }
                 }
             }
-            site.category = match (site.details_category.as_deref(), descriptor_category) {
+            let concrete_descriptor_category =
+                raw_descriptor_category.filter(|cat| *cat != "uncategorized");
+            site.category = match (site.details_category.as_deref(), concrete_descriptor_category) {
                 (Some(details_cat), Some(desc_cat)) => {
                     if details_cat != desc_cat {
                         return Err(invalid_data(format!(
@@ -500,6 +521,11 @@ impl LocalDryRunReport {
             let observed = site.observed_hits > 0;
             if !observed {
                 report.unobserved_assertions.push(site.message.clone());
+                if site.must_hit != Some(false) {
+                    report
+                        .required_unobserved_assertions
+                        .push(site.message.clone());
+                }
             }
             // r[impl chaoscontrol.diagnostic_optional.progress]
             if site.assert_type == "sometimes"
@@ -544,8 +570,8 @@ impl LocalDryRunReport {
                 .unwrap_or(0)
     }
 
-    /// Return the total count of observed Antithesis/ChaosControl guidance events
-    /// (`antithesis_guidance`).
+    /// Return the total count of observed runtime Antithesis/ChaosControl guidance events
+    /// (`antithesis_guidance`, excluding `hit: false` catalog declarations).
     pub fn guidance_events(&self) -> usize {
         self.lifecycle_events
             .get("antithesis_guidance")
@@ -578,11 +604,11 @@ impl LocalDryRunReport {
                 self.uncategorized_assertions
             ));
         }
-        if !self.unobserved_assertions.is_empty() {
+        if !self.required_unobserved_assertions.is_empty() {
             violations.push(format!(
-                "{} unobserved assertion(s): {}",
-                self.unobserved_assertions.len(),
-                self.unobserved_assertions.join(", ")
+                "{} required unobserved assertion(s): {}",
+                self.required_unobserved_assertions.len(),
+                self.required_unobserved_assertions.join(", ")
             ));
         }
         if !self.sometimes_without_success.is_empty() {
@@ -697,10 +723,10 @@ fn optional_details_category(details: &Value, line_no: usize) -> io::Result<Opti
     };
     let category = raw
         .as_str()
-        .filter(|category| !category.trim().is_empty())
+        .filter(|category| !category.is_empty() && category.trim() == *category)
         .ok_or_else(|| {
             invalid_data(format!(
-                "assertion details.category must be a non-empty string at line {}",
+                "assertion details.category must be a non-empty trimmed string at line {}",
                 line_no + 1
             ))
         })?;
@@ -786,10 +812,10 @@ fn handle_catalog_record(
             if let Some(raw_category) = descriptor.get("category") {
                 let category = raw_category
                     .as_str()
-                    .filter(|cat| !cat.trim().is_empty())
+                    .filter(|cat| !cat.is_empty() && cat.trim() == *cat)
                     .ok_or_else(|| {
                         invalid_data(format!(
-                            "catalog descriptor category must be a non-empty string at line {}",
+                            "catalog descriptor category must be a non-empty trimmed string at line {}",
                             line_no + 1
                         ))
                     })?;
@@ -1526,9 +1552,13 @@ mod tests {
         assert_eq!(errs.len(), 1);
         assert!(errs[0].contains("uncategorized"));
 
-        // 6. !unobserved_assertions.is_empty()
+        // 6. !required_unobserved_assertions.is_empty()
         let mut r = valid_report();
-        r.unobserved_assertions.push("quiet invariant".to_string());
+        r.unobserved_assertions
+            .push("optional unreachable branch".to_string());
+        assert_eq!(r.check_tier0_gate(), Ok(()));
+        r.required_unobserved_assertions
+            .push("quiet invariant".to_string());
         let errs = r.check_tier0_gate().unwrap_err();
         assert_eq!(errs.len(), 1);
         assert!(errs[0].contains("unobserved"));
@@ -1565,5 +1595,224 @@ mod tests {
         // Empty report collects all applicable failures.
         let empty_errs = LocalDryRunReport::default().check_tier0_gate().unwrap_err();
         assert_eq!(empty_errs.len(), 5);
+    }
+
+    #[test]
+    fn tier0_gate_allows_unobserved_must_hit_false_and_fails_required_unobserved() {
+        let base_prefix = concat!(
+            r#"{"antithesis_setup":{"status":"complete","details":{}}}"#,
+            "\n",
+            r#"{"chaoscontrol_branch_marker":{"namespace":"demo","key":"cp1","owner":"demo","details":{}}}"#,
+            "\n",
+            r#"{"antithesis_guidance":{"message":"watermark","guidance_type":"numeric","maximize":true,"hit":true,"guidance_data":{"left":5,"right":1}}}"#,
+            "\n",
+            r#"{"antithesis_assert":{"assert_type":"always","condition":true,"hit":true,"must_hit":true,"id":"inv-1","message":"observed invariant","details":{"category":"invariant"}}}"#,
+            "\n",
+        );
+
+        // Unobserved cc_assert_unreachable! and cc_assert_always_or_unreachable! declarations
+        // emit hit=false, must_hit=false and must PASS check_tier0_gate().
+        let with_optional_unobserved = format!(
+            "{base_prefix}{}\n{}\n",
+            r#"{"antithesis_assert":{"assert_type":"reachability","condition":false,"hit":false,"must_hit":false,"id":"unreach-1","message":"forbidden path never reached","details":{"category":"invariant"}}}"#,
+            r#"{"antithesis_assert":{"assert_type":"always","condition":true,"hit":false,"must_hit":false,"id":"aou-1","message":"optional invariant","details":{"category":"invariant"}}}"#,
+        );
+        let report = LocalDryRunReport::from_jsonl(&with_optional_unobserved)
+            .expect("parse optional unobserved trace");
+        assert_eq!(report.cataloged_assertions, 3);
+        assert_eq!(report.exercised_assertions, 1);
+        assert_eq!(report.unobserved_assertions.len(), 2);
+        assert!(report.required_unobserved_assertions.is_empty());
+        assert_eq!(report.check_tier0_gate(), Ok(()));
+
+        // Unobserved must_hit=true or omitted must_hit (None) MUST FAIL check_tier0_gate().
+        for (id, must_hit_field) in [
+            ("req-true", Some(true)),
+            ("req-none", None),
+        ] {
+            let mut decl = json!({
+                "assert_type": "always",
+                "condition": true,
+                "hit": false,
+                "id": id,
+                "message": format!("required {id}"),
+                "details": {"category": "invariant"}
+            });
+            if let Some(must_hit) = must_hit_field {
+                decl["must_hit"] = json!(must_hit);
+            }
+            let trace = format!("{base_prefix}{}\n", json!({"antithesis_assert": decl}));
+            let report = LocalDryRunReport::from_jsonl(&trace).expect("parse required unobserved");
+            assert_eq!(report.unobserved_assertions, vec![format!("required {id}")]);
+            assert_eq!(
+                report.required_unobserved_assertions,
+                vec![format!("required {id}")]
+            );
+            let errs = report
+                .check_tier0_gate()
+                .expect_err("required unobserved assertion must fail tier0 gate");
+            assert!(
+                errs.iter().any(|err| err.contains("unobserved")),
+                "expected unobserved error for {id}, got: {errs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn guidance_events_excludes_hit_false_declarations_and_validates_hit_type() {
+        let base_prefix = concat!(
+            r#"{"antithesis_setup":{"status":"complete","details":{}}}"#,
+            "\n",
+            r#"{"chaoscontrol_branch_marker":{"namespace":"demo","key":"cp1","owner":"demo","details":{}}}"#,
+            "\n",
+            r#"{"antithesis_assert":{"assert_type":"always","condition":true,"hit":true,"must_hit":true,"id":"inv-1","message":"observed invariant","details":{"category":"invariant"}}}"#,
+            "\n",
+        );
+
+        let catalog_guidance_decl = r#"{"antithesis_guidance":{"guidance_type":"numeric","message":"watermark","id":"watermark","maximize":true,"guidance_data":null,"hit":false}}"#;
+        let runtime_guidance_hit = r#"{"antithesis_guidance":{"guidance_type":"numeric","message":"watermark","id":"watermark","maximize":true,"guidance_data":{"left":9,"right":2},"hit":true}}"#;
+        let legacy_guidance_no_hit = r#"{"antithesis_guidance":{"guidance_type":"numeric","message":"watermark","maximize":true,"data":{"v":7}}}"#;
+
+        // Declaration-only guidance (hit: false) must NOT satisfy guidance_events() or check_tier0_gate().
+        let decl_only = format!("{base_prefix}{catalog_guidance_decl}\n");
+        let report = LocalDryRunReport::from_jsonl(&decl_only).expect("parse decl-only guidance");
+        assert_eq!(report.guidance_events(), 0);
+        let errs = report
+            .check_tier0_gate()
+            .expect_err("declaration-only guidance must fail tier0 gate");
+        assert_eq!(errs, vec!["missing guidance events".to_string()]);
+
+        // Catalog declaration + runtime hit=true counts only the runtime observation.
+        let decl_and_hit = format!("{base_prefix}{catalog_guidance_decl}\n{runtime_guidance_hit}\n");
+        let report = LocalDryRunReport::from_jsonl(&decl_and_hit).expect("parse runtime guidance");
+        assert_eq!(report.guidance_events(), 1);
+        assert_eq!(report.check_tier0_gate(), Ok(()));
+
+        // Legacy guidance record omitting hit still counts as an observed guidance event.
+        let legacy = format!("{base_prefix}{legacy_guidance_no_hit}\n");
+        let report = LocalDryRunReport::from_jsonl(&legacy).expect("parse legacy guidance");
+        assert_eq!(report.guidance_events(), 1);
+        assert_eq!(report.check_tier0_gate(), Ok(()));
+
+        // Non-boolean hit on antithesis_guidance must fail closed with InvalidData.
+        for bad_hit in [
+            Value::Null,
+            json!("true"),
+            json!("false"),
+            json!(0),
+            json!(1),
+            json!([]),
+            json!({}),
+        ] {
+            let line = json!({
+                "antithesis_guidance": {
+                    "message": "watermark",
+                    "guidance_type": "numeric",
+                    "maximize": true,
+                    "hit": bad_hit
+                }
+            })
+            .to_string();
+            let err = LocalDryRunReport::from_jsonl(&line)
+                .expect_err("non-boolean antithesis_guidance hit must fail closed");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "hit={bad_hit}");
+        }
+    }
+
+    #[test]
+    fn from_jsonl_rejects_untrimmed_categories_and_multi_fingerprint_id_collisions() {
+        // Untrimmed whitespace categories in details.category and catalog descriptors
+        // must fail closed so `" uncategorized "` cannot bypass uncategorized_assertions.
+        for untrimmed in [
+            " uncategorized ",
+            " uncategorized",
+            "uncategorized ",
+            "\tuncategorized",
+            "invariant\n",
+            " invariant ",
+        ] {
+            let assert_line = json!({
+                "antithesis_assert": {
+                    "assert_type": "always",
+                    "condition": true,
+                    "hit": true,
+                    "id": "untrimmed-1",
+                    "message": "untrimmed category",
+                    "details": {"category": untrimmed}
+                }
+            })
+            .to_string();
+            let err = LocalDryRunReport::from_jsonl(&assert_line)
+                .expect_err("untrimmed details.category must fail closed");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{untrimmed:?}");
+
+            let desc_line = json!({
+                "chaoscontrol_assertion_catalog": {
+                    "record": "descriptor",
+                    "fingerprint": "fp-untrimmed",
+                    "descriptor": {"category": untrimmed}
+                }
+            })
+            .to_string();
+            let err = LocalDryRunReport::from_jsonl(&desc_line)
+                .expect_err("untrimmed descriptor category must fail closed");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{untrimmed:?}");
+        }
+
+        // Two distinct assertion_fingerprints sharing the same compact id with disagreeing
+        // catalog descriptor categories (including concrete "invariant" vs "uncategorized")
+        // must fail closed in either order.
+        for (cat_a, cat_b) in [
+            ("invariant", "uncategorized"),
+            ("uncategorized", "invariant"),
+            ("invariant", "recovery"),
+        ] {
+            let trace = format!(
+                "{}\n{}\n{}\n{}\n",
+                json!({
+                    "chaoscontrol_assertion_catalog": {
+                        "record": "descriptor",
+                        "fingerprint": "fp-a",
+                        "descriptor": {"category": cat_a}
+                    }
+                }),
+                json!({
+                    "chaoscontrol_assertion_catalog": {
+                        "record": "descriptor",
+                        "fingerprint": "fp-b",
+                        "descriptor": {"category": cat_b}
+                    }
+                }),
+                json!({
+                    "antithesis_assert": {
+                        "assert_type": "always",
+                        "condition": true,
+                        "hit": true,
+                        "id": "shared-id",
+                        "message": "colliding site",
+                        "details": {},
+                        "assertion_fingerprint": "fp-a"
+                    }
+                }),
+                json!({
+                    "antithesis_assert": {
+                        "assert_type": "always",
+                        "condition": true,
+                        "hit": true,
+                        "id": "shared-id",
+                        "message": "colliding site",
+                        "details": {},
+                        "assertion_fingerprint": "fp-b"
+                    }
+                }),
+            );
+            let err = LocalDryRunReport::from_jsonl(&trace)
+                .expect_err("colliding multi-fingerprint descriptor categories must fail closed");
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidData,
+                "pair=({cat_a}, {cat_b})"
+            );
+        }
     }
 }

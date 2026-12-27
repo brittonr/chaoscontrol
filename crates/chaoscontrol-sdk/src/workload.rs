@@ -257,6 +257,7 @@ impl LocalDryRunReport {
         }
 
         let mut event_count = 0_usize;
+        let mut catalog_categories: BTreeMap<String, String> = BTreeMap::new();
         for (line_no, line) in content.lines().enumerate() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -302,7 +303,14 @@ impl LocalDryRunReport {
                 let explicit_category = details
                     .get("category")
                     .and_then(Value::as_str)
-                    .map(str::to_string);
+                    .map(str::to_string)
+                    .or_else(|| {
+                        assertion
+                            .get("assertion_fingerprint")
+                            .and_then(Value::as_str)
+                            .and_then(|fp| catalog_categories.get(fp))
+                            .cloned()
+                    });
                 let category = explicit_category
                     .clone()
                     .unwrap_or_else(|| "uncategorized".to_string());
@@ -395,6 +403,22 @@ impl LocalDryRunReport {
             } else if value.get("chaoscontrol_random_choice").is_some() {
                 report.random_choice_calls += 1;
             } else if let Some((event, payload)) = value.as_object().and_then(|o| o.iter().next()) {
+                if event == "chaoscontrol_assertion_catalog"
+                    && payload.get("record").and_then(Value::as_str) == Some("descriptor")
+                {
+                    if let (Some(fingerprint), Some(category)) = (
+                        payload.get("fingerprint").and_then(Value::as_str),
+                        payload
+                            .get("descriptor")
+                            .and_then(|descriptor| descriptor.get("category"))
+                            .and_then(Value::as_str),
+                    ) {
+                        if !category.is_empty() && category != "uncategorized" {
+                            catalog_categories
+                                .insert(fingerprint.to_string(), category.to_string());
+                        }
+                    }
+                }
                 *report.lifecycle_events.entry(event.clone()).or_default() += 1;
                 note_track(&mut report, details_track(payload));
             }
@@ -439,6 +463,29 @@ impl LocalDryRunReport {
         }
 
         Ok(report)
+    }
+
+    /// Return the total count of observed ChaosControl branch-marker lifecycle events
+    /// (`chaoscontrol_branch_marker` and legacy `branch_marker`).
+    pub fn branch_marker_events(&self) -> usize {
+        self.lifecycle_events
+            .get(chaoscontrol_protocol::branch_marker::BRANCH_MARKER_EVENT)
+            .copied()
+            .unwrap_or(0)
+            + self
+                .lifecycle_events
+                .get("branch_marker")
+                .copied()
+                .unwrap_or(0)
+    }
+
+    /// Return the total count of observed Antithesis/ChaosControl guidance events
+    /// (`antithesis_guidance`).
+    pub fn guidance_events(&self) -> usize {
+        self.lifecycle_events
+            .get("antithesis_guidance")
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Return concise human-facing instrumentation gaps.
@@ -888,5 +935,32 @@ mod tests {
         assert_ne!(simulator.evidence_class, vm.evidence_class);
         assert_eq!(simulator.evidence_class.as_str(), "simulator-local");
         assert_eq!(vm.evidence_class.as_str(), "vm-snapshot-replay");
+    }
+
+    #[test]
+    fn dry_run_report_exposes_branch_marker_and_guidance_counts() {
+        let jsonl = concat!(
+            r#"{"antithesis_setup":{"status":"complete","details":{}}}"#,
+            "\n",
+            r#"{"chaoscontrol_branch_marker":{"namespace":"demo","key":"cp1","owner":"demo","details":{}}}"#,
+            "\n",
+            r#"{"branch_marker":{"key":"legacy"}}"#,
+            "\n",
+            r#"{"antithesis_guidance":{"message":"watermark","guidance_type":"numeric","maximize":true,"data":{"v":7}}}"#,
+            "\n",
+            r#"{"chaoscontrol_assertion_catalog":{"record":"descriptor","fingerprint":"fp-cat-1","descriptor":{"category":"invariant","message":"categorized decl"}}}"#,
+            "\n",
+            r#"{"antithesis_assert":{"assert_type":"always","condition":false,"hit":false,"id":"cat-1","message":"categorized decl","details":{},"assertion_fingerprint":"fp-cat-1"}}"#,
+            "\n",
+            r#"{"antithesis_assert":{"assert_type":"always","condition":true,"hit":true,"id":"cat-1","message":"categorized decl","details":{},"assertion_fingerprint":"fp-cat-1"}}"#,
+            "\n",
+        );
+        let report = LocalDryRunReport::from_jsonl(jsonl).expect("parse dry-run report");
+        assert_eq!(report.branch_marker_events(), 2);
+        assert_eq!(report.guidance_events(), 1);
+        assert_eq!(report.uncategorized_assertions, 0);
+        assert_eq!(report.exercised_assertions, 1);
+        assert_eq!(report.failed_assertions, 0);
+        assert!(report.gaps().is_empty());
     }
 }

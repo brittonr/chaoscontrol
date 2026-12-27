@@ -5,7 +5,8 @@
 //! shell or `iproute2` dependency so guests can keep `#![forbid(unsafe_code)]`.
 
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::os::fd::FromRawFd;
 
 const SIOCGIFFLAGS: libc::c_ulong = 0x8913;
 const SIOCSIFFLAGS: libc::c_ulong = 0x8914;
@@ -174,6 +175,73 @@ pub fn configure_virtio_pair(vm_id: u32) -> io::Result<Ipv4Addr> {
         }
     }
     Err(last_err)
+}
+
+/// Open a non-blocking IPv4 [`TcpStream`] using `SOCK_NONBLOCK` + zero-timeout `poll(0)`
+/// so KVM guests yield via [`crate::lifecycle::progress`] instead of blocking in kernel
+/// `HLT` during `NetworkPartition` SYN drops.
+///
+/// The returned stream has `nonblocking = true` and `nodelay = true`.
+pub fn connect_tcp_nonblocking(addr: SocketAddr, max_polls: usize) -> io::Result<TcpStream> {
+    let SocketAddr::V4(v4) = addr else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "only IPv4 virtio-net addresses are supported",
+        ));
+    };
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_INET,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let stream = unsafe { TcpStream::from_raw_fd(fd) };
+    let _ = stream.set_nodelay(true);
+
+    let mut sockaddr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    sockaddr.sin_family = libc::AF_INET as libc::sa_family_t;
+    sockaddr.sin_port = v4.port().to_be();
+    sockaddr.sin_addr.s_addr = u32::from_ne_bytes(v4.ip().octets());
+
+    let rc = unsafe {
+        libc::connect(
+            fd,
+            std::ptr::from_ref(&sockaddr).cast(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        return Ok(stream);
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() != Some(libc::EINPROGRESS) {
+        return Err(err);
+    }
+    for _ in 0..max_polls {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut pfd, 1, 0) } > 0 {
+            return match stream.take_error()? {
+                None => Ok(stream),
+                Some(so_err) => Err(so_err),
+            };
+        }
+        if crate::is_in_vm() {
+            crate::lifecycle::progress();
+        }
+        std::thread::yield_now();
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "virtio-net nonblock connect poll budget exhausted",
+    ))
 }
 
 #[cfg(test)]

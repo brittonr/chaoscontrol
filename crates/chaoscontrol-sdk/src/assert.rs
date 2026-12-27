@@ -1003,6 +1003,7 @@ macro_rules! __cc_register_catalog {
     };
     ($id:expr, $msg:expr, $kind:expr, $guest:expr, $category:expr, $file:expr, $line:expr, $column:expr, $class:expr) => {
         const _: &str = $msg;
+        const _: &str = $category;
     };
 }
 
@@ -1320,6 +1321,66 @@ macro_rules! cc_assert_reachable_category {
     }};
 }
 
+/// Categorized assert-unreachable with automatic source location ID.
+///
+/// Registers the assertion site in the compile-time catalog with the given
+/// `$category` and `must_hit: false`, so an unreached site passes
+/// `LocalDryRunReport::check_tier0_gate()` while executing the site fails
+/// immediately.
+///
+/// ```rust,ignore
+/// cc_assert_unreachable_category!("corrupt manifest", "integrity");
+/// cc_assert_unreachable_category!("corrupt manifest", "integrity", &json!({"reason": "digest"}));
+/// ```
+#[macro_export]
+macro_rules! cc_assert_unreachable_category {
+    ($msg:expr, $category:expr $(,)?) => {{
+        const _ID: u32 =
+            $crate::assert::location_id(concat!(file!(), ":", line!(), ":", column!()));
+        $crate::__cc_register_catalog!(
+            _ID,
+            $msg,
+            $crate::assert::CATALOG_KIND_UNREACHABLE,
+            "uncategorized",
+            $category,
+            file!(),
+            line!(),
+            column!(),
+            module_path!()
+        );
+        let __cc_details = $crate::__cc_empty_json!();
+        $crate::assert::emit_registered_assertion(
+            $crate::assert::AssertionKind::Unreachable,
+            false,
+            _ID,
+            $msg,
+            &__cc_details,
+        );
+    }};
+    ($msg:expr, $category:expr, $details:expr $(,)?) => {{
+        const _ID: u32 =
+            $crate::assert::location_id(concat!(file!(), ":", line!(), ":", column!()));
+        $crate::__cc_register_catalog!(
+            _ID,
+            $msg,
+            $crate::assert::CATALOG_KIND_UNREACHABLE,
+            "uncategorized",
+            $category,
+            file!(),
+            line!(),
+            column!(),
+            module_path!()
+        );
+        $crate::assert::emit_registered_assertion(
+            $crate::assert::AssertionKind::Unreachable,
+            false,
+            _ID,
+            $msg,
+            $details,
+        );
+    }};
+}
+
 // ═══════════════════════════════════════════════════════════════════════
 //  Comparison detail helper (full vs no-op)
 // ═══════════════════════════════════════════════════════════════════════
@@ -1436,6 +1497,34 @@ macro_rules! __cc_boolean_guidance {
 #[macro_export]
 macro_rules! __cc_register_guidance {
     ($id:expr, $kind:expr, $msg:expr, $guidance_type:expr, $maximize:expr, $class:expr, $file:expr, $line:expr, $column:expr) => {};
+}
+
+#[cfg(not(feature = "full"))]
+#[macro_export]
+macro_rules! cc_guidance_maximize {
+    ($value:expr, $message:expr $(,)?) => {{
+        const _: &str = $message;
+        let _ = $value;
+    }};
+    ($left:expr, $right:expr, $message:expr $(,)?) => {{
+        const _: &str = $message;
+        let _ = $left;
+        let _ = $right;
+    }};
+}
+
+#[cfg(not(feature = "full"))]
+#[macro_export]
+macro_rules! cc_guidance_minimize {
+    ($value:expr, $message:expr $(,)?) => {{
+        const _: &str = $message;
+        let _ = $value;
+    }};
+    ($left:expr, $right:expr, $message:expr $(,)?) => {{
+        const _: &str = $message;
+        let _ = $left;
+        let _ = $right;
+    }};
 }
 
 // ═══════════════════════════════════════════════════════════════════════

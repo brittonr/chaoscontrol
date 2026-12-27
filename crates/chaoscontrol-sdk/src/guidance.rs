@@ -29,6 +29,7 @@ pub struct GuidanceCatalogEntry {
     pub file: &'static str,
     pub line: u32,
     pub column: u32,
+    pub standalone: bool,
 }
 
 /// Every guidance site in the linked guest.
@@ -59,6 +60,38 @@ macro_rules! __cc_register_guidance {
                     file: $file,
                     line: $line,
                     column: $column,
+                    standalone: false,
+                };
+        };
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __cc_register_standalone_guidance {
+    ($id:expr, $msg:expr, $guidance_type:expr, $maximize:expr, $class:expr, $file:expr, $line:expr, $column:expr) => {
+        const _: &str = $msg;
+        fn __cc_guidance_function_name() -> &'static str {
+            fn __cc_guidance_probe() {}
+            let name = ::core::any::type_name_of_val(&__cc_guidance_probe);
+            &name[..name.len() - "::__cc_guidance_function_name::__cc_guidance_probe".len()]
+        }
+        const _: () = {
+            #[$crate::linkme::distributed_slice($crate::guidance::GUIDANCE_CATALOG)]
+            #[linkme(crate = $crate::linkme)]
+            static _GUIDANCE_ENTRY: $crate::guidance::GuidanceCatalogEntry =
+                $crate::guidance::GuidanceCatalogEntry {
+                    id: $id,
+                    kind: $crate::assert::AssertionKind::Sometimes,
+                    message: $msg,
+                    guidance_type: $guidance_type,
+                    maximize: $maximize,
+                    class: $class,
+                    function: __cc_guidance_function_name as fn() -> &'static str,
+                    file: $file,
+                    line: $line,
+                    column: $column,
+                    standalone: true,
                 };
         };
     };
@@ -113,6 +146,37 @@ macro_rules! impl_diff_float {
 }
 
 impl_diff_float! { f32 f64 }
+
+/// Zero baseline for single-operand numeric guidance macros
+/// (`cc_guidance_maximize!(value, "msg")` / `cc_guidance_minimize!(value, "msg")`).
+pub trait GuidanceZero: GuidanceDiff + Sized {
+    /// Return the zero baseline value of the same numeric type as `self`.
+    fn zero_for(&self) -> Self;
+}
+
+macro_rules! impl_zero_int {
+    ($($t:ty)*) => {$(
+        impl GuidanceZero for $t {
+            fn zero_for(&self) -> Self {
+                0
+            }
+        }
+    )*};
+}
+
+impl_zero_int! { usize u8 u16 u32 u64 u128 isize i8 i16 i32 i64 i128 }
+
+macro_rules! impl_zero_float {
+    ($($t:ty)*) => {$(
+        impl GuidanceZero for $t {
+            fn zero_for(&self) -> Self {
+                0.0
+            }
+        }
+    )*};
+}
+
+impl_zero_float! { f32 f64 }
 
 /// Per-site watermark that emits only new extremal values.
 pub struct NumericGuard<const MAXIMIZE: bool> {
@@ -331,22 +395,95 @@ macro_rules! cc_guidance_json {
     }};
 }
 
+/// Emit one standalone numeric guidance record (not bound to an assertion site).
+#[allow(clippy::too_many_arguments)]
+pub fn emit_standalone_numeric(
+    message: &str,
+    class: &str,
+    function: &str,
+    file: &str,
+    begin_line: u32,
+    begin_column: u32,
+    maximize: bool,
+    guidance_data: Value,
+) {
+    crate::internal::init();
+    emit_standalone(
+        GuidanceType::Numeric,
+        message,
+        class,
+        function,
+        file,
+        begin_line,
+        begin_column,
+        maximize,
+        guidance_data,
+        true,
+    );
+}
+
 /// Emit the initialization-time record for one guidance site.
 pub fn emit_catalog_record(entry: &GuidanceCatalogEntry) {
-    emit(
-        entry.id,
-        entry.kind,
-        entry.guidance_type,
-        entry.message,
-        entry.class,
-        (entry.function)(),
-        entry.file,
-        entry.line,
-        entry.column,
-        entry.maximize,
-        Value::Null,
-        false,
-    );
+    if entry.standalone {
+        emit_standalone(
+            entry.guidance_type,
+            entry.message,
+            entry.class,
+            (entry.function)(),
+            entry.file,
+            entry.line,
+            entry.column,
+            entry.maximize,
+            Value::Null,
+            false,
+        );
+    } else {
+        emit(
+            entry.id,
+            entry.kind,
+            entry.guidance_type,
+            entry.message,
+            entry.class,
+            (entry.function)(),
+            entry.file,
+            entry.line,
+            entry.column,
+            entry.maximize,
+            Value::Null,
+            false,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_standalone(
+    guidance_type: GuidanceType,
+    message: &str,
+    class: &str,
+    function: &str,
+    file: &str,
+    begin_line: u32,
+    begin_column: u32,
+    maximize: bool,
+    guidance_data: Value,
+    hit: bool,
+) {
+    let record = serde_json::json!({
+        "guidance_type": guidance_type,
+        "message": message,
+        "id": message,
+        "location": {
+            "class": class,
+            "function": function,
+            "file": file,
+            "begin_line": begin_line,
+            "begin_column": begin_column,
+        },
+        "maximize": maximize,
+        "guidance_data": guidance_data,
+        "hit": hit,
+    });
+    crate::lifecycle::send_event_uninitialized("antithesis_guidance", &record);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -470,4 +607,185 @@ macro_rules! __cc_boolean_guidance {
             __cc_guidance,
         );
     }};
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __cc_standalone_numeric_guidance {
+    ($left:ident, $right:ident, $message:expr, $maximize:literal, $file:expr, $line:expr, $column:expr, $class:expr) => {{
+        static __CC_GUARD: $crate::guidance::NumericGuard<$maximize> =
+            $crate::guidance::NumericGuard::new();
+        let __cc_diff = $crate::guidance::GuidanceDiff::diff(&$left, &$right);
+        if __CC_GUARD.should_emit(__cc_diff) {
+            $crate::guidance::emit_standalone_numeric(
+                $message,
+                $class,
+                __cc_guidance_function_name(),
+                $file,
+                $line,
+                $column,
+                $maximize,
+                $crate::serde_json::json!({
+                    "left": $left,
+                    "right": $right,
+                }),
+            );
+        }
+    }};
+}
+
+/// Emit standalone numeric hill-climbing guidance instructing the explorer to
+/// maximize `value` (2-arg form, compared against `0`) or `left - right`
+/// (3-arg form).
+///
+/// Registers the guidance site in [`GUIDANCE_CATALOG`] and uses a per-site
+/// [`NumericGuard`] watermark so only strictly larger values emit runtime
+/// `antithesis_guidance` (`hit: true`) records.
+///
+/// ```rust,ignore
+/// cc_guidance_maximize!(ledger_generations, "max persisted ledger generations");
+/// cc_guidance_maximize!(inflight_ops, baseline_ops, "max concurrent inflight delta");
+/// ```
+#[macro_export]
+macro_rules! cc_guidance_maximize {
+    ($value:expr, $message:expr $(,)?) => {{
+        const _ID: u32 =
+            $crate::assert::location_id(concat!(file!(), ":", line!(), ":", column!()));
+        $crate::__cc_register_standalone_guidance!(
+            _ID,
+            $message,
+            $crate::guidance::GuidanceType::Numeric,
+            true,
+            module_path!(),
+            file!(),
+            line!(),
+            column!()
+        );
+        let __cc_left = $value;
+        let __cc_right = $crate::guidance::GuidanceZero::zero_for(&__cc_left);
+        $crate::__cc_standalone_numeric_guidance!(
+            __cc_left,
+            __cc_right,
+            $message,
+            true,
+            file!(),
+            line!(),
+            column!(),
+            module_path!()
+        );
+    }};
+    ($left:expr, $right:expr, $message:expr $(,)?) => {{
+        const _ID: u32 =
+            $crate::assert::location_id(concat!(file!(), ":", line!(), ":", column!()));
+        $crate::__cc_register_standalone_guidance!(
+            _ID,
+            $message,
+            $crate::guidance::GuidanceType::Numeric,
+            true,
+            module_path!(),
+            file!(),
+            line!(),
+            column!()
+        );
+        let __cc_left = $left;
+        let __cc_right = $right;
+        $crate::__cc_standalone_numeric_guidance!(
+            __cc_left,
+            __cc_right,
+            $message,
+            true,
+            file!(),
+            line!(),
+            column!(),
+            module_path!()
+        );
+    }};
+}
+
+/// Emit standalone numeric hill-climbing guidance instructing the explorer to
+/// minimize `value` (2-arg form, compared against `0`) or `left - right`
+/// (3-arg form).
+///
+/// Registers the guidance site in [`GUIDANCE_CATALOG`] and uses a per-site
+/// [`NumericGuard`] watermark so only strictly smaller values emit runtime
+/// `antithesis_guidance` (`hit: true`) records.
+///
+/// ```rust,ignore
+/// cc_guidance_minimize!(retry_budget_remaining, "min remaining retry budget");
+/// cc_guidance_minimize!(free_slots, total_slots, "min free slot headroom");
+/// ```
+#[macro_export]
+macro_rules! cc_guidance_minimize {
+    ($value:expr, $message:expr $(,)?) => {{
+        const _ID: u32 =
+            $crate::assert::location_id(concat!(file!(), ":", line!(), ":", column!()));
+        $crate::__cc_register_standalone_guidance!(
+            _ID,
+            $message,
+            $crate::guidance::GuidanceType::Numeric,
+            false,
+            module_path!(),
+            file!(),
+            line!(),
+            column!()
+        );
+        let __cc_left = $value;
+        let __cc_right = $crate::guidance::GuidanceZero::zero_for(&__cc_left);
+        $crate::__cc_standalone_numeric_guidance!(
+            __cc_left,
+            __cc_right,
+            $message,
+            false,
+            file!(),
+            line!(),
+            column!(),
+            module_path!()
+        );
+    }};
+    ($left:expr, $right:expr, $message:expr $(,)?) => {{
+        const _ID: u32 =
+            $crate::assert::location_id(concat!(file!(), ":", line!(), ":", column!()));
+        $crate::__cc_register_standalone_guidance!(
+            _ID,
+            $message,
+            $crate::guidance::GuidanceType::Numeric,
+            false,
+            module_path!(),
+            file!(),
+            line!(),
+            column!()
+        );
+        let __cc_left = $left;
+        let __cc_right = $right;
+        $crate::__cc_standalone_numeric_guidance!(
+            __cc_left,
+            __cc_right,
+            $message,
+            false,
+            file!(),
+            line!(),
+            column!(),
+            module_path!()
+        );
+    }};
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guidance_zero_and_diff_cover_all_numeric_primitives() {
+        assert_eq!(GuidanceZero::zero_for(&7usize), 0usize);
+        assert_eq!(GuidanceZero::zero_for(&7u64), 0u64);
+        assert_eq!(GuidanceZero::zero_for(&7u32), 0u32);
+        assert_eq!(GuidanceZero::zero_for(&-7i64), 0i64);
+        assert_eq!(GuidanceZero::zero_for(&-7i32), 0i32);
+        assert_eq!(GuidanceZero::zero_for(&3.5f64), 0.0f64);
+        assert_eq!(GuidanceZero::zero_for(&3.5f32), 0.0f32);
+
+        assert_eq!(GuidanceDiff::diff(&5usize, &0usize), 5.0);
+        assert_eq!(GuidanceDiff::diff(&-4i64, &0i64), -4.0);
+        assert_eq!(GuidanceDiff::diff(&2.25f64, &0.0f64), 2.25);
+    }
 }

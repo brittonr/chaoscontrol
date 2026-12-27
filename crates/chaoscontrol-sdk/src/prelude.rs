@@ -28,6 +28,7 @@ pub use crate::assert::{AssertType, AssertionKind};
 pub use crate::cc_branch_marker;
 #[cfg(feature = "full")]
 pub use crate::cc_guidance_json;
+pub use crate::{cc_guidance_maximize, cc_guidance_minimize};
 
 // ── Assertion macros ─────────────────────────────────────────────────
 pub use crate::{
@@ -77,6 +78,7 @@ pub use crate::{
     cc_assert_sometimes_some,
     cc_assert_sometimes_stable,
     cc_assert_unreachable,
+    cc_assert_unreachable_category,
     cc_assert_unreachable_stable,
 };
 
@@ -101,6 +103,8 @@ pub use crate::lifecycle::{send_event, setup_complete};
 #[cfg(feature = "full")]
 pub use crate::marker::branch_marker;
 pub use crate::resources::memory_ceiling_bytes;
+#[cfg(all(feature = "full", target_os = "linux"))]
+pub use crate::{fs, net};
 pub use crate::{lifecycle, random};
 
 // ── Random ───────────────────────────────────────────────────────────

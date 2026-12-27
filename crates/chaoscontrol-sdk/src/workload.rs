@@ -480,8 +480,13 @@ impl LocalDryRunReport {
 
         for (id, site) in &mut catalog {
             let mut raw_descriptor_category: Option<&str> = None;
+            let multi_fingerprint = site.fingerprints.len() > 1;
             for fp in &site.fingerprints {
-                if let Some(cat) = descriptor_categories.get(fp).map(String::as_str) {
+                let fp_cat = descriptor_categories
+                    .get(fp)
+                    .map(String::as_str)
+                    .or_else(|| multi_fingerprint.then_some("uncategorized"));
+                if let Some(cat) = fp_cat {
                     if let Some(previous) = raw_descriptor_category {
                         if previous != cat {
                             return Err(invalid_data(format!(
@@ -494,7 +499,7 @@ impl LocalDryRunReport {
                 }
             }
             let concrete_descriptor_category =
-                raw_descriptor_category.filter(|cat| *cat != "uncategorized");
+                raw_descriptor_category.filter(|cat| !cat.eq_ignore_ascii_case("uncategorized"));
             site.category = match (site.details_category.as_deref(), concrete_descriptor_category) {
                 (Some(details_cat), Some(desc_cat)) => {
                     if details_cat != desc_cat {
@@ -514,7 +519,7 @@ impl LocalDryRunReport {
         report.exercised_assertions = exercised.len();
         report.uncategorized_assertions = catalog
             .values()
-            .filter(|site| site.category == "uncategorized")
+            .filter(|site| site.category.eq_ignore_ascii_case("uncategorized"))
             .count();
 
         for (id, site) in catalog {
@@ -717,20 +722,30 @@ fn required_bool(value: &Value, field: &str, line_no: usize) -> io::Result<bool>
     })
 }
 
+fn validate_category(raw: &Value, field_name: &str, line_no: usize) -> io::Result<String> {
+    let category = raw
+        .as_str()
+        .filter(|cat| {
+            !cat.is_empty() && cat.trim() == *cat && !cat.bytes().any(|b| b.is_ascii_control())
+        })
+        .ok_or_else(|| {
+            invalid_data(format!(
+                "{field_name} must be a non-empty trimmed string without ASCII control characters at line {}",
+                line_no + 1
+            ))
+        })?;
+    if category.eq_ignore_ascii_case("uncategorized") {
+        Ok("uncategorized".to_string())
+    } else {
+        Ok(category.to_string())
+    }
+}
+
 fn optional_details_category(details: &Value, line_no: usize) -> io::Result<Option<String>> {
     let Some(raw) = details.as_object().and_then(|object| object.get("category")) else {
         return Ok(None);
     };
-    let category = raw
-        .as_str()
-        .filter(|category| !category.is_empty() && category.trim() == *category)
-        .ok_or_else(|| {
-            invalid_data(format!(
-                "assertion details.category must be a non-empty trimmed string at line {}",
-                line_no + 1
-            ))
-        })?;
-    Ok(Some(category.to_string()))
+    validate_category(raw, "assertion details.category", line_no).map(Some)
 }
 
 fn optional_assertion_fingerprint(payload: &Value, line_no: usize) -> io::Result<Option<String>> {
@@ -809,26 +824,21 @@ fn handle_catalog_record(
                         line_no + 1
                     ))
                 })?;
-            if let Some(raw_category) = descriptor.get("category") {
-                let category = raw_category
-                    .as_str()
-                    .filter(|cat| !cat.is_empty() && cat.trim() == *cat)
-                    .ok_or_else(|| {
-                        invalid_data(format!(
-                            "catalog descriptor category must be a non-empty trimmed string at line {}",
-                            line_no + 1
-                        ))
-                    })?;
-                if let Some(existing) = descriptor_categories.get(fingerprint) {
-                    if existing != category {
-                        return Err(invalid_data(format!(
-                            "conflicting catalog descriptor category for fingerprint {fingerprint} at line {}",
-                            line_no + 1
-                        )));
-                    }
-                } else {
-                    descriptor_categories.insert(fingerprint.to_string(), category.to_string());
+            let category = match descriptor.get("category") {
+                Some(raw_category) => {
+                    validate_category(raw_category, "catalog descriptor category", line_no)?
                 }
+                None => "uncategorized".to_string(),
+            };
+            if let Some(existing) = descriptor_categories.get(fingerprint) {
+                if existing != &category {
+                    return Err(invalid_data(format!(
+                        "conflicting catalog descriptor category for fingerprint {fingerprint} at line {}",
+                        line_no + 1
+                    )));
+                }
+            } else {
+                descriptor_categories.insert(fingerprint.to_string(), category);
             }
             Ok(())
         }
@@ -1813,6 +1823,281 @@ mod tests {
                 io::ErrorKind::InvalidData,
                 "pair=({cat_a}, {cat_b})"
             );
+        }
+    }
+
+    #[test]
+    fn from_jsonl_rejects_colliding_fingerprint_with_omitted_or_missing_descriptor_category() {
+        let assert_fp_a = json!({
+            "antithesis_assert": {
+                "assert_type": "always",
+                "condition": true,
+                "hit": true,
+                "id": "shared-id",
+                "message": "colliding site",
+                "details": {},
+                "assertion_fingerprint": "fp-a"
+            }
+        });
+        let assert_fp_b = json!({
+            "antithesis_assert": {
+                "assert_type": "always",
+                "condition": true,
+                "hit": true,
+                "id": "shared-id",
+                "message": "colliding site",
+                "details": {},
+                "assertion_fingerprint": "fp-b"
+            }
+        });
+
+        // 1. Second colliding fingerprint has a catalog descriptor that omits "category".
+        // Must fail closed in either order so it cannot inherit fp-a's concrete category.
+        for (categorized_fp, omitted_fp) in [("fp-a", "fp-b"), ("fp-b", "fp-a")] {
+            let trace = format!(
+                "{}\n{}\n{assert_fp_a}\n{assert_fp_b}\n",
+                json!({
+                    "chaoscontrol_assertion_catalog": {
+                        "record": "descriptor",
+                        "fingerprint": categorized_fp,
+                        "descriptor": {"category": "invariant"}
+                    }
+                }),
+                json!({
+                    "chaoscontrol_assertion_catalog": {
+                        "record": "descriptor",
+                        "fingerprint": omitted_fp,
+                        "descriptor": {"message": "colliding site"}
+                    }
+                }),
+            );
+            let err = LocalDryRunReport::from_jsonl(&trace)
+                .expect_err("colliding fingerprint with omitted descriptor category must fail closed");
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidData,
+                "omitted category pair=({categorized_fp}, {omitted_fp})"
+            );
+        }
+
+        // 2. Second colliding fingerprint has NO catalog descriptor at all.
+        // Must fail closed regardless of which fingerprint has the descriptor.
+        for categorized_fp in ["fp-a", "fp-b"] {
+            let trace = format!(
+                "{}\n{assert_fp_a}\n{assert_fp_b}\n",
+                json!({
+                    "chaoscontrol_assertion_catalog": {
+                        "record": "descriptor",
+                        "fingerprint": categorized_fp,
+                        "descriptor": {"category": "invariant"}
+                    }
+                }),
+            );
+            let err = LocalDryRunReport::from_jsonl(&trace)
+                .expect_err("colliding fingerprint missing catalog descriptor must fail closed");
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidData,
+                "missing descriptor categorized_fp={categorized_fp}"
+            );
+        }
+
+        // 3. Same fingerprint with conflicting concrete vs omitted descriptor category fails closed.
+        let desc_concrete = json!({
+            "chaoscontrol_assertion_catalog": {
+                "record": "descriptor",
+                "fingerprint": "fp-same",
+                "descriptor": {"category": "invariant"}
+            }
+        });
+        let desc_omitted = json!({
+            "chaoscontrol_assertion_catalog": {
+                "record": "descriptor",
+                "fingerprint": "fp-same",
+                "descriptor": {"message": "same site"}
+            }
+        });
+        for trace in [
+            format!("{desc_concrete}\n{desc_omitted}\n"),
+            format!("{desc_omitted}\n{desc_concrete}\n"),
+        ] {
+            let err = LocalDryRunReport::from_jsonl(&trace)
+                .expect_err("duplicate fingerprint descriptor concrete vs omitted must fail closed");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn from_jsonl_normalizes_uncategorized_case_variants_and_rejects_control_chars() {
+        let base_prefix = concat!(
+            r#"{"antithesis_setup":{"status":"complete","details":{}}}"#,
+            "\n",
+            r#"{"chaoscontrol_branch_marker":{"namespace":"demo","key":"cp1","owner":"demo","details":{}}}"#,
+            "\n",
+            r#"{"antithesis_guidance":{"message":"watermark","guidance_type":"numeric","maximize":true,"hit":true,"guidance_data":{"left":5,"right":1}}}"#,
+            "\n",
+        );
+
+        // 1. Case variants of "uncategorized" in details.category and catalog descriptors must
+        // be counted as uncategorized and fail check_tier0_gate().
+        for variant in ["Uncategorized", "UNCATEGORIZED", "UnCaTeGoRiZeD"] {
+            let via_details = format!(
+                "{base_prefix}{}\n",
+                json!({
+                    "antithesis_assert": {
+                        "assert_type": "always",
+                        "condition": true,
+                        "hit": true,
+                        "must_hit": true,
+                        "id": "case-details",
+                        "message": "case variant details",
+                        "details": {"category": variant}
+                    }
+                })
+            );
+            let report = LocalDryRunReport::from_jsonl(&via_details)
+                .expect("case-variant details.category parses as uncategorized");
+            assert_eq!(report.uncategorized_assertions, 1, "details={variant}");
+            assert_eq!(
+                report.assertion_coverage[0].category, "uncategorized",
+                "details={variant}"
+            );
+            let errs = report
+                .check_tier0_gate()
+                .expect_err("case-variant uncategorized details must fail tier0 gate");
+            assert!(
+                errs.iter().any(|err| err.contains("uncategorized")),
+                "details={variant} errs={errs:?}"
+            );
+
+            let via_descriptor = format!(
+                "{base_prefix}{}\n{}\n",
+                json!({
+                    "chaoscontrol_assertion_catalog": {
+                        "record": "descriptor",
+                        "fingerprint": "fp-case",
+                        "descriptor": {"category": variant}
+                    }
+                }),
+                json!({
+                    "antithesis_assert": {
+                        "assert_type": "always",
+                        "condition": true,
+                        "hit": true,
+                        "must_hit": true,
+                        "id": "case-desc",
+                        "message": "case variant descriptor",
+                        "details": {},
+                        "assertion_fingerprint": "fp-case"
+                    }
+                })
+            );
+            let report = LocalDryRunReport::from_jsonl(&via_descriptor)
+                .expect("case-variant descriptor category parses as uncategorized");
+            assert_eq!(report.uncategorized_assertions, 1, "descriptor={variant}");
+            assert_eq!(
+                report.assertion_coverage[0].category, "uncategorized",
+                "descriptor={variant}"
+            );
+            let errs = report
+                .check_tier0_gate()
+                .expect_err("case-variant uncategorized descriptor must fail tier0 gate");
+            assert!(
+                errs.iter().any(|err| err.contains("uncategorized")),
+                "descriptor={variant} errs={errs:?}"
+            );
+        }
+
+        // Legacy compatibility: "Uncategorized" descriptor + concrete details.category succeeds,
+        // while concrete descriptor + "Uncategorized" details.category fails closed.
+        let legacy_case = format!(
+            "{}\n{}\n",
+            json!({
+                "chaoscontrol_assertion_catalog": {
+                    "record": "descriptor",
+                    "fingerprint": "fp-legacy-case",
+                    "descriptor": {"category": "Uncategorized"}
+                }
+            }),
+            json!({
+                "antithesis_assert": {
+                    "assert_type": "always",
+                    "condition": true,
+                    "hit": true,
+                    "id": "legacy-case",
+                    "message": "legacy case",
+                    "details": {"category": "operation"},
+                    "assertion_fingerprint": "fp-legacy-case"
+                }
+            })
+        );
+        let report = LocalDryRunReport::from_jsonl(&legacy_case)
+            .expect("Uncategorized descriptor allows explicit details.category");
+        assert_eq!(report.uncategorized_assertions, 0);
+        assert_eq!(report.assertion_coverage[0].category, "operation");
+
+        let mismatch_case = format!(
+            "{}\n{}\n",
+            json!({
+                "chaoscontrol_assertion_catalog": {
+                    "record": "descriptor",
+                    "fingerprint": "fp-mismatch-case",
+                    "descriptor": {"category": "invariant"}
+                }
+            }),
+            json!({
+                "antithesis_assert": {
+                    "assert_type": "always",
+                    "condition": true,
+                    "hit": true,
+                    "id": "mismatch-case",
+                    "message": "mismatch case",
+                    "details": {"category": "Uncategorized"},
+                    "assertion_fingerprint": "fp-mismatch-case"
+                }
+            })
+        );
+        let err = LocalDryRunReport::from_jsonl(&mismatch_case)
+            .expect_err("concrete descriptor vs Uncategorized details must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // 2. ASCII control characters in details.category and catalog descriptors must fail closed.
+        for control_cat in [
+            "uncategorized\u{0000}",
+            "\u{0000}uncategorized",
+            "in\u{0000}variant",
+            "in\tvariant",
+            "in\nvariant",
+            "invariant\u{0007}",
+            "invariant\u{007f}",
+            "\u{001b}invariant",
+        ] {
+            let assert_line = json!({
+                "antithesis_assert": {
+                    "assert_type": "always",
+                    "condition": true,
+                    "hit": true,
+                    "id": "ctrl-assert",
+                    "message": "control char category",
+                    "details": {"category": control_cat}
+                }
+            })
+            .to_string();
+            let err = LocalDryRunReport::from_jsonl(&assert_line)
+                .expect_err("control chars in details.category must fail closed");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{control_cat:?}");
+
+            let desc_line = json!({
+                "chaoscontrol_assertion_catalog": {
+                    "record": "descriptor",
+                    "fingerprint": "fp-ctrl",
+                    "descriptor": {"category": control_cat}
+                }
+            })
+            .to_string();
+            let err = LocalDryRunReport::from_jsonl(&desc_line)
+                .expect_err("control chars in descriptor category must fail closed");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{control_cat:?}");
         }
     }
 }

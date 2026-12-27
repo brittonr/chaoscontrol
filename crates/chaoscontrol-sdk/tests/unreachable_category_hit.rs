@@ -31,11 +31,16 @@ fn executed_categorized_unreachable_fails_tier0_gate() {
     );
     cc_guidance_minimize!(1u64, "distance to violation");
 
-    cc_assert_unreachable_category!("hit 2-arg forbidden state", "security");
     cc_assert_unreachable_category!(
-        "hit 3-arg forbidden state",
-        "integrity",
-        &json!({ "category": "integrity", "detail": "tampered" })
+        "unreachable-hit-test",
+        "security",
+        "hit 3-arg forbidden state"
+    );
+    cc_assert_unreachable_category!(
+        "unreachable-hit-test",
+        "invariant",
+        "hit 4-arg forbidden state",
+        &json!({ "category": "invariant", "detail": "tampered" })
     );
 
     let report = LocalDryRunReport::from_path(&output).expect("parse local report");

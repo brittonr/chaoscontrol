@@ -1323,25 +1323,26 @@ macro_rules! cc_assert_reachable_category {
 
 /// Categorized assert-unreachable with automatic source location ID.
 ///
-/// Registers the assertion site in the compile-time catalog with the given
-/// `$category` and `must_hit: false`, so an unreached site passes
-/// `LocalDryRunReport::check_tier0_gate()` while executing the site fails
-/// immediately.
+/// Mirrors [`cc_assert_reachable_category!`] with `($guest, $category, $msg [, $details])`.
+/// Registers the assertion site in the compile-time catalog under `$guest` and `$category`
+/// with `must_hit: false`, so an unreached site shares its `(guest, category)` bucket with
+/// exercised invariants (passing both `LocalDryRunReport::check_tier0_gate()` and
+/// `--min-assertion-exercise`) while executing the site fails immediately.
 ///
 /// ```rust,ignore
-/// cc_assert_unreachable_category!("corrupt manifest", "integrity");
-/// cc_assert_unreachable_category!("corrupt manifest", "integrity", &json!({"reason": "digest"}));
+/// cc_assert_unreachable_category!("my-guest", "invariant", "corrupt manifest");
+/// cc_assert_unreachable_category!("my-guest", "security", "auth bypass", &json!({"reason": "forged"}));
 /// ```
 #[macro_export]
 macro_rules! cc_assert_unreachable_category {
-    ($msg:expr, $category:expr $(,)?) => {{
+    ($guest:expr, $category:expr, $msg:expr $(,)?) => {{
         const _ID: u32 =
             $crate::assert::location_id(concat!(file!(), ":", line!(), ":", column!()));
         $crate::__cc_register_catalog!(
             _ID,
             $msg,
             $crate::assert::CATALOG_KIND_UNREACHABLE,
-            "uncategorized",
+            $guest,
             $category,
             file!(),
             line!(),
@@ -1357,14 +1358,14 @@ macro_rules! cc_assert_unreachable_category {
             &__cc_details,
         );
     }};
-    ($msg:expr, $category:expr, $details:expr $(,)?) => {{
+    ($guest:expr, $category:expr, $msg:expr, $details:expr $(,)?) => {{
         const _ID: u32 =
             $crate::assert::location_id(concat!(file!(), ":", line!(), ":", column!()));
         $crate::__cc_register_catalog!(
             _ID,
             $msg,
             $crate::assert::CATALOG_KIND_UNREACHABLE,
-            "uncategorized",
+            $guest,
             $category,
             file!(),
             line!(),

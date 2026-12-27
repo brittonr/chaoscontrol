@@ -34,11 +34,16 @@ fn unreached_categorized_unreachable_passes_tier0_gate() {
 
     let trigger_forbidden = std::hint::black_box(false);
     if trigger_forbidden {
-        cc_assert_unreachable_category!("forbidden 2-arg state", "security");
         cc_assert_unreachable_category!(
-            "forbidden 3-arg state",
-            "integrity",
-            &json!({ "category": "integrity", "code": "corrupt" })
+            "unreachable-unreached-test",
+            "security",
+            "forbidden 3-arg state"
+        );
+        cc_assert_unreachable_category!(
+            "unreachable-unreached-test",
+            "invariant",
+            "forbidden 4-arg state",
+            &json!({ "category": "invariant", "code": "corrupt" })
         );
     }
 
@@ -53,19 +58,21 @@ fn unreached_categorized_unreachable_passes_tier0_gate() {
                 .cloned()
         })
         .collect();
-    let d2 = descriptors
-        .iter()
-        .find(|d| d["message"] == "forbidden 2-arg state")
-        .expect("2-arg unreachable descriptor");
-    assert_eq!(d2["kind"], "unreachable");
-    assert_eq!(d2["category"], "security");
-
     let d3 = descriptors
         .iter()
         .find(|d| d["message"] == "forbidden 3-arg state")
         .expect("3-arg unreachable descriptor");
     assert_eq!(d3["kind"], "unreachable");
-    assert_eq!(d3["category"], "integrity");
+    assert_eq!(d3["guest"], "unreachable-unreached-test");
+    assert_eq!(d3["category"], "security");
+
+    let d4 = descriptors
+        .iter()
+        .find(|d| d["message"] == "forbidden 4-arg state")
+        .expect("4-arg unreachable descriptor");
+    assert_eq!(d4["kind"], "unreachable");
+    assert_eq!(d4["guest"], "unreachable-unreached-test");
+    assert_eq!(d4["category"], "invariant");
 
     let report = LocalDryRunReport::from_path(&output).expect("parse local report");
     assert_eq!(report.failed_assertions, 0);

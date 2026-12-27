@@ -65,9 +65,13 @@ mod bounded_json;
 pub mod coverage;
 #[cfg(feature = "full")]
 pub mod details;
+#[cfg(all(feature = "full", target_os = "linux"))]
+pub mod fs;
 pub mod lifecycle;
 #[cfg(feature = "full")]
 pub mod marker;
+#[cfg(all(feature = "full", target_os = "linux"))]
+pub mod net;
 pub mod prelude;
 #[cfg(feature = "full")]
 pub mod process;

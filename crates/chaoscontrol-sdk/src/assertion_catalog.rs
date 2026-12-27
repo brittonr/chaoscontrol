@@ -106,62 +106,61 @@ pub(crate) fn register_raw(
 
 pub(crate) fn emit_catalog() {
     let catalog = SDK_CATALOG.get_or_init(build_catalog);
-    if catalog.descriptors.is_empty() {
-        return;
-    }
-    let descriptor_count = u32::try_from(catalog.descriptors.len()).unwrap_or(u32::MAX);
-    let mut payload = [0_u8; PAYLOAD_MAX];
-    if let Ok(length) = encode_catalog_begin(&mut payload) {
-        transport::hypercall_raw(
-            CMD_ASSERT_CATALOG_BEGIN,
-            0,
-            descriptor_count,
-            &payload[..length],
-        );
-    }
-    for descriptor in &catalog.descriptors {
-        if let Ok(length) = encode_descriptor_frame(descriptor, &mut payload) {
+    if !catalog.descriptors.is_empty() {
+        let descriptor_count = u32::try_from(catalog.descriptors.len()).unwrap_or(u32::MAX);
+        let mut payload = [0_u8; PAYLOAD_MAX];
+        if let Ok(length) = encode_catalog_begin(&mut payload) {
             transport::hypercall_raw(
-                CMD_ASSERT_CATALOG_DESCRIPTOR,
+                CMD_ASSERT_CATALOG_BEGIN,
                 0,
-                descriptor.compatibility_id.unwrap_or_default(),
+                descriptor_count,
                 &payload[..length],
             );
         }
-    }
-    let token = catalog
-        .accepted
-        .as_ref()
-        .ok()
-        .and_then(Option::as_ref)
-        .map_or(AssertionFingerprint::ZERO, |accepted| accepted.token);
-    if let Ok(length) = encode_catalog_complete(token, &mut payload) {
-        transport::hypercall_raw(
-            CMD_ASSERT_CATALOG_COMPLETE,
-            0,
-            descriptor_count,
-            &payload[..length],
-        );
-    }
-    if crate::internal::is_in_vm() {
-        for (descriptor, must_hit) in catalog.descriptors.iter().zip(&catalog.must_hit) {
-            let Ok(fingerprint) = descriptor.fingerprint() else {
-                continue;
-            };
-            let details = serde_json::json!({
-                "fingerprint": fingerprint.to_hex(),
-                "must_hit": must_hit,
-            });
-            crate::lifecycle::send_event_uninitialized(
-                chaoscontrol_protocol::MUST_HIT_METADATA_EVENT,
-                &details,
+        for descriptor in &catalog.descriptors {
+            if let Ok(length) = encode_descriptor_frame(descriptor, &mut payload) {
+                transport::hypercall_raw(
+                    CMD_ASSERT_CATALOG_DESCRIPTOR,
+                    0,
+                    descriptor.compatibility_id.unwrap_or_default(),
+                    &payload[..length],
+                );
+            }
+        }
+        let token = catalog
+            .accepted
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .map_or(AssertionFingerprint::ZERO, |accepted| accepted.token);
+        if let Ok(length) = encode_catalog_complete(token, &mut payload) {
+            transport::hypercall_raw(
+                CMD_ASSERT_CATALOG_COMPLETE,
+                0,
+                descriptor_count,
+                &payload[..length],
             );
         }
-    }
-    if crate::internal::is_local_output() {
-        if let Ok(Some(accepted)) = catalog.accepted.as_ref() {
-            for descriptor in &catalog.descriptors {
-                crate::transport::local_emit_declaration(descriptor, accepted.token);
+        if crate::internal::is_in_vm() {
+            for (descriptor, must_hit) in catalog.descriptors.iter().zip(&catalog.must_hit) {
+                let Ok(fingerprint) = descriptor.fingerprint() else {
+                    continue;
+                };
+                let details = serde_json::json!({
+                    "fingerprint": fingerprint.to_hex(),
+                    "must_hit": must_hit,
+                });
+                crate::lifecycle::send_event_uninitialized(
+                    chaoscontrol_protocol::MUST_HIT_METADATA_EVENT,
+                    &details,
+                );
+            }
+        }
+        if crate::internal::is_local_output() {
+            if let Ok(Some(accepted)) = catalog.accepted.as_ref() {
+                for descriptor in &catalog.descriptors {
+                    crate::transport::local_emit_declaration(descriptor, accepted.token);
+                }
             }
         }
     }

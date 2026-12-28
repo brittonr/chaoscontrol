@@ -157,13 +157,44 @@ let check_sdk = 10 in
 let check_explore = 11 in
 let merge_settled = 20 in
 
+let sdk_scope_paths = [
+  "crates/chaoscontrol-sdk",
+  "crates/chaoscontrol-protocol",
+  "Cargo.toml",
+  "Cargo.lock",
+  ".cargo/config.toml",
+] in
+let explore_scope_paths = [
+  "crates/chaoscontrol-explore",
+  "crates/chaoscontrol-evidence",
+  "crates/chaoscontrol-fault",
+  "crates/chaoscontrol-protocol",
+  "crates/chaoscontrol-replay",
+  "crates/chaoscontrol-replay-evidence-core",
+  "crates/chaoscontrol-sdk",
+  "crates/chaoscontrol-sim-core",
+  "crates/chaoscontrol-smr",
+  "crates/chaoscontrol-snapshot-descriptor",
+  "crates/chaoscontrol-vmm",
+  "contracts/evidence/fixtures/valid",
+  "contracts/persisted-debugger/generated/exact-local-v1.json",
+  "dogfood-results/raft-20260506-095025/checkpoint.json",
+  "Cargo.toml",
+  "Cargo.lock",
+  ".cargo/config.toml",
+] in
+let sdk_scope_csv = std.string.join "," sdk_scope_paths in
+let sdk_scope_args = std.string.join " " sdk_scope_paths in
+let explore_scope_csv = std.string.join "," explore_scope_paths in
+let explore_scope_args = std.string.join " " explore_scope_paths in
+
 (
   {
     meta = {
       name = "chaoscontrol-pre-commit",
-      description = "Diff-routed concurrent pre-commit DAG for ChaosControl: native staged classifier, hygiene shield (host paths, Cargo.lock SSH URLs, secrets), chaoscontrol-sdk no_std + unit gate, and chaoscontrol-explore run_summary + campaign unit gate with per-subtree caching.",
+      description = "Diff-routed concurrent pre-commit DAG for ChaosControl: native staged classifier with full transitive crate closures, hygiene shield (host paths, Cargo.lock SSH URLs, secrets), clean-worktree guarded and flock-serialized chaoscontrol-sdk no_std + unit gate and chaoscontrol-explore run_summary + campaign unit gate with per-subtree caching.",
       created = "2026-12-28T00:00:00Z",
-      modified = "2026-12-28T00:00:00Z",
+      modified = "2026-12-28T05:30:00Z",
     },
     nodes = [
       root_shell_node classify "classify-staged" 0 135,
@@ -201,9 +232,8 @@ let merge_settled = 20 in
       shell_config classify 30 [] m%"
         set -eu
         lattice pre-commit classify \
-          --rule sdk=crates/chaoscontrol-sdk/ \
-          --rule explore=crates/chaoscontrol-explore/ \
-          --rule workflows=workflows/:.ncl \
+          --rule sdk=%{sdk_scope_csv} \
+          --rule explore=%{explore_scope_csv} \
           --json
       "%,
       shell_config hygiene 30 [] m%"
@@ -216,18 +246,54 @@ let merge_settled = 20 in
       "%,
       route_config route_sdk "run_sdk" "json_eq:/has_sdk=true",
       route_config route_explore "run_explore" "json_eq:/has_explore=true",
-      shell_config check_sdk 180 [
-        { key = "LATTICE_CACHE_SCOPE", value = "crates/chaoscontrol-sdk,crates/chaoscontrol-protocol" },
+      shell_config check_sdk 300 [
+        { key = "LATTICE_CACHE_SCOPE", value = sdk_scope_csv },
       ] m%"
         set -eu
+        if ! git diff --quiet -- %{sdk_scope_args}; then
+          echo "sdk-nostd-and-unit: FAIL — unstaged working-tree edits detected in gate scope:" >&2
+          git diff --name-only -- %{sdk_scope_args} >&2
+          echo "Stage all edits in scope (git add) or stash unstaged changes before committing to prevent partial-staging cache/receipt poisoning." >&2
+          exit 1
+        fi
+        untracked="$(git ls-files --others --exclude-standard -- %{sdk_scope_args})"
+        if [ -n "$untracked" ]; then
+          echo "sdk-nostd-and-unit: FAIL — untracked files detected in gate scope:" >&2
+          printf '%s\n' "$untracked" >&2
+          echo "Stage or remove untracked files in scope before committing so the tested tree matches the staged snapshot." >&2
+          exit 1
+        fi
+        lock_file="$(git rev-parse --git-common-dir)/precommit-cargo.lock"
+        if command -v flock >/dev/null 2>&1; then
+          exec 9>"$lock_file"
+          flock 9
+        fi
         cargo check --locked -j 4 -p chaoscontrol-sdk --no-default-features
         cargo test --locked -j 4 -p chaoscontrol-sdk --lib
         echo "sdk-nostd-and-unit: PASS"
       "%,
-      shell_config check_explore 180 [
-        { key = "LATTICE_CACHE_SCOPE", value = "crates/chaoscontrol-explore" },
+      shell_config check_explore 300 [
+        { key = "LATTICE_CACHE_SCOPE", value = explore_scope_csv },
       ] m%"
         set -eu
+        if ! git diff --quiet -- %{explore_scope_args}; then
+          echo "explore-unit-gate: FAIL — unstaged working-tree edits detected in gate scope:" >&2
+          git diff --name-only -- %{explore_scope_args} >&2
+          echo "Stage all edits in scope (git add) or stash unstaged changes before committing to prevent partial-staging cache/receipt poisoning." >&2
+          exit 1
+        fi
+        untracked="$(git ls-files --others --exclude-standard -- %{explore_scope_args})"
+        if [ -n "$untracked" ]; then
+          echo "explore-unit-gate: FAIL — untracked files detected in gate scope:" >&2
+          printf '%s\n' "$untracked" >&2
+          echo "Stage or remove untracked files in scope before committing so the tested tree matches the staged snapshot." >&2
+          exit 1
+        fi
+        lock_file="$(git rev-parse --git-common-dir)/precommit-cargo.lock"
+        if command -v flock >/dev/null 2>&1; then
+          exec 9>"$lock_file"
+          flock 9
+        fi
         cargo test --locked -j 4 -p chaoscontrol-explore --lib run_summary::
         cargo test --locked -j 4 -p chaoscontrol-explore --lib campaign::
         echo "explore-unit-gate: PASS"

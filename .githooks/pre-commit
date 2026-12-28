@@ -1,0 +1,38 @@
+#!/bin/sh
+# Portable ChaosControl pre-commit hook (Vein + Lattice V2).
+#
+# Activate once per clone or worktree:
+#   git config core.hooksPath .githooks
+#
+# Runs `vein pre-commit` and `lattice pre-commit` in fail-closed mode.
+# Honors binaries already on PATH and falls back to `$HOME/.local/bin`.
+
+set -eu
+
+if [ -n "${HOME:-}" ] && [ -d "$HOME/.local/bin" ]; then
+  case ":$PATH:" in
+    *":$HOME/.local/bin:"*) ;;
+    *) PATH="$PATH:$HOME/.local/bin"; export PATH ;;
+  esac
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+# BEGIN VEIN-PRE-COMMIT-HOOK
+if command -v vein >/dev/null 2>&1; then
+  vein pre-commit || exit $?
+else
+  echo "pre-commit: FAIL — 'vein' binary not found on PATH or \$HOME/.local/bin" >&2
+  exit 1
+fi
+# END VEIN-PRE-COMMIT-HOOK
+
+# BEGIN LATTICE-PRE-COMMIT-HOOK
+if command -v lattice >/dev/null 2>&1; then
+  lattice pre-commit || exit $?
+else
+  echo "pre-commit: FAIL — 'lattice' binary not found on PATH or \$HOME/.local/bin" >&2
+  exit 1
+fi
+# END LATTICE-PRE-COMMIT-HOOK

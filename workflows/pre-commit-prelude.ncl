@@ -230,15 +230,16 @@
   octet_guard_cmd = fun glob_pattern =>
     let quoted_glob = sh_quote glob_pattern in
     m%"
+# lattice:index-only
 set -eu
 if ! command -v cargo-octet >/dev/null 2>&1; then
-  echo "octet-guard: cargo-octet not in PATH; skipping"
-  exit 0
+  echo "octet-guard [FAIL]: cargo-octet not in PATH" >&2
+  exit 1
 fi
 sock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/octet-guardd.sock"
 list_file="$(mktemp)"
 trap 'rm -f "$list_file"' EXIT
-git diff --cached --name-only --diff-filter=ACMT -- %{quoted_glob} > "$list_file"
+git -c core.quotePath=false -c diff.renames=false diff --cached --name-only --no-renames --diff-filter=ACMT -- %{quoted_glob} > "$list_file"
 failed=0
 while IFS= read -r rel; do
   [ -n "$rel" ] || continue
@@ -254,15 +255,16 @@ exit "$failed"
   mneme_check_cmd = fun globs =>
     let quoted_globs = std.string.join " " (std.array.map sh_quote globs) in
     m%"
+# lattice:index-only
 set -eu
 if ! command -v mneme >/dev/null 2>&1; then
-  echo "mneme-check: mneme not in PATH; skipping"
-  exit 0
+  echo "mneme-check [FAIL]: mneme not in PATH" >&2
+  exit 1
 fi
 tmp_dir="$(mktemp -d)"
 list_file="$tmp_dir/.staged-list"
 trap 'rm -rf "$tmp_dir"' EXIT
-git diff --cached --name-only --diff-filter=ACMT -- %{quoted_globs} > "$list_file"
+git -c core.quotePath=false -c diff.renames=false diff --cached --name-only --no-renames --diff-filter=ACMT -- %{quoted_globs} > "$list_file"
 failed=0
 while IFS= read -r rel; do
   [ -n "$rel" ] || continue
@@ -330,11 +332,16 @@ fi
         let q_label = sh_quote spec.label in
         let q_path = sh_quote spec.path in
         m%"
-if [ ! -d %{q_path} ]; then
-  printf 'sibling-oid-bind [FAIL]: missing sibling %s at %s\n' %{q_label} %{q_path} >&2
+_raw_path=%{q_path}
+case "$_raw_path" in
+  /*) _sib_path="$_raw_path" ;;
+  *) _sib_path="${LATTICE_REAL_REPO_ROOT:-$PWD}/$_raw_path" ;;
+esac
+if [ ! -d "$_sib_path" ]; then
+  printf 'sibling-oid-bind [FAIL]: missing sibling %s at %s\n' %{q_label} "$_sib_path" >&2
   exit 1
 fi
-oid="$(git -C %{q_path} rev-parse --verify HEAD)"
+oid="$(git -C "$_sib_path" rev-parse --verify HEAD)"
 printf 'sibling-oid-bind: %s=%s\n' %{q_label} "$oid"
 "%
       )
@@ -372,11 +379,11 @@ printf 'sibling-oid-bind: %s=%s\n' %{q_label} "$oid"
     in
     let classify_cmd =
       if gate_count > 0 then
-        "set -eu\nlattice pre-commit classify "
+        "lattice pre-commit classify "
         ++ std.string.join " " classify_rule_args
-        ++ " --json\n"
+        ++ " --json"
       else
-        "set -eu\nlattice pre-commit classify --json\n"
+        "lattice pre-commit classify --json"
     in
     let route_nodes = std.array.generate
       (fun idx =>

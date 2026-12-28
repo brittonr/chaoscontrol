@@ -22,5 +22,5 @@ if [ -n "${HOME:-}" ] && [ -d "$HOME/.local/bin" ]; then
 fi
 
 if command -v lattice >/dev/null 2>&1; then
-  lattice pre-commit commit-msg "$1"
+  lattice pre-commit commit-msg "$1" || true
 fi

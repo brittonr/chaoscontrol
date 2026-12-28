@@ -67,7 +67,7 @@ let explore_scope_args = std.string.join " " explore_scope_paths in
 let octet_core_rule = P.join_csv (std.array.map (fun p => "%{p}:.rs") octet_core_paths) in
 let octet_core_args = std.string.join " " octet_core_paths in
 
-let shadow_env = [{ key = "LATTICE_STAGED_WORKTREE", value = "1" }] in
+let index_only_env = [{ key = "LATTICE_INDEX_ONLY", value = "1" }] in
 let shadow_scoped_env = fun scope => [
   { key = "LATTICE_CACHE_SCOPE", value = scope },
   { key = "LATTICE_STAGED_WORKTREE", value = "1" },
@@ -110,9 +110,9 @@ let merge_inputs = ["claim_fence", "hygiene", "sdk", "explore", "octet_guard", "
   {
     meta = {
       name = "chaoscontrol-pre-commit",
-      description = "Diff-routed concurrent pre-commit DAG for ChaosControl (V4): Fleet Nickel Prelude v1, zero-fork in-process classify/hygiene/claim-fence builtins, staged-index shadow worktree isolation (LATTICE_STAGED_WORKTREE=1) with flock-serialized sdk/explore unit gates, pure-core Tier-0 octet-guard, and zero-write mneme-check.",
+      description = "Diff-routed concurrent pre-commit DAG for ChaosControl (V4): Fleet Nickel Prelude v1, zero-fork in-process classify/hygiene/claim-fence builtins, staged-index shadow worktree isolation (LATTICE_STAGED_WORKTREE=1) with flock-serialized sdk/explore unit gates, and index-only (LATTICE_INDEX_ONLY=1) pure-core Tier-0 octet-guard and zero-write mneme-check.",
       created = "2026-12-28T00:00:00Z",
-      modified = "2026-12-28T12:15:00Z",
+      modified = "2026-12-28T16:35:00Z",
     },
     nodes = [
       P.root_shell_node classify "classify-staged" 0 200,
@@ -146,7 +146,7 @@ let merge_inputs = ["claim_fence", "hygiene", "sdk", "explore", "octet_guard", "
       { source = check_mneme * 10 + 1, target = merge_settled * 10 + 5 },
     ],
     configs = [
-      P.shell_cfg_env classify 30 shadow_env (
+      P.shell_cfg classify 30 (
         "lattice pre-commit classify --rule "
         ++ P.sh_quote ("sdk=" ++ sdk_scope_csv)
         ++ " --rule "
@@ -155,8 +155,8 @@ let merge_inputs = ["claim_fence", "hygiene", "sdk", "explore", "octet_guard", "
         ++ P.sh_quote ("octet_core=" ++ octet_core_rule)
         ++ " --rule 'mneme_docs=*.mneme,*.adoc' --json"
       ),
-      P.shell_cfg_env claim_fence 30 shadow_env "lattice pre-commit claim-fence",
-      P.shell_cfg_env hygiene 30 shadow_env
+      P.shell_cfg claim_fence 30 "lattice pre-commit claim-fence",
+      P.shell_cfg hygiene 30
         "lattice pre-commit hygiene --ban-host-paths --ban-lock-ssh --ban-secrets --check-vault-policy --exclude-path fixtures/",
       P.cond_cfg route_sdk "run_sdk" "json_eq:/has_sdk=true",
       P.cond_cfg route_explore "run_explore" "json_eq:/has_explore=true",
@@ -174,7 +174,7 @@ let merge_inputs = ["claim_fence", "hygiene", "sdk", "explore", "octet_guard", "
           cargo test --locked -j 4 -p chaoscontrol-explore --lib campaign::
         "%
       ),
-      P.shell_cfg_env check_octet 60 shadow_env m%"
+      P.shell_cfg_env check_octet 60 index_only_env m%"
         set -eu
         if ! command -v cargo-octet >/dev/null 2>&1; then
           echo "octet-guard: FAIL — 'cargo-octet' binary not found on PATH" >&2
@@ -210,7 +210,7 @@ let merge_inputs = ["claim_fence", "hygiene", "sdk", "explore", "octet_guard", "
         set +f
         echo "octet-guard: PASS ($count file(s) checked)"
       "%,
-      P.shell_cfg_env check_mneme 60 shadow_env m%"
+      P.shell_cfg_env check_mneme 60 index_only_env m%"
         set -eu
         if ! command -v mneme >/dev/null 2>&1; then
           echo "mneme-check: FAIL — 'mneme' binary not found on PATH" >&2

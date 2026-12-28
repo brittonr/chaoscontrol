@@ -196,10 +196,13 @@ impl<const MAXIMIZE: bool> NumericGuard<MAXIMIZE> {
         }
     }
 
-    /// Return true when `value` is a new extreme for this site.
+    /// Return true when `value` is a finite new extreme for this site.
+    ///
+    /// Non-finite values (`NaN`, `+inf`, `-inf`) are rejected without updating
+    /// the watermark so they cannot cause emission storms or emit JSON `null`.
     pub fn should_emit(&self, value: f64) -> bool {
-        if value.is_nan() {
-            return true;
+        if !value.is_finite() {
+            return false;
         }
         loop {
             let current_bits = self.bits.load(Ordering::Relaxed);
@@ -787,5 +790,38 @@ mod tests {
         assert_eq!(GuidanceDiff::diff(&5usize, &0usize), 5.0);
         assert_eq!(GuidanceDiff::diff(&-4i64, &0i64), -4.0);
         assert_eq!(GuidanceDiff::diff(&2.25f64, &0.0f64), 2.25);
+    }
+
+    #[test]
+    fn numeric_guard_rejects_non_finite_without_corrupting_watermarks() {
+        let max_guard = NumericGuard::<true>::new();
+        assert!(!max_guard.should_emit(f64::NAN));
+        assert!(!max_guard.should_emit(f64::INFINITY));
+        assert!(!max_guard.should_emit(f64::NEG_INFINITY));
+
+        assert!(max_guard.should_emit(-10.0));
+        assert!(!max_guard.should_emit(-10.0));
+        assert!(!max_guard.should_emit(-20.0));
+        assert!(!max_guard.should_emit(f64::NAN));
+        assert!(!max_guard.should_emit(f64::INFINITY));
+        assert!(!max_guard.should_emit(f64::NEG_INFINITY));
+        assert!(max_guard.should_emit(0.0));
+        assert!(!max_guard.should_emit(0.0));
+        assert!(max_guard.should_emit(42.5));
+
+        let min_guard = NumericGuard::<false>::new();
+        assert!(!min_guard.should_emit(f64::NAN));
+        assert!(!min_guard.should_emit(f64::INFINITY));
+        assert!(!min_guard.should_emit(f64::NEG_INFINITY));
+
+        assert!(min_guard.should_emit(10.0));
+        assert!(!min_guard.should_emit(10.0));
+        assert!(!min_guard.should_emit(20.0));
+        assert!(!min_guard.should_emit(f64::NAN));
+        assert!(!min_guard.should_emit(f64::INFINITY));
+        assert!(!min_guard.should_emit(f64::NEG_INFINITY));
+        assert!(min_guard.should_emit(0.0));
+        assert!(!min_guard.should_emit(0.0));
+        assert!(min_guard.should_emit(-42.5));
     }
 }

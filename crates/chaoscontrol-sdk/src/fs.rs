@@ -42,13 +42,22 @@ pub fn verify_ext4_mount(mountpoint: &str) -> bool {
     rc == 0 && (stat.f_type as u64) == EXT4_SUPER_MAGIC
 }
 
+fn is_permanent_mount_error(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EPERM | libc::EACCES | libc::EINVAL)
+    )
+}
+
 /// Mount a Linux `virtio-blk` ext4 `device` (e.g. `"/dev/vda"`) at `mountpoint`
 /// (e.g. `"/data"`).
 ///
 /// Validates both paths are non-empty and NUL-free, creates `mountpoint` if it
-/// does not already exist, and retries `mount(2)` up to 100 times with spin
-/// backoff while the kernel finishes probing `virtio-blk`. Treats `EBUSY` as
-/// already mounted and returns `Ok(verify_ext4_mount(mountpoint))`.
+/// does not already exist, and retries `mount(2)` up to 100 times with
+/// cooperative VM progress yielding and spin backoff while the kernel finishes
+/// probing `virtio-blk`. Fast-fails immediately on permanent errors (`EPERM`,
+/// `EACCES`, `EINVAL`), treats `EBUSY` as already mounted, and returns
+/// `Ok(verify_ext4_mount(mountpoint))`.
 pub fn mount_virtio_ext4(device: &str, mountpoint: &str) -> io::Result<bool> {
     let c_device = validate_c_path(device, "device")?;
     let c_mountpoint = validate_c_path(mountpoint, "mountpoint")?;
@@ -73,8 +82,15 @@ pub fn mount_virtio_ext4(device: &str, mountpoint: &str) -> io::Result<bool> {
         if err.raw_os_error() == Some(libc::EBUSY) {
             return Ok(verify_ext4_mount(mountpoint));
         }
+        if is_permanent_mount_error(&err) {
+            return Err(err);
+        }
         last_err = err;
         if attempt + 1 < MOUNT_MAX_ATTEMPTS {
+            if crate::is_in_vm() {
+                crate::lifecycle::progress();
+            }
+            std::thread::yield_now();
             for _ in 0..MOUNT_SPIN_ITERS {
                 core::hint::spin_loop();
             }
@@ -109,5 +125,25 @@ mod tests {
         assert!(!verify_ext4_mount(
             "/nonexistent-chaoscontrol-sdk-ext4-mountpoint-check"
         ));
+    }
+
+    #[test]
+    fn permanent_mount_error_classifier_identifies_fast_fail_errnos() {
+        assert!(is_permanent_mount_error(&io::Error::from_raw_os_error(
+            libc::EPERM
+        )));
+        assert!(is_permanent_mount_error(&io::Error::from_raw_os_error(
+            libc::EACCES
+        )));
+        assert!(is_permanent_mount_error(&io::Error::from_raw_os_error(
+            libc::EINVAL
+        )));
+        assert!(!is_permanent_mount_error(&io::Error::from_raw_os_error(
+            libc::ENOENT
+        )));
+        assert!(!is_permanent_mount_error(&io::Error::from_raw_os_error(
+            libc::ENXIO
+        )));
+        assert!(!is_permanent_mount_error(&io::Error::other("synthetic")));
     }
 }

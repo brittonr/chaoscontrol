@@ -218,7 +218,7 @@ pub fn connect_tcp_nonblocking(addr: SocketAddr, max_polls: usize) -> io::Result
         return Ok(stream);
     }
     let err = io::Error::last_os_error();
-    if err.raw_os_error() != Some(libc::EINPROGRESS) {
+    if !matches!(err.raw_os_error(), Some(libc::EINPROGRESS | libc::EINTR)) {
         return Err(err);
     }
     for _ in 0..max_polls {
@@ -227,16 +227,43 @@ pub fn connect_tcp_nonblocking(addr: SocketAddr, max_polls: usize) -> io::Result
             events: libc::POLLOUT,
             revents: 0,
         };
-        if unsafe { libc::poll(&mut pfd, 1, 0) } > 0 {
-            return match stream.take_error()? {
-                None => Ok(stream),
-                Some(so_err) => Err(so_err),
-            };
+        let poll_rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        match poll_rc.cmp(&0) {
+            std::cmp::Ordering::Less => {
+                let poll_err = io::Error::last_os_error();
+                if poll_err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(poll_err);
+            }
+            std::cmp::Ordering::Greater => {
+                if (pfd.revents & libc::POLLNVAL) != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid socket descriptor during poll",
+                    ));
+                }
+                if let Some(so_err) = stream.take_error()? {
+                    return Err(so_err);
+                }
+                if (pfd.revents & (libc::POLLERR | libc::POLLHUP)) != 0
+                    && (pfd.revents & libc::POLLOUT) == 0
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "socket closed or errored during nonblock connect",
+                    ));
+                }
+                stream.peer_addr()?;
+                return Ok(stream);
+            }
+            std::cmp::Ordering::Equal => {
+                if crate::is_in_vm() {
+                    crate::lifecycle::progress();
+                }
+                std::thread::yield_now();
+            }
         }
-        if crate::is_in_vm() {
-            crate::lifecycle::progress();
-        }
-        std::thread::yield_now();
     }
     Err(io::Error::new(
         io::ErrorKind::TimedOut,
@@ -247,6 +274,8 @@ pub fn connect_tcp_nonblocking(addr: SocketAddr, max_polls: usize) -> io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::{Ipv6Addr, SocketAddrV6, TcpListener};
 
     #[test]
     fn configure_ipv4_interface_validates_iface_and_prefix_len() {
@@ -295,5 +324,61 @@ mod tests {
 
         let err = configure_virtio_pair(u32::MAX).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn connect_tcp_nonblocking_rejects_ipv6() {
+        let addr = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 8080, 0, 0));
+        let err = connect_tcp_nonblocking(addr, 16).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn connect_tcp_nonblocking_connects_to_loopback_listener_and_exchanges_bytes() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let mut client = connect_tcp_nonblocking(addr, 10_000).unwrap();
+        assert_eq!(client.peer_addr().unwrap(), addr);
+        assert!(client.nodelay().unwrap());
+
+        let (mut server, _) = listener.accept().unwrap();
+        client.set_nonblocking(false).unwrap();
+
+        client.write_all(b"ping").unwrap();
+        let mut req = [0u8; 4];
+        server.read_exact(&mut req).unwrap();
+        assert_eq!(&req, b"ping");
+
+        server.write_all(b"pong").unwrap();
+        let mut resp = [0u8; 4];
+        client.read_exact(&mut resp).unwrap();
+        assert_eq!(&resp, b"pong");
+    }
+
+    #[test]
+    fn connect_tcp_nonblocking_returns_connection_refused_on_closed_port() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let err = connect_tcp_nonblocking(closed_addr, 10_000).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+    }
+
+    #[test]
+    fn connect_tcp_nonblocking_zero_max_polls_times_out_or_fails_immediately() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let err = connect_tcp_nonblocking(closed_addr, 0).unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::ConnectionRefused
+            ),
+            "expected TimedOut or immediate ConnectionRefused, got {err:?}"
+        );
     }
 }

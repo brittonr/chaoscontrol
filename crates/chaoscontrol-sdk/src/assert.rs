@@ -1003,6 +1003,7 @@ macro_rules! __cc_register_catalog {
     };
     ($id:expr, $msg:expr, $kind:expr, $guest:expr, $category:expr, $file:expr, $line:expr, $column:expr, $class:expr) => {
         const _: &str = $msg;
+        const _: &str = $guest;
         const _: &str = $category;
     };
 }

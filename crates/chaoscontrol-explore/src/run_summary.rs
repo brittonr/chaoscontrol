@@ -40,6 +40,8 @@ pub enum RunOutcome {
     Clean,
     /// Exploration discovered one or more assertion failures (bugs).
     BugsFound,
+    /// One or more seeds failed operationally (VM error, panic, or infrastructure failure).
+    OperationalFailure,
     /// One or more guest/category groups fell below `--min-assertion-exercise`.
     AssertionFloorFailed,
 }
@@ -51,6 +53,7 @@ impl RunOutcome {
         match self {
             Self::Clean => 0,
             Self::BugsFound => 1,
+            Self::OperationalFailure => 2,
             Self::AssertionFloorFailed => 3,
         }
     }
@@ -334,7 +337,9 @@ impl CampaignSummaryV1 {
         initrd_blake3: Option<Blake3Digest>,
         disk_image_blake3: Option<Blake3Digest>,
     ) -> Self {
-        let outcome = if assertion_floor_failures > 0 {
+        let outcome = if !report.failed_seeds.is_empty() {
+            RunOutcome::OperationalFailure
+        } else if assertion_floor_failures > 0 {
             RunOutcome::AssertionFloorFailed
         } else if !report.bugs.is_empty() {
             RunOutcome::BugsFound

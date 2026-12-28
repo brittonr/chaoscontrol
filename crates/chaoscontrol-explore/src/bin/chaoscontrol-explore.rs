@@ -4409,7 +4409,14 @@ fn aggregate_completed_campaign_resume(
     )?;
     let (kernel_blake3, initrd_blake3, disk_image_blake3) =
         resolve_resume_artifact_digests(corpus, &progress.config, true)?;
-    let reports = load_completed_seed_reports(corpus, &progress.completed)?;
+    let mut reports = load_completed_seed_reports(corpus, &progress.completed)?;
+    let seed_order: std::collections::HashMap<u64, usize> = progress
+        .seeds
+        .iter()
+        .enumerate()
+        .map(|(index, &seed)| (seed, index))
+        .collect();
+    reports.sort_by_key(|(seed, _, _)| seed_order.get(seed).copied().unwrap_or(usize::MAX));
     let mut campaign_report = chaoscontrol_explore::campaign::aggregate_reports(reports, 0.0);
     campaign_report.failed_seeds = progress
         .failed
@@ -7574,6 +7581,11 @@ mod tests {
         .expect("partially failed campaign finalizes");
         assert_eq!(finalized_failed.outcome, ExplorerOutcome::Failure);
         assert_eq!(finalized_failed.outcome.exit_status(), 2);
+        assert_eq!(
+            finalized_failed.summary.outcome,
+            RunOutcome::OperationalFailure
+        );
+        assert_eq!(finalized_failed.summary.exit_code, 2);
 
         // 1 = bugs found
         let (_, oracle_fail) = test_admitted_assertion(1, false);

@@ -633,6 +633,45 @@ impl CampaignRunner {
                 .map_err(|error| crate::explorer::ExploreError::Config {
                     message: error.to_string(),
                 })?;
+        if let Some(prior_run) = prior.as_ref() {
+            let planned_seeds: std::collections::BTreeSet<u64> =
+                prior_run.progress.seeds.iter().copied().collect();
+            let mut prior_report_seeds = std::collections::BTreeSet::new();
+            for (seed, _, _) in &prior_run.reports {
+                if !planned_seeds.contains(seed) {
+                    return Err(crate::explorer::ExploreError::Config {
+                        message: format!(
+                            "resumed campaign prior report seed {seed} is not in prior progress seed set"
+                        ),
+                    });
+                }
+                if !prior_report_seeds.insert(*seed) {
+                    return Err(crate::explorer::ExploreError::Config {
+                        message: format!(
+                            "resumed campaign contains duplicate prior report for seed {seed}"
+                        ),
+                    });
+                }
+            }
+            for &seed in validated_seeds.as_slice() {
+                if !planned_seeds.contains(&seed) {
+                    return Err(crate::explorer::ExploreError::Config {
+                        message: format!(
+                            "resumed campaign seed {seed} is not in prior progress seed set"
+                        ),
+                    });
+                }
+                if prior_run.progress.completed.contains_key(&seed)
+                    || prior_report_seeds.contains(&seed)
+                {
+                    return Err(crate::explorer::ExploreError::Config {
+                        message: format!(
+                            "resumed campaign seed {seed} is already present in completed prior progress"
+                        ),
+                    });
+                }
+            }
+        }
         if validated_seeds.iter().any(|seed| {
             let seed_dir = seed_output_directory(&self.config.output_dir, *seed)
                 .to_string_lossy()

@@ -180,6 +180,11 @@ const fn is_release_eligible(release_eligible: &bool) -> bool {
     *release_eligible
 }
 
+/// `skip_serializing_if` predicate for optional non-zero `usize` config fields.
+const fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
 fn pending_catalog_status() -> chaoscontrol_protocol::admission::CatalogValidationStatus {
     chaoscontrol_protocol::admission::CatalogValidationStatus::Pending
 }
@@ -278,6 +283,9 @@ pub struct SerializableCampaignConfig {
     pub frontier_policy: FrontierPolicy,
     /// Whether every seed injects seed-derived random faults, retained explicitly.
     pub random_faults: bool,
+    /// Minimum exercised assertions required per guest/category group.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub min_assertion_exercise: usize,
 }
 
 impl SerializableCampaignConfig {
@@ -310,6 +318,7 @@ impl SerializableCampaignConfig {
             scenario: cfg.scenario.clone(),
             frontier_policy: cfg.frontier_policy,
             random_faults: cfg.random_faults,
+            min_assertion_exercise: 0,
         }
     }
 }
@@ -451,6 +460,13 @@ pub fn load_campaign_progress(dir: &str) -> Result<CampaignProgress, std::io::Er
 /// Orchestrates multi-seed exploration.
 pub struct CampaignRunner {
     config: CampaignConfig,
+    min_assertion_exercise: usize,
+}
+
+/// Prior completed campaign state carried forward during `campaign-resume`.
+struct PriorCampaignRun<'a> {
+    progress: &'a CampaignProgress,
+    reports: Vec<(u64, ExplorationReport, f64)>,
 }
 
 /// Result from a single seed's exploration thread.
@@ -514,7 +530,10 @@ pub fn resolve_workers_per_seed(
 
 impl CampaignRunner {
     pub fn new(config: CampaignConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            min_assertion_exercise: 0,
+        }
     }
 
     /// Construct a [`CampaignRunner`] after validating the campaign seed set up front.
@@ -524,7 +543,10 @@ impl CampaignRunner {
             .map_err(|error| crate::explorer::ExploreError::Config {
                 message: error.to_string(),
             })?;
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            min_assertion_exercise: 0,
+        })
     }
 
     /// Construct a [`CampaignRunner`] from a pre-validated [`ValidatedSeedSet`].
@@ -536,7 +558,16 @@ impl CampaignRunner {
     ) -> Self {
         Self {
             config: CampaignConfig::from_validated_seeds(seeds, base_explorer_config, output_dir),
+            min_assertion_exercise: 0,
         }
+    }
+
+    /// Persist the campaign assertion exercise floor into `campaign_progress.json`
+    /// so `campaign-resume` preserves it.
+    #[must_use]
+    pub fn with_min_assertion_exercise(mut self, min_assertion_exercise: usize) -> Self {
+        self.min_assertion_exercise = min_assertion_exercise;
+        self
     }
 
     /// Explorer configuration for one seed: the base configuration (including
@@ -567,6 +598,28 @@ impl CampaignRunner {
 
     /// Run all seeds in parallel, return the aggregated report.
     pub fn run(&self) -> Result<CampaignReport, crate::explorer::ExploreError> {
+        self.run_internal(None)
+    }
+
+    /// Resume a campaign by running only the seeds configured in `self.config`
+    /// while preserving `prior_progress` (all campaign seeds and previously
+    /// completed seed summaries) and aggregating `prior_reports` with the
+    /// newly completed seeds.
+    pub fn run_resumed(
+        &self,
+        prior_progress: &CampaignProgress,
+        prior_reports: Vec<(u64, ExplorationReport, f64)>,
+    ) -> Result<CampaignReport, crate::explorer::ExploreError> {
+        self.run_internal(Some(PriorCampaignRun {
+            progress: prior_progress,
+            reports: prior_reports,
+        }))
+    }
+
+    fn run_internal(
+        &self,
+        prior: Option<PriorCampaignRun<'_>>,
+    ) -> Result<CampaignReport, crate::explorer::ExploreError> {
         if self.config.output_dir.is_empty()
             || self.config.output_dir.len() > MAX_CAMPAIGN_PATH_BYTES
         {
@@ -677,17 +730,36 @@ impl CampaignRunner {
 
         // Collect results, printing per-seed summaries as we go.
         // Update campaign_progress.json after each seed completes.
-        let mut progress = CampaignProgress {
-            seeds: validated_seeds.into_vec(),
-            config: SerializableCampaignConfig::from_explorer_config(
-                &self.config.base_explorer_config,
-            ),
-            output_dir: self.config.output_dir.clone(),
-            completed: BTreeMap::new(),
-            failed: BTreeMap::new(),
-        };
+        let mut serializable_config =
+            SerializableCampaignConfig::from_explorer_config(&self.config.base_explorer_config);
+        serializable_config.min_assertion_exercise = self.min_assertion_exercise;
 
-        let mut reports: Vec<(u64, ExplorationReport, f64)> = Vec::with_capacity(num_seeds);
+        let is_resumed = prior.is_some();
+        let (mut progress, mut reports) = match prior {
+            Some(PriorCampaignRun {
+                progress: prior_progress,
+                reports: prior_reports,
+            }) => (
+                CampaignProgress {
+                    seeds: prior_progress.seeds.clone(),
+                    config: serializable_config,
+                    output_dir: self.config.output_dir.clone(),
+                    completed: prior_progress.completed.clone(),
+                    failed: prior_progress.failed.clone(),
+                },
+                prior_reports,
+            ),
+            None => (
+                CampaignProgress {
+                    seeds: validated_seeds.into_vec(),
+                    config: serializable_config,
+                    output_dir: self.config.output_dir.clone(),
+                    completed: BTreeMap::new(),
+                    failed: BTreeMap::new(),
+                },
+                Vec::with_capacity(num_seeds),
+            ),
+        };
         let mut failed_seeds: Vec<(u64, String)> = Vec::new();
 
         for sr in seed_results {
@@ -709,6 +781,7 @@ impl CampaignRunner {
                         wall_clock_seconds,
                     );
 
+                    progress.failed.remove(&seed);
                     progress.completed.insert(
                         seed,
                         SeedSummary::from_report(seed, &report, wall_clock_seconds),
@@ -725,6 +798,21 @@ impl CampaignRunner {
             if let Err(e) = save_campaign_progress(&progress, &self.config.output_dir) {
                 log::warn!("Failed to save campaign progress: {}", e);
             }
+        }
+
+        if is_resumed {
+            let seed_order: BTreeMap<u64, usize> = progress
+                .seeds
+                .iter()
+                .enumerate()
+                .map(|(index, &seed)| (seed, index))
+                .collect();
+            reports.sort_by_key(|(seed, _, _)| seed_order.get(seed).copied().unwrap_or(usize::MAX));
+            failed_seeds = progress
+                .failed
+                .iter()
+                .map(|(&seed, error)| (seed, error.clone()))
+                .collect();
         }
 
         let wall_clock = campaign_start.elapsed().as_secs_f64();
@@ -2096,6 +2184,7 @@ mod tests {
                 scenario: None,
                 frontier_policy: FrontierPolicy::Campaign,
                 random_faults: false,
+                min_assertion_exercise: 0,
             },
             output_dir: "results/".into(),
             completed: BTreeMap::from([(
@@ -2174,6 +2263,7 @@ mod tests {
                 scenario: None,
                 frontier_policy: FrontierPolicy::Campaign,
                 random_faults: false,
+                min_assertion_exercise: 0,
             },
             output_dir: dir.to_string_lossy().into_owned(),
             completed: BTreeMap::new(),
@@ -2523,5 +2613,47 @@ mod tests {
             explicit_runner.seed_explorer_config(FIRST_TEST_SEED).num_workers,
             4
         );
+    }
+
+    #[test]
+    fn campaign_progress_persists_scenario_and_min_assertion_exercise() {
+        use chaoscontrol_fault::scenario::{ScenarioConfig, ScenarioFamily};
+
+        let mut config = SerializableCampaignConfig::from_explorer_config(&ExplorerConfig {
+            kernel_path: "vmlinux".into(),
+            num_vms: 2,
+            scenario: Some(ScenarioConfig::new(
+                ScenarioFamily::VolatileWriteRing,
+                2,
+                250,
+                4,
+            )),
+            random_faults: false,
+            ..ExplorerConfig::default()
+        });
+        let zero_json = serde_json::to_value(&config).expect("serialize default floor");
+        assert!(
+            zero_json.get("min_assertion_exercise").is_none(),
+            "zero floor is omitted for wire compatibility"
+        );
+        let decoded_zero: SerializableCampaignConfig =
+            serde_json::from_value(zero_json).expect("legacy progress without floor loads");
+        assert_eq!(decoded_zero.min_assertion_exercise, 0);
+        assert_eq!(
+            decoded_zero.scenario.as_ref().map(|s| s.family),
+            Some(ScenarioFamily::VolatileWriteRing)
+        );
+
+        config.min_assertion_exercise = 5;
+        let nonzero_json = serde_json::to_value(&config).expect("serialize non-zero floor");
+        assert_eq!(nonzero_json["min_assertion_exercise"], serde_json::json!(5));
+        let decoded: SerializableCampaignConfig =
+            serde_json::from_value(nonzero_json).expect("non-zero floor round-trips");
+        assert_eq!(decoded.min_assertion_exercise, 5);
+        assert_eq!(
+            decoded.scenario.as_ref().map(|s| s.family),
+            Some(ScenarioFamily::VolatileWriteRing)
+        );
+        assert!(!decoded.random_faults);
     }
 }

@@ -776,6 +776,9 @@ enum Commands {
     ///
     /// Reads campaign_progress.json, skips completed seeds,
     /// runs remaining seeds, then aggregates a final report.
+    ///
+    /// Exit statuses: 0 clean, 1 bugs found, 2 operational failure,
+    /// 3 assertion-exercise floor failure.
     CampaignResume {
         /// Path to campaign output directory (containing campaign_progress.json).
         #[arg(short, long)]
@@ -794,6 +797,11 @@ enum Commands {
 
         #[command(flatten)]
         smp_progress: SmpProgressArgs,
+
+        /// Emit a machine-readable JSON campaign summary (`chaoscontrol.campaign-summary.v1`)
+        /// on stdout instead of the human-readable report.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Resume from saved checkpoint.
@@ -1570,7 +1578,8 @@ fn main() {
             rounds,
             frontier_policy,
             smp_progress,
-        } => cmd_campaign_resume(corpus, rounds, frontier_policy, smp_progress),
+            json,
+        } => cmd_campaign_resume(corpus, rounds, frontier_policy, smp_progress, json),
         Commands::ExportBugs {
             checkpoint,
             output,
@@ -3790,38 +3799,27 @@ fn cmd_campaign(
     let campaign_config =
         CampaignConfig::from_validated_seeds(validated_seeds, base_config, output.clone());
 
-    let runner = CampaignRunner::new(campaign_config);
+    let runner = CampaignRunner::new(campaign_config)
+        .with_min_assertion_exercise(min_assertion_exercise);
     match runner.run() {
         Ok(report) => {
-            let prepared = match prepare_campaign_outputs(&report) {
-                Ok(prepared) => prepared,
+            let finalized = match finalize_campaign_report(
+                &report,
+                &base_config_for_minimize,
+                &validated_seeds_for_summary,
+                min_assertion_exercise,
+                kernel_blake3,
+                initrd_blake3,
+                disk_image_blake3,
+            ) {
+                Ok(finalized) => finalized,
                 Err(error) => {
                     eprintln!("Error preparing campaign evidence: {error}");
                     std::process::exit(EXIT_ERROR);
                 }
             };
-            let floor_failures =
-                min_assertion_exercise_failures(&report.assertion_details, min_assertion_exercise);
-            let campaign_summary =
-                chaoscontrol_explore::run_summary::CampaignSummaryV1::from_campaign(
-                    &report,
-                    &base_config_for_minimize,
-                    &validated_seeds_for_summary,
-                    min_assertion_exercise,
-                    floor_failures,
-                    kernel_blake3,
-                    initrd_blake3,
-                    disk_image_blake3,
-                );
-            let campaign_summary_json = match serde_json::to_string_pretty(&campaign_summary) {
-                Ok(serialized) => serialized,
-                Err(error) => {
-                    eprintln!("Campaign summary serialization failed: {error}");
-                    std::process::exit(EXIT_ERROR);
-                }
-            };
-            if let Err(error) = persist_campaign_outputs(&output, &prepared)
-                .and_then(|()| persist_campaign_summary(&output, &campaign_summary_json))
+            if let Err(error) = persist_campaign_outputs(&output, &finalized.prepared)
+                .and_then(|()| persist_campaign_summary(&output, &finalized.summary_json))
             {
                 eprintln!("Error writing campaign evidence: {error}");
                 std::process::exit(EXIT_ERROR);
@@ -3838,32 +3836,23 @@ fn cmd_campaign(
                         eprintln!("Error creating minimization directory: {error}");
                         std::process::exit(EXIT_ERROR);
                     }
-                    if let Err(error) =
-                        auto_minimize_bugs(&prepared.bugs, &base_config_for_minimize, &min_dir)
-                    {
+                    if let Err(error) = auto_minimize_bugs(
+                        &finalized.prepared.bugs,
+                        &base_config_for_minimize,
+                        &min_dir,
+                    ) {
                         eprintln!("Auto-minimize failed: {error}");
                         std::process::exit(EXIT_ERROR);
                     }
                 }
             }
 
-            if json {
-                println!("{campaign_summary_json}");
-            } else {
-                println!("{}\n", prepared.formatted);
-            }
-
-            if floor_failures > 0 {
-                eprintln!(
-                    "Assertion exercise floor failed: {} guest/category group(s) below {} exercised assertions",
-                    floor_failures, min_assertion_exercise
-                );
-            }
-
-            let exit_code = campaign_summary.outcome.exit_code();
-            if exit_code != 0 {
-                std::process::exit(exit_code);
-            }
+            emit_and_exit_campaign_outcome(
+                &finalized,
+                min_assertion_exercise,
+                report.failed_seeds.len(),
+                json,
+            );
         }
         Err(e) => {
             eprintln!(
@@ -4124,11 +4113,330 @@ fn resume_frontier_policy(
     }
 }
 
+fn campaign_exit_outcome(
+    report: &chaoscontrol_explore::campaign::CampaignReport,
+    floor_failures: usize,
+) -> chaoscontrol_explore::outcomes::ExplorerOutcome {
+    use chaoscontrol_explore::outcomes::ExplorerOutcome;
+
+    if !report.failed_seeds.is_empty() {
+        ExplorerOutcome::Failure
+    } else if floor_failures > 0 {
+        ExplorerOutcome::AssertionFloor
+    } else if !report.bugs.is_empty() {
+        ExplorerOutcome::BugsFound
+    } else {
+        ExplorerOutcome::Clean
+    }
+}
+
+struct FinalizedCampaignOutputs {
+    prepared: PreparedCampaignOutputs,
+    #[cfg_attr(not(test), allow(dead_code))]
+    summary: chaoscontrol_explore::run_summary::CampaignSummaryV1,
+    summary_json: String,
+    floor_failures: usize,
+    outcome: chaoscontrol_explore::outcomes::ExplorerOutcome,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_campaign_report(
+    report: &chaoscontrol_explore::campaign::CampaignReport,
+    base_config: &ExplorerConfig,
+    validated_seeds: &ValidatedSeedSet,
+    min_assertion_exercise: usize,
+    kernel_blake3: Blake3Digest,
+    initrd_blake3: Option<Blake3Digest>,
+    disk_image_blake3: Option<Blake3Digest>,
+) -> Result<FinalizedCampaignOutputs, String> {
+    let prepared = prepare_campaign_outputs(report)?;
+    let floor_failures =
+        min_assertion_exercise_failures(&report.assertion_details, min_assertion_exercise);
+    let summary = chaoscontrol_explore::run_summary::CampaignSummaryV1::from_campaign(
+        report,
+        base_config,
+        validated_seeds,
+        min_assertion_exercise,
+        floor_failures,
+        kernel_blake3,
+        initrd_blake3,
+        disk_image_blake3,
+    );
+    let summary_json = serde_json::to_string_pretty(&summary)
+        .map_err(|error| format!("campaign summary serialization failed: {error}"))?;
+    let outcome = campaign_exit_outcome(report, floor_failures);
+    Ok(FinalizedCampaignOutputs {
+        prepared,
+        summary,
+        summary_json,
+        floor_failures,
+        outcome,
+    })
+}
+
+fn emit_and_exit_campaign_outcome(
+    finalized: &FinalizedCampaignOutputs,
+    min_assertion_exercise: usize,
+    failed_seed_count: usize,
+    json: bool,
+) {
+    if json {
+        println!("{}", finalized.summary_json);
+    } else {
+        println!("{}\n", finalized.prepared.formatted);
+    }
+
+    if finalized.floor_failures > 0 {
+        eprintln!(
+            "Assertion exercise floor failed: {} guest/category group(s) below {} exercised assertions",
+            finalized.floor_failures, min_assertion_exercise
+        );
+    }
+    if failed_seed_count > 0 {
+        eprintln!("Campaign operational failure: {failed_seed_count} seed(s) failed");
+    }
+
+    let exit_code = finalized.outcome.exit_status();
+    if exit_code != 0 {
+        std::process::exit(exit_code);
+    }
+}
+
+fn explorer_config_from_campaign_progress(
+    cfg: &chaoscontrol_explore::campaign::SerializableCampaignConfig,
+    rounds_override: Option<u64>,
+    frontier_policy: FrontierPolicy,
+    json: bool,
+) -> Result<ExplorerConfig, String> {
+    if rounds_override == Some(0) {
+        return Err("--rounds must be at least 1".to_string());
+    }
+    let exploration_mode = GateMode::parse(&cfg.exploration_mode)
+        .map_err(|error| format!("invalid exploration mode in campaign progress: {error}"))?
+        .into_exploration_mode();
+    let mut vm_config = cfg.vm_config.clone();
+    if json {
+        vm_config.serial_mirror = chaoscontrol_vmm::vm::SerialMirrorTarget::Stderr;
+    }
+    let smp = vm_config.num_vcpus > 1;
+    Ok(ExplorerConfig {
+        num_vms: cfg.num_vms,
+        vm_config,
+        kernel_path: cfg.kernel_path.clone(),
+        initrd_path: cfg.initrd_path.clone(),
+        seed: cfg.seed,
+        branch_factor: cfg.branch_factor,
+        ticks_per_branch: cfg.ticks_per_branch,
+        max_rounds: rounds_override.unwrap_or(cfg.max_rounds),
+        quantum: cfg.quantum,
+        scheduling_strategy: cfg.scheduling_strategy,
+        mutation: cfg.mutation.clone(),
+        exploration_mode,
+        disk_image_path: cfg.disk_image_path.clone(),
+        bootstrap_budget: cfg.bootstrap_budget,
+        stale_round_limit: cfg.stale_round_limit,
+        num_workers: 1,
+        schedule_diversity: smp,
+        output_dir: None,
+        scenario: cfg.scenario.clone(),
+        frontier_policy,
+        random_faults: cfg.random_faults,
+        ..ExplorerConfig::default()
+    })
+}
+
+fn hash_campaign_artifacts(
+    kernel: &str,
+    initrd: Option<&str>,
+    disk_image: Option<&str>,
+) -> Result<(Blake3Digest, Option<Blake3Digest>, Option<Blake3Digest>), String> {
+    let kernel_blake3 = file_digest(Path::new(kernel))
+        .map(|hex| Blake3Digest::from_hex(&hex))
+        .map_err(|error| format!("failed to hash kernel {kernel}: {error}"))?;
+    let initrd_blake3 = match initrd {
+        Some(path) => Some(
+            file_digest(Path::new(path))
+                .map(|hex| Blake3Digest::from_hex(&hex))
+                .map_err(|error| format!("failed to hash initrd {path}: {error}"))?,
+        ),
+        None => None,
+    };
+    let disk_image_blake3 = match disk_image {
+        Some(path) => Some(
+            file_digest(Path::new(path))
+                .map(|hex| Blake3Digest::from_hex(&hex))
+                .map_err(|error| format!("failed to hash disk image {path}: {error}"))?,
+        ),
+        None => None,
+    };
+    Ok((kernel_blake3, initrd_blake3, disk_image_blake3))
+}
+
+fn resolve_resume_artifact_digests(
+    corpus: &str,
+    cfg: &chaoscontrol_explore::campaign::SerializableCampaignConfig,
+    allow_summary_fallback: bool,
+) -> Result<(Blake3Digest, Option<Blake3Digest>, Option<Blake3Digest>), String> {
+    match hash_campaign_artifacts(
+        &cfg.kernel_path,
+        cfg.initrd_path.as_deref(),
+        cfg.disk_image_path.as_deref(),
+    ) {
+        Ok(digests) => Ok(digests),
+        Err(hash_error) if allow_summary_fallback => {
+            let summary_path = Path::new(corpus).join("campaign_summary.json");
+            let raw = fs::read_to_string(&summary_path).map_err(|_| hash_error.clone())?;
+            let existing: chaoscontrol_explore::run_summary::CampaignSummaryV1 =
+                serde_json::from_str(&raw).map_err(|_| hash_error)?;
+            Ok((
+                existing.kernel_blake3,
+                existing.initrd_blake3,
+                existing.disk_image_blake3,
+            ))
+        }
+        Err(hash_error) => Err(hash_error),
+    }
+}
+
+fn load_completed_seed_reports(
+    corpus: &str,
+    completed: &std::collections::BTreeMap<u64, chaoscontrol_explore::campaign::SeedSummary>,
+) -> Result<Vec<(u64, chaoscontrol_explore::explorer::ExplorationReport, f64)>, String> {
+    let mut reports = Vec::with_capacity(completed.len());
+    for (seed, summary) in completed {
+        let seed_dir = format!("{}/seed_{}", corpus, seed);
+        let cp_path = format!("{}/checkpoint.json", seed_dir);
+        let cp = load_checkpoint(&cp_path)
+            .map_err(|error| format!("campaign aggregation failed to load {cp_path}: {error}"))?;
+        let bugs = chaoscontrol_explore::checkpoint::replay_bug_set(
+            &cp.bugs,
+            cp.assertion_report.as_ref(),
+        )
+        .map_err(|error| format!("campaign aggregation rejected {cp_path}: {error}"))?;
+        let projection = match cp.assertion_report.as_ref() {
+            Some(assertion_report) => {
+                match chaoscontrol_explore::assertion_report::strict_projection(assertion_report) {
+                    Ok(projection) => Some(projection),
+                    Err(error) => {
+                        return Err(format!(
+                            "campaign aggregation rejected assertion report in {cp_path}: {error:?}"
+                        ));
+                    }
+                }
+            }
+            None => None,
+        };
+        let (assertion_stats, assertion_details, assertion_catalog_status, collision_safe) =
+            projection.map_or_else(
+                || {
+                    (
+                        Default::default(),
+                        Vec::new(),
+                        chaoscontrol_protocol::admission::CatalogValidationStatus::Pending,
+                        false,
+                    )
+                },
+                |projection| {
+                    (
+                        projection.stats,
+                        projection.details,
+                        projection.catalog_status,
+                        projection.collision_safe_evidence,
+                    )
+                },
+            );
+        let report = chaoscontrol_explore::explorer::ExplorationReport {
+            rounds: cp.rounds_completed,
+            total_branches: cp.total_branches_run,
+            failed_branches: 0,
+            total_edges: cp.total_edges,
+            bugs,
+            corpus_size: 0,
+            coverage_stats: chaoscontrol_explore::coverage::CoverageStats {
+                total_edges: cp.total_edges,
+                total_runs: cp.total_branches_run,
+                edges_per_run_avg: if cp.total_branches_run > 0 {
+                    cp.total_edges as f64 / cp.total_branches_run as f64
+                } else {
+                    0.0
+                },
+            },
+            network_stats: Default::default(),
+            assertion_stats,
+            assertion_details,
+            guidance: Vec::new(),
+            assertion_catalog_status,
+            collision_safe_assertion_evidence: collision_safe,
+            assertion_identity_conflicts: Vec::new(),
+            campaign_liveness_gaps: Vec::new(),
+            distinct_failing_assertions: 0,
+            round_history: cp.round_history.unwrap_or_default(),
+            wall_clock_seconds: summary.wall_clock_seconds,
+            branches_per_second: if summary.wall_clock_seconds > 0.0 {
+                cp.total_branches_run as f64 / summary.wall_clock_seconds
+            } else {
+                0.0
+            },
+            edges_per_second: if summary.wall_clock_seconds > 0.0 {
+                cp.total_edges as f64 / summary.wall_clock_seconds
+            } else {
+                0.0
+            },
+            scenario_config: cp.scenario.clone(),
+            scenario_summary: cp.scenario_summary.clone(),
+            frontier_policy: cp.config.frontier_policy,
+            release_eligible: cp.release_eligible,
+            stop: summary.stop,
+        };
+        reports.push((*seed, report, summary.wall_clock_seconds));
+    }
+    Ok(reports)
+}
+
+fn aggregate_completed_campaign_resume(
+    corpus: &str,
+    progress: &chaoscontrol_explore::campaign::CampaignProgress,
+    rounds_override: Option<u64>,
+    json: bool,
+) -> Result<(FinalizedCampaignOutputs, usize), String> {
+    let validated_all_seeds = ValidatedSeedSet::try_new(progress.seeds.clone())
+        .map_err(|error| format!("invalid campaign seeds in progress: {error}"))?;
+    let base_config = explorer_config_from_campaign_progress(
+        &progress.config,
+        rounds_override,
+        progress.config.frontier_policy,
+        json,
+    )?;
+    let (kernel_blake3, initrd_blake3, disk_image_blake3) =
+        resolve_resume_artifact_digests(corpus, &progress.config, true)?;
+    let reports = load_completed_seed_reports(corpus, &progress.completed)?;
+    let mut campaign_report = chaoscontrol_explore::campaign::aggregate_reports(reports, 0.0);
+    campaign_report.failed_seeds = progress
+        .failed
+        .iter()
+        .map(|(&seed, error)| (seed, error.clone()))
+        .collect();
+    let failed_seed_count = campaign_report.failed_seeds.len();
+    let finalized = finalize_campaign_report(
+        &campaign_report,
+        &base_config,
+        &validated_all_seeds,
+        progress.config.min_assertion_exercise,
+        kernel_blake3,
+        initrd_blake3,
+        disk_image_blake3,
+    )?;
+    persist_campaign_outputs(corpus, &finalized.prepared)
+        .and_then(|()| persist_campaign_summary(corpus, &finalized.summary_json))?;
+    Ok((finalized, failed_seed_count))
+}
+
 fn cmd_campaign_resume(
     corpus: String,
     rounds_override: Option<u64>,
     frontier_policy_override: Option<FrontierPolicy>,
     smp_progress: SmpProgressArgs,
+    json: bool,
 ) {
     if !Path::new(&corpus).is_dir() {
         eprintln!("Error: campaign directory not found: {}", corpus);
@@ -4158,123 +4466,20 @@ fn cmd_campaign_resume(
         if frontier_policy_override.is_some() {
             eprintln!("Note: --frontier-policy ignored; no seed remains to run.");
         }
-        // Aggregate existing results and write final report.
-        let mut reports: Vec<(u64, chaoscontrol_explore::explorer::ExplorationReport, f64)> =
-            Vec::new();
-        for (seed, summary) in &progress.completed {
-            // Load per-seed checkpoint to reconstruct a minimal report.
-            let seed_dir = format!("{}/seed_{}", corpus, seed);
-            let cp_path = format!("{}/checkpoint.json", seed_dir);
-            let cp = match load_checkpoint(&cp_path) {
-                Ok(checkpoint) => checkpoint,
+        let (finalized, failed_seed_count) =
+            match aggregate_completed_campaign_resume(&corpus, &progress, rounds_override, json) {
+                Ok(result) => result,
                 Err(error) => {
-                    eprintln!("Campaign aggregation failed to load {cp_path}: {error}");
+                    eprintln!("Campaign aggregation failed: {error}");
                     std::process::exit(EXIT_ERROR);
                 }
             };
-            let bugs = match chaoscontrol_explore::checkpoint::replay_bug_set(
-                &cp.bugs,
-                cp.assertion_report.as_ref(),
-            ) {
-                Ok(bugs) => bugs,
-                Err(error) => {
-                    eprintln!("Campaign aggregation rejected {cp_path}: {error}");
-                    std::process::exit(EXIT_ERROR);
-                }
-            };
-            let projection = match cp.assertion_report.as_ref() {
-                Some(assertion_report) => {
-                    match chaoscontrol_explore::assertion_report::strict_projection(
-                        assertion_report,
-                    ) {
-                        Ok(projection) => Some(projection),
-                        Err(error) => {
-                            eprintln!(
-                                "Campaign aggregation rejected assertion report in {cp_path}: {error:?}"
-                            );
-                            std::process::exit(EXIT_ERROR);
-                        }
-                    }
-                }
-                None => None,
-            };
-            let (assertion_stats, assertion_details, assertion_catalog_status, collision_safe) =
-                projection.map_or_else(
-                    || {
-                        (
-                            Default::default(),
-                            Vec::new(),
-                            chaoscontrol_protocol::admission::CatalogValidationStatus::Pending,
-                            false,
-                        )
-                    },
-                    |projection| {
-                        (
-                            projection.stats,
-                            projection.details,
-                            projection.catalog_status,
-                            projection.collision_safe_evidence,
-                        )
-                    },
-                );
-            let report = chaoscontrol_explore::explorer::ExplorationReport {
-                rounds: cp.rounds_completed,
-                total_branches: cp.total_branches_run,
-                failed_branches: 0,
-                total_edges: cp.total_edges,
-                bugs,
-                corpus_size: 0,
-                coverage_stats: chaoscontrol_explore::coverage::CoverageStats {
-                    total_edges: cp.total_edges,
-                    total_runs: cp.total_branches_run,
-                    edges_per_run_avg: if cp.total_branches_run > 0 {
-                        cp.total_edges as f64 / cp.total_branches_run as f64
-                    } else {
-                        0.0
-                    },
-                },
-                network_stats: Default::default(),
-                assertion_stats,
-                assertion_details,
-                guidance: Vec::new(),
-                assertion_catalog_status,
-                collision_safe_assertion_evidence: collision_safe,
-                assertion_identity_conflicts: Vec::new(),
-                campaign_liveness_gaps: Vec::new(),
-                distinct_failing_assertions: 0,
-                round_history: cp.round_history.unwrap_or_default(),
-                wall_clock_seconds: summary.wall_clock_seconds,
-                branches_per_second: if summary.wall_clock_seconds > 0.0 {
-                    cp.total_branches_run as f64 / summary.wall_clock_seconds
-                } else {
-                    0.0
-                },
-                edges_per_second: if summary.wall_clock_seconds > 0.0 {
-                    cp.total_edges as f64 / summary.wall_clock_seconds
-                } else {
-                    0.0
-                },
-                scenario_config: cp.scenario.clone(),
-                scenario_summary: cp.scenario_summary.clone(),
-                frontier_policy: cp.config.frontier_policy,
-                release_eligible: cp.release_eligible,
-                stop: summary.stop,
-            };
-            reports.push((*seed, report, summary.wall_clock_seconds));
-        }
-        let campaign_report = chaoscontrol_explore::campaign::aggregate_reports(reports, 0.0);
-        let prepared = match prepare_campaign_outputs(&campaign_report) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                eprintln!("Campaign aggregation evidence is invalid: {error}");
-                std::process::exit(EXIT_ERROR);
-            }
-        };
-        println!("{}", prepared.formatted);
-        if let Err(error) = persist_campaign_outputs(&corpus, &prepared) {
-            eprintln!("Campaign aggregation write failed: {error}");
-            std::process::exit(EXIT_ERROR);
-        }
+        emit_and_exit_campaign_outcome(
+            &finalized,
+            progress.config.min_assertion_exercise,
+            failed_seed_count,
+            json,
+        );
         return;
     }
 
@@ -4294,44 +4499,48 @@ fn cmd_campaign_resume(
         frontier_policy,
     );
 
-    // Reconstruct ExplorerConfig from checkpoint.
-    let cfg = &progress.config;
-    let exploration_mode = match GateMode::parse(&cfg.exploration_mode) {
-        Ok(mode) => mode.into_exploration_mode(),
+    // Authorize retained SMP configuration before constructing ExplorerConfig.
+    if let Err(error) = smp_progress.authorize_retained(&progress.config.vm_config) {
+        eprintln!("Error: {error}");
+        std::process::exit(EXIT_ERROR);
+    }
+
+    let base_config = match explorer_config_from_campaign_progress(
+        &progress.config,
+        rounds_override,
+        frontier_policy,
+        json,
+    ) {
+        Ok(cfg) => cfg,
         Err(error) => {
-            eprintln!("Error: invalid exploration mode in campaign progress: {error}");
+            eprintln!("Error: {error}");
             std::process::exit(EXIT_ERROR);
         }
     };
 
-    let vm_config = cfg.vm_config.clone();
-    if let Err(error) = smp_progress.authorize_retained(&vm_config) {
-        eprintln!("Error: {error}");
-        std::process::exit(EXIT_ERROR);
-    }
-    let scheduling_strategy = cfg.scheduling_strategy;
+    let (kernel_blake3, initrd_blake3, disk_image_blake3) =
+        match resolve_resume_artifact_digests(&corpus, &progress.config, false) {
+            Ok(digests) => digests,
+            Err(error) => {
+                eprintln!("Error: {error}");
+                std::process::exit(EXIT_ERROR);
+            }
+        };
 
-    let base_config = ExplorerConfig {
-        num_vms: cfg.num_vms,
-        vm_config,
-        kernel_path: cfg.kernel_path.clone(),
-        initrd_path: cfg.initrd_path.clone(),
-        seed: cfg.seed,
-        branch_factor: cfg.branch_factor,
-        ticks_per_branch: cfg.ticks_per_branch,
-        max_rounds: rounds_override.unwrap_or(cfg.max_rounds),
-        quantum: cfg.quantum,
-        scheduling_strategy,
-        mutation: cfg.mutation.clone(),
-        exploration_mode,
-        disk_image_path: cfg.disk_image_path.clone(),
-        bootstrap_budget: cfg.bootstrap_budget,
-        stale_round_limit: cfg.stale_round_limit,
-        num_workers: 1,
-        output_dir: None,
-        frontier_policy,
-        random_faults: cfg.random_faults,
-        ..ExplorerConfig::default()
+    let validated_all_seeds = match ValidatedSeedSet::try_new(progress.seeds.clone()) {
+        Ok(seed_set) => seed_set,
+        Err(error) => {
+            eprintln!("Error: invalid campaign seeds in progress: {error}");
+            std::process::exit(EXIT_ERROR);
+        }
+    };
+
+    let prior_reports = match load_completed_seed_reports(&corpus, &progress.completed) {
+        Ok(reports) => reports,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            std::process::exit(EXIT_ERROR);
+        }
     };
 
     let remaining_seeds = match ValidatedSeedSet::try_new(remaining) {
@@ -4341,31 +4550,46 @@ fn cmd_campaign_resume(
             std::process::exit(EXIT_ERROR);
         }
     };
+    let base_config_for_summary = base_config.clone();
     let campaign_config =
         CampaignConfig::from_validated_seeds(remaining_seeds, base_config, corpus.clone());
 
-    let runner = CampaignRunner::new(campaign_config);
-    match runner.run() {
+    let min_assertion_exercise = progress.config.min_assertion_exercise;
+    let runner = CampaignRunner::new(campaign_config)
+        .with_min_assertion_exercise(min_assertion_exercise);
+    match runner.run_resumed(&progress, prior_reports) {
         Ok(report) => {
-            let prepared = match prepare_campaign_outputs(&report) {
-                Ok(prepared) => prepared,
+            let finalized = match finalize_campaign_report(
+                &report,
+                &base_config_for_summary,
+                &validated_all_seeds,
+                min_assertion_exercise,
+                kernel_blake3,
+                initrd_blake3,
+                disk_image_blake3,
+            ) {
+                Ok(finalized) => finalized,
                 Err(error) => {
                     eprintln!("Resumed campaign evidence is invalid: {error}");
                     std::process::exit(EXIT_ERROR);
                 }
             };
-            println!("{}", prepared.formatted);
-            if let Err(error) = persist_campaign_outputs(&corpus, &prepared) {
+            if let Err(error) = persist_campaign_outputs(&corpus, &finalized.prepared)
+                .and_then(|()| persist_campaign_summary(&corpus, &finalized.summary_json))
+            {
                 eprintln!("Resumed campaign evidence write failed: {error}");
                 std::process::exit(EXIT_ERROR);
             }
-            if prepared.bugs.is_empty() {
-                std::process::exit(EXIT_ERROR);
-            }
+            emit_and_exit_campaign_outcome(
+                &finalized,
+                min_assertion_exercise,
+                report.failed_seeds.len(),
+                json,
+            );
         }
         Err(e) => {
             eprintln!("Campaign resume failed: {}", e);
-            std::process::exit(2);
+            std::process::exit(EXIT_ERROR);
         }
     }
 }
@@ -5455,13 +5679,6 @@ fn auto_minimize_bugs(
     output_dir: &str,
 ) -> Result<(), String> {
     use chaoscontrol_explore::minimizer::{MinimizeConfig, Minimizer};
-    use std::time::Instant;
-
-    eprintln!(
-        "\nAuto-minimizing {} bug{}...",
-        bugs.len(),
-        if bugs.len() == 1 { "" } else { "s" }
-    );
 
     let min_config = MinimizeConfig {
         num_vms: config.num_vms,
@@ -5476,6 +5693,33 @@ fn auto_minimize_bugs(
         bootstrap_budget: config.bootstrap_budget,
         coverage_gpa: config.coverage_gpa,
     };
+
+    auto_minimize_bugs_with(bugs, output_dir, |bug| {
+        let mut minimizer = Minimizer::new(min_config.clone(), bug.clone());
+        minimizer
+            .minimize()
+            .map_err(|error| format!("bug {} minimization failed: {error}", bug.bug_id))
+    })
+}
+
+fn auto_minimize_bugs_with<F>(
+    bugs: &[chaoscontrol_explore::corpus::BugReport],
+    output_dir: &str,
+    mut minimize_one: F,
+) -> Result<(), String>
+where
+    F: FnMut(
+        &chaoscontrol_explore::corpus::BugReport,
+    ) -> Result<chaoscontrol_explore::minimizer::MinimizeResult, String>,
+{
+    use std::time::Instant;
+
+    eprintln!(
+        "\nAuto-minimizing {} bug{}...",
+        bugs.len(),
+        if bugs.len() == 1 { "" } else { "s" }
+    );
+
     let mut prepared = Vec::with_capacity(bugs.len());
     for bug in bugs {
         if chaoscontrol_explore::signal::shutdown_requested() {
@@ -5483,22 +5727,24 @@ fn auto_minimize_bugs(
         }
         let original_faults = bug.schedule.total();
         if original_faults == 0 {
-            return Err(format!("bug {} has an empty fault schedule", bug.bug_id));
+            eprintln!(
+                "  Skipping bug {}: deterministic 0-fault bug (non-fault-minimizable; skipping empty minimized schedule)",
+                bug.bug_id
+            );
+            continue;
         }
         eprintln!(
             "Minimizing bug {} ({} faults)...",
             bug.bug_id, original_faults
         );
         let start = Instant::now();
-        let mut minimizer = Minimizer::new(min_config.clone(), bug.clone());
-        let result = minimizer
-            .minimize()
-            .map_err(|error| format!("bug {} minimization failed: {error}", bug.bug_id))?;
+        let result = minimize_one(bug)?;
         if result.schedule.total() == 0 {
-            return Err(format!(
-                "bug {} minimized to a non-replayable empty schedule",
-                bug.bug_id
-            ));
+            eprintln!(
+                "  Skipping bug {}: deterministic 0-fault bug after minimization ({} \u{2192} 0 faults; non-fault-minimizable, skipping empty minimized schedule)",
+                bug.bug_id, result.original_faults
+            );
+            continue;
         }
         eprintln!(
             "  Bug {}: {} \u{2192} {} faults ({:.1}s)",
@@ -5994,8 +6240,8 @@ mod tests {
         ]
     }
 
-    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
-        Cli::try_parse_from(std::iter::once(BIN).chain(args.iter().copied()))
+    fn parse(args: &[&str]) -> Result<Box<Cli>, clap::Error> {
+        Cli::try_parse_from(std::iter::once(BIN).chain(args.iter().copied())).map(Box::new)
     }
 
     // r[verify chaoscontrol.replay_debugger.producer]
@@ -7028,5 +7274,589 @@ mod tests {
             .err()
             .expect("campaign --memory-mb 0 must fail");
         assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    fn test_admitted_assertion(
+        alias: u64,
+        observation: bool,
+    ) -> (
+        chaoscontrol_protocol::admission::AssertionEvidenceIdentity,
+        chaoscontrol_fault::oracle::OracleReport,
+    ) {
+        use chaoscontrol_protocol::admission::{
+            token_for_descriptors, AssertionEvidenceIdentity, BoundAssertionEvent, CatalogBuilder,
+        };
+        use chaoscontrol_protocol::identity::{
+            AssertionDescriptor, AssertionKind, AssertionLogicalKey, ASSERTION_IDENTITY_VERSION,
+        };
+
+        let descriptor = AssertionDescriptor {
+            identity_version: ASSERTION_IDENTITY_VERSION,
+            namespace: "org.example.explore".to_string(),
+            logical_key: AssertionLogicalKey::Stable {
+                key: format!("assertion-{alias}"),
+            },
+            kind: AssertionKind::Always,
+            message: format!("assertion {alias}"),
+            source_file: "src/test.rs".to_string(),
+            source_line: 1,
+            source_column: 1,
+            guest: "guest".to_string(),
+            category: "invariant".to_string(),
+            compatibility_id: Some(u32::try_from(alias).expect("alias fits u32")),
+        };
+        let token =
+            token_for_descriptors(std::slice::from_ref(&descriptor)).expect("catalog token");
+        let mut builder = CatalogBuilder::begin(1).expect("catalog begins");
+        builder.insert(descriptor).expect("descriptor inserts");
+        let catalog = builder.complete(token).expect("catalog completes");
+        let admitted = catalog
+            .assertions
+            .values()
+            .next()
+            .expect("admitted assertion");
+        let identity =
+            AssertionEvidenceIdentity::from_admitted(admitted, token).expect("evidence identity");
+        let mut oracle = chaoscontrol_fault::oracle::PropertyOracle::new();
+        oracle.activate_catalog(catalog).expect("catalog activates");
+        oracle.begin_run();
+        oracle
+            .record_bound_event(
+                &BoundAssertionEvent {
+                    catalog_token: identity.catalog_token,
+                    fingerprint: identity.fingerprint,
+                    kind: identity.descriptor.kind,
+                },
+                observation,
+                None,
+            )
+            .expect("observation records");
+        oracle.end_run();
+        (identity, oracle.report())
+    }
+
+    fn test_bug_report(
+        bug_id: u64,
+        identity: chaoscontrol_protocol::admission::AssertionEvidenceIdentity,
+        schedule: FaultSchedule,
+    ) -> BugReport {
+        BugReport {
+            bug_id,
+            assertion_id: u64::from(identity.descriptor.compatibility_id.unwrap_or(1)),
+            assertion_identity: identity,
+            process_instances: Default::default(),
+            fallback_scope: None,
+            marker_context: None,
+            assertion_location: format!("assertion {bug_id}"),
+            schedule,
+            snapshot: None,
+            tick: 100,
+            replay_parent_depth: 0,
+            replay_parent_snapshot_ref: None,
+            dedup_key: bug_id + 1,
+            schedule_variant: None,
+            scenario_config: None,
+            scenario_summary: None,
+            random_faults: false,
+        }
+    }
+
+    #[test]
+    fn campaign_resume_cli_parses_json_flag_and_documents_canonical_exit_statuses() {
+        match parse(&["campaign-resume", "--corpus", "/tmp/campaign"])
+            .expect("campaign-resume defaults parse")
+            .command
+        {
+            Commands::CampaignResume { corpus, json, .. } => {
+                assert_eq!(corpus, "/tmp/campaign");
+                assert!(!json);
+            }
+            _ => panic!("expected campaign-resume"),
+        }
+
+        match parse(&["campaign-resume", "--corpus", "/tmp/campaign", "--json"])
+            .expect("campaign-resume --json parses")
+            .command
+        {
+            Commands::CampaignResume { corpus, json, .. } => {
+                assert_eq!(corpus, "/tmp/campaign");
+                assert!(json);
+            }
+            _ => panic!("expected campaign-resume"),
+        }
+
+        let mut command = <Cli as clap::CommandFactory>::command();
+        let sub = command
+            .find_subcommand_mut("campaign-resume")
+            .expect("campaign-resume subcommand");
+        let help = sub.render_long_help().to_string();
+        assert!(help.contains("--json"), "help must list --json:\n{help}");
+        assert!(
+            help.contains("0 clean, 1 bugs found, 2 operational failure"),
+            "help must document canonical exit statuses:\n{help}"
+        );
+        assert!(
+            help.contains("3 assertion-exercise floor failure"),
+            "help must document floor failure exit status:\n{help}"
+        );
+    }
+
+    #[test]
+    fn campaign_resume_preserves_scenario_mode_random_faults_and_json_serial_mirror() {
+        use chaoscontrol_explore::campaign::SerializableCampaignConfig;
+        use chaoscontrol_explore::explorer::ExplorationMode;
+        use chaoscontrol_fault::scenario::ScenarioConfig;
+
+        let scenario = ScenarioConfig::new(ScenarioFamily::VolatileWriteRing, 2, 250, 4);
+        let base = ExplorerConfig {
+            kernel_path: "vmlinux".into(),
+            initrd_path: Some("initrd.cpio".into()),
+            disk_image_path: Some("disk.ext4".into()),
+            num_vms: 2,
+            exploration_mode: ExplorationMode::InputTree,
+            scenario: Some(scenario.clone()),
+            frontier_policy: FrontierPolicy::Campaign,
+            random_faults: false,
+            ..ExplorerConfig::default()
+        };
+        let mut persisted = SerializableCampaignConfig::from_explorer_config(&base);
+        persisted.min_assertion_exercise = 3;
+
+        let restored_human = explorer_config_from_campaign_progress(
+            &persisted,
+            None,
+            FrontierPolicy::Campaign,
+            false,
+        )
+        .expect("human config restores");
+        assert_eq!(
+            restored_human.scenario.as_ref().map(|s| s.family),
+            Some(ScenarioFamily::VolatileWriteRing)
+        );
+        assert_eq!(
+            restored_human.scenario.as_ref().map(|s| s.phase_ticks),
+            Some(250)
+        );
+        assert_eq!(restored_human.scenario.as_ref().map(|s| s.turns), Some(4));
+        assert_eq!(restored_human.exploration_mode, ExplorationMode::InputTree);
+        assert!(!restored_human.random_faults);
+        assert_eq!(
+            restored_human.vm_config.serial_mirror,
+            chaoscontrol_vmm::vm::SerialMirrorTarget::Stdout
+        );
+
+        let restored_json = explorer_config_from_campaign_progress(
+            &persisted,
+            Some(12),
+            FrontierPolicy::Campaign,
+            true,
+        )
+        .expect("json config restores");
+        assert_eq!(restored_json.max_rounds, 12);
+        assert_eq!(
+            restored_json.scenario.as_ref().map(|s| s.family),
+            Some(ScenarioFamily::VolatileWriteRing)
+        );
+        assert_eq!(
+            restored_json.vm_config.serial_mirror,
+            chaoscontrol_vmm::vm::SerialMirrorTarget::Stderr
+        );
+
+        assert!(
+            explorer_config_from_campaign_progress(
+                &persisted,
+                Some(0),
+                FrontierPolicy::Campaign,
+                false
+            )
+            .is_err(),
+            "rounds override of 0 must be rejected"
+        );
+    }
+
+    #[test]
+    fn campaign_resume_exit_code_contract_for_clean_bugs_failed_seeds_and_floor() {
+        use chaoscontrol_explore::campaign::{aggregate_reports, CampaignReport};
+        use chaoscontrol_explore::explorer::ExplorationReport;
+        use chaoscontrol_explore::outcomes::ExplorerOutcome;
+        use chaoscontrol_explore::run_summary::RunOutcome;
+
+        let (identity, oracle_clean) = test_admitted_assertion(1, true);
+        let projection_clean =
+            chaoscontrol_explore::assertion_report::strict_projection(&oracle_clean)
+                .expect("strict projection");
+        let clean_seed = ExplorationReport {
+            rounds: 2,
+            total_branches: 4,
+            failed_branches: 0,
+            total_edges: 16,
+            bugs: Vec::new(),
+            corpus_size: 1,
+            coverage_stats: chaoscontrol_explore::coverage::CoverageStats {
+                total_edges: 16,
+                total_runs: 4,
+                edges_per_run_avg: 4.0,
+            },
+            network_stats: Default::default(),
+            assertion_stats: projection_clean.stats,
+            assertion_details: projection_clean.details,
+            guidance: Vec::new(),
+            assertion_catalog_status: projection_clean.catalog_status,
+            collision_safe_assertion_evidence: projection_clean.collision_safe_evidence,
+            assertion_identity_conflicts: Vec::new(),
+            campaign_liveness_gaps: Vec::new(),
+            distinct_failing_assertions: 0,
+            round_history: Vec::new(),
+            wall_clock_seconds: 1.0,
+            branches_per_second: 4.0,
+            edges_per_second: 16.0,
+            scenario_config: None,
+            scenario_summary: None,
+            frontier_policy: FrontierPolicy::Campaign,
+            release_eligible: true,
+            stop: None,
+        };
+
+        let clean_report: CampaignReport = aggregate_reports(vec![(42, clean_seed, 1.0)], 1.0);
+        let seeds = ValidatedSeedSet::try_new(vec![42]).expect("valid seed");
+        let base_cfg = ExplorerConfig::default();
+        let digest = Blake3Digest::parse(&format!("b3:{}", "a".repeat(64))).expect("digest");
+
+        // 0 = clean
+        let finalized_clean = finalize_campaign_report(
+            &clean_report,
+            &base_cfg,
+            &seeds,
+            0,
+            digest.clone(),
+            None,
+            None,
+        )
+        .expect("clean campaign finalizes");
+        assert_eq!(finalized_clean.outcome, ExplorerOutcome::Clean);
+        assert_eq!(finalized_clean.outcome.exit_status(), 0);
+        assert_eq!(finalized_clean.summary.outcome, RunOutcome::Clean);
+        assert_eq!(finalized_clean.summary.exit_code, 0);
+
+        // 3 = assertion-exercise floor failure (1 assertion exercised < floor of 2)
+        let finalized_floor = finalize_campaign_report(
+            &clean_report,
+            &base_cfg,
+            &seeds,
+            2,
+            digest.clone(),
+            None,
+            None,
+        )
+        .expect("floor-failed campaign finalizes");
+        assert_eq!(finalized_floor.outcome, ExplorerOutcome::AssertionFloor);
+        assert_eq!(finalized_floor.outcome.exit_status(), 3);
+        assert_eq!(
+            finalized_floor.summary.outcome,
+            RunOutcome::AssertionFloorFailed
+        );
+        assert_eq!(finalized_floor.summary.exit_code, 3);
+
+        // 2 = failed seeds (operational failure takes precedence over clean/bugs)
+        let mut failed_seed_report = clean_report.clone();
+        failed_seed_report
+            .failed_seeds
+            .push((43, "VM error: simulated panic".to_string()));
+        let finalized_failed = finalize_campaign_report(
+            &failed_seed_report,
+            &base_cfg,
+            &ValidatedSeedSet::try_new(vec![42, 43]).expect("valid seeds"),
+            0,
+            digest.clone(),
+            None,
+            None,
+        )
+        .expect("partially failed campaign finalizes");
+        assert_eq!(finalized_failed.outcome, ExplorerOutcome::Failure);
+        assert_eq!(finalized_failed.outcome.exit_status(), 2);
+
+        // 1 = bugs found
+        let (_, oracle_fail) = test_admitted_assertion(1, false);
+        let projection_fail =
+            chaoscontrol_explore::assertion_report::strict_projection(&oracle_fail)
+                .expect("strict projection");
+        let bug = test_bug_report(0, identity, FaultSchedule::new());
+        let buggy_seed = ExplorationReport {
+            rounds: 2,
+            total_branches: 4,
+            failed_branches: 0,
+            total_edges: 16,
+            bugs: vec![bug],
+            corpus_size: 1,
+            coverage_stats: chaoscontrol_explore::coverage::CoverageStats {
+                total_edges: 16,
+                total_runs: 4,
+                edges_per_run_avg: 4.0,
+            },
+            network_stats: Default::default(),
+            assertion_stats: projection_fail.stats,
+            assertion_details: projection_fail.details,
+            guidance: Vec::new(),
+            assertion_catalog_status: projection_fail.catalog_status,
+            collision_safe_assertion_evidence: projection_fail.collision_safe_evidence,
+            assertion_identity_conflicts: Vec::new(),
+            campaign_liveness_gaps: Vec::new(),
+            distinct_failing_assertions: 1,
+            round_history: Vec::new(),
+            wall_clock_seconds: 1.0,
+            branches_per_second: 4.0,
+            edges_per_second: 16.0,
+            scenario_config: None,
+            scenario_summary: None,
+            frontier_policy: FrontierPolicy::Campaign,
+            release_eligible: true,
+            stop: None,
+        };
+        let buggy_report = aggregate_reports(vec![(42, buggy_seed, 1.0)], 1.0);
+        let finalized_bugs = finalize_campaign_report(
+            &buggy_report,
+            &base_cfg,
+            &seeds,
+            0,
+            digest.clone(),
+            None,
+            None,
+        )
+        .expect("buggy campaign finalizes");
+        assert_eq!(finalized_bugs.outcome, ExplorerOutcome::BugsFound);
+        assert_eq!(finalized_bugs.outcome.exit_status(), 1);
+        assert_eq!(finalized_bugs.summary.outcome, RunOutcome::BugsFound);
+        assert_eq!(finalized_bugs.summary.exit_code, 1);
+        assert_eq!(finalized_bugs.summary.bugs_found, 1);
+
+        // 2 = failed seeds still takes precedence even when another seed found bugs
+        let mut buggy_with_failed = buggy_report;
+        buggy_with_failed
+            .failed_seeds
+            .push((43, "panic: host error".to_string()));
+        assert_eq!(
+            campaign_exit_outcome(&buggy_with_failed, 0),
+            ExplorerOutcome::Failure
+        );
+        assert_eq!(campaign_exit_outcome(&buggy_with_failed, 0).exit_status(), 2);
+    }
+
+    #[test]
+    fn campaign_resume_completed_aggregation_honors_clean_and_bugs_found_outcomes_and_json() {
+        use chaoscontrol_explore::campaign::{
+            save_campaign_progress, CampaignProgress, SeedSummary, SerializableCampaignConfig,
+        };
+        use chaoscontrol_explore::checkpoint::{
+            save_checkpoint, CheckpointConfig, ExplorationCheckpoint, SerializableBug,
+        };
+        use chaoscontrol_explore::outcomes::ExplorerOutcome;
+        use chaoscontrol_explore::run_summary::{CampaignSummaryV1, RunOutcome};
+        use chaoscontrol_fault::scenario::ScenarioConfig;
+
+        for with_bug in [false, true] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let corpus_dir = temp.path().join("corpus");
+            let seed_dir = corpus_dir.join("seed_42");
+            fs::create_dir_all(&seed_dir).expect("create seed dir");
+            let kernel_path = temp.path().join("vmlinux");
+            fs::write(&kernel_path, b"fake-kernel-image").expect("write kernel");
+
+            let scenario = ScenarioConfig::new(ScenarioFamily::NetworkRing, 2, 500, 3);
+            let (identity, oracle_report) = test_admitted_assertion(7, !with_bug);
+            let bugs = if with_bug {
+                vec![SerializableBug::from(&test_bug_report(
+                    0,
+                    identity,
+                    FaultSchedule::new(),
+                ))]
+            } else {
+                Vec::new()
+            };
+
+            let base_explorer = ExplorerConfig {
+                kernel_path: kernel_path.to_string_lossy().into_owned(),
+                num_vms: 2,
+                seed: 42,
+                scenario: Some(scenario.clone()),
+                frontier_policy: FrontierPolicy::Campaign,
+                random_faults: false,
+                ..ExplorerConfig::default()
+            };
+            let checkpoint = ExplorationCheckpoint {
+                config: CheckpointConfig {
+                    num_vms: base_explorer.num_vms,
+                    vm_config: base_explorer.vm_config.clone(),
+                    scheduling_strategy: base_explorer.scheduling_strategy,
+                    mutation: base_explorer.mutation.clone(),
+                    num_vcpus: base_explorer.vm_config.num_vcpus,
+                    kernel_path: base_explorer.kernel_path.clone(),
+                    initrd_path: None,
+                    extra_cmdline: None,
+                    seed: 42,
+                    branch_factor: base_explorer.branch_factor,
+                    ticks_per_branch: base_explorer.ticks_per_branch,
+                    max_rounds: base_explorer.max_rounds,
+                    max_frontier: base_explorer.max_frontier,
+                    quantum: base_explorer.quantum,
+                    coverage_gpa: base_explorer.coverage_gpa,
+                    disk_image_path: None,
+                    bootstrap_budget: base_explorer.bootstrap_budget,
+                    schedule_diversity: false,
+                    schedule_mutation_ratio: 0.0,
+                    rare_edge_threshold: None,
+                    rare_edge_weight: None,
+                    havoc_after_stale: None,
+                    havoc_mutations: None,
+                    scenario: Some(scenario.clone()),
+                    frontier_policy: FrontierPolicy::Campaign,
+                    random_faults: false,
+                },
+                global_coverage: Vec::new(),
+                bugs,
+                assertion_report: Some(oracle_report),
+                rounds_completed: 3,
+                total_branches_run: 12,
+                total_edges: 48,
+                seed: 42,
+                round_history: None,
+                seen_dedup_keys: None,
+                scenario: Some(scenario.clone()),
+                scenario_summary: None,
+                campaign_journal: None,
+                release_eligible: true,
+                assertion_checkpoint_selector: None,
+            };
+            save_checkpoint(seed_dir.join("checkpoint.json"), &checkpoint)
+                .expect("save seed checkpoint");
+
+            let corpus_str = corpus_dir.to_string_lossy().into_owned();
+            let progress = CampaignProgress {
+                seeds: vec![42],
+                config: SerializableCampaignConfig::from_explorer_config(&base_explorer),
+                output_dir: corpus_str.clone(),
+                completed: std::collections::BTreeMap::from([(
+                    42,
+                    SeedSummary {
+                        seed: 42,
+                        rounds: 3,
+                        total_branches: 12,
+                        total_edges: 48,
+                        bugs_found: usize::from(with_bug),
+                        wall_clock_seconds: 2.0,
+                        scenario_summary: None,
+                        frontier_policy: FrontierPolicy::Campaign,
+                        release_eligible: true,
+                        stop: None,
+                    },
+                )]),
+                failed: std::collections::BTreeMap::new(),
+            };
+            save_campaign_progress(&progress, &corpus_str).expect("save progress");
+
+            let (finalized, failed_count) =
+                aggregate_completed_campaign_resume(&corpus_str, &progress, None, true)
+                    .expect("completed campaign-resume aggregation succeeds");
+            assert_eq!(failed_count, 0);
+
+            let parsed_summary: CampaignSummaryV1 =
+                serde_json::from_str(&finalized.summary_json).expect("valid CampaignSummaryV1");
+            assert_eq!(parsed_summary.scenario, Some(ScenarioFamily::NetworkRing));
+            assert!(!parsed_summary.random_faults);
+            assert_eq!(parsed_summary.seeds, vec![42]);
+            assert_eq!(parsed_summary.seeds_completed, 1);
+
+            let persisted_summary_text =
+                fs::read_to_string(corpus_dir.join("campaign_summary.json"))
+                    .expect("campaign_summary.json written");
+            let persisted_summary: CampaignSummaryV1 =
+                serde_json::from_str(&persisted_summary_text).expect("valid persisted summary");
+            assert_eq!(persisted_summary, parsed_summary);
+
+            if with_bug {
+                assert_eq!(finalized.outcome, ExplorerOutcome::BugsFound);
+                assert_eq!(finalized.outcome.exit_status(), 1);
+                assert_eq!(parsed_summary.outcome, RunOutcome::BugsFound);
+                assert_eq!(parsed_summary.exit_code, 1);
+                assert_eq!(parsed_summary.bugs_found, 1);
+            } else {
+                assert_eq!(finalized.outcome, ExplorerOutcome::Clean);
+                assert_eq!(finalized.outcome.exit_status(), 0);
+                assert_eq!(parsed_summary.outcome, RunOutcome::Clean);
+                assert_eq!(parsed_summary.exit_code, 0);
+                assert_eq!(parsed_summary.bugs_found, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn auto_minimize_bugs_skips_zero_fault_and_minimized_to_zero_bugs_without_error() {
+        use chaoscontrol_explore::minimizer::MinimizeResult;
+        use chaoscontrol_fault::faults::Fault;
+        use chaoscontrol_fault::schedule::FaultScheduleBuilder;
+
+        let (identity, _) = test_admitted_assertion(11, false);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let out_dir = temp.path().to_string_lossy().into_owned();
+
+        // Case 1: original_faults == 0 (deterministic / input-tree bug).
+        let zero_fault_bug = test_bug_report(0, identity.clone(), FaultSchedule::new());
+        auto_minimize_bugs(
+            std::slice::from_ref(&zero_fault_bug),
+            &ExplorerConfig::default(),
+            &out_dir,
+        )
+        .expect("0-fault bug must skip cleanly instead of returning Err");
+        assert!(
+            !temp.path().join("bug_0_min.json").exists(),
+            "must not write an empty minimized schedule for a 0-fault bug"
+        );
+
+        // Case 2: mixed batch — 0-fault bug + bug minimizing to 0 faults + bug minimizing to 1 fault.
+        let one_fault_schedule = FaultScheduleBuilder::new()
+            .at_ns(1_000, Fault::ProcessKill { target: 0 })
+            .build();
+        let two_fault_schedule = FaultScheduleBuilder::new()
+            .at_ns(1_000, Fault::ProcessKill { target: 0 })
+            .at_ns(2_000, Fault::ProcessRestart { target: 0 })
+            .build();
+        let minimizes_to_zero_bug =
+            test_bug_report(1, identity.clone(), one_fault_schedule.clone());
+        let minimizes_to_one_bug = test_bug_report(2, identity, two_fault_schedule);
+
+        let batch = vec![zero_fault_bug, minimizes_to_zero_bug, minimizes_to_one_bug];
+        let mut invoked_bug_ids = Vec::new();
+        auto_minimize_bugs_with(&batch, &out_dir, |bug| {
+            invoked_bug_ids.push(bug.bug_id);
+            if bug.bug_id == 1 {
+                Ok(MinimizeResult {
+                    schedule: FaultSchedule::new(),
+                    original_faults: 1,
+                    minimized_faults: 0,
+                    candidates_tested: 2,
+                    assertion_id: bug.assertion_id,
+                })
+            } else {
+                Ok(MinimizeResult {
+                    schedule: one_fault_schedule.clone(),
+                    original_faults: 2,
+                    minimized_faults: 1,
+                    candidates_tested: 3,
+                    assertion_id: bug.assertion_id,
+                })
+            }
+        })
+        .expect("mixed batch must skip 0-fault bugs and persist faultful minimized bug");
+
+        assert_eq!(invoked_bug_ids, vec![1, 2]);
+        assert!(!temp.path().join("bug_0_min.json").exists());
+        assert!(!temp.path().join("bug_1_min.json").exists());
+        assert!(temp.path().join("bug_2_min.json").exists());
+
+        // Case 3: real operational minimization errors still propagate as Err.
+        let err = auto_minimize_bugs_with(&batch[2..3], &out_dir, |bug| {
+            Err(format!("bug {} minimization failed: synthetic kvm error", bug.bug_id))
+        })
+        .expect_err("real minimization failures must still return Err");
+        assert!(err.contains("synthetic kvm error"), "unexpected error: {err}");
     }
 }

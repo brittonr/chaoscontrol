@@ -1,0 +1,26 @@
+#!/bin/sh
+# Portable ChaosControl prepare-commit-msg hook (Lattice V4 receipt attestation trailer).
+#
+# Activate once per clone or worktree:
+#   git config core.hooksPath .githooks
+#
+# Idempotently appends a `Lattice-Receipt: <tree_oid>:<workflow_rev12>` trailer
+# when a valid passing pre-commit receipt exists for the staged tree.
+# Fails open if `lattice` is not installed.
+
+set -eu
+
+if [ $# -lt 1 ] || [ -z "${1:-}" ] || [ ! -f "$1" ]; then
+  exit 0
+fi
+
+if [ -n "${HOME:-}" ] && [ -d "$HOME/.local/bin" ]; then
+  case ":$PATH:" in
+    *":$HOME/.local/bin:"*) ;;
+    *) PATH="$PATH:$HOME/.local/bin"; export PATH ;;
+  esac
+fi
+
+if command -v lattice >/dev/null 2>&1; then
+  lattice pre-commit commit-msg "$1"
+fi

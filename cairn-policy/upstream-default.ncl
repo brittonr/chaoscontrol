@@ -42,7 +42,7 @@ let WorkflowMaxDirectoryDepth = 8 in
 let WorkflowMaxDirectoryEntries = 128 in
 let GeneratedWorkflowMaxDescriptors = 6 in
 let GeneratedWorkflowMaxAdapters = 3 in
-let GeneratedWorkflowMaxCommandClasses = 16 in
+let GeneratedWorkflowMaxCommandClasses = 32 in
 let GeneratedWorkflowMaxTextBytes = 4096 in
 let GeneratedWorkflowMaxListItems = 32 in
 let GeneratedWorkflowMaxFilesPerAdapter = 16 in
@@ -54,6 +54,7 @@ let GeneratedWorkflowNonClaims = [
   "an adapter changes representation but does not add authority or lifecycle semantics",
   "generated guidance does not grant command, filesystem, network, model, gate, or release authority",
   "workflow success depends on checked project evidence and does not follow from generated text alone",
+  "a workflow descriptor requests readiness as an input route; it never promotes an unavailable observation to authority",
 ] in
 let GeneratedWorkflowConstraints = [
   "Use only explicit project roots and policy-known Cairn command classes.",
@@ -74,6 +75,18 @@ let GeneratedExploreConstraints = [
 ] in
 let GeneratedWorkflowProgress = "For work with multiple steps, state the next action and report checked evidence after each major step." in
 let GeneratedWorkflowOutput = "Return the result, checked evidence, blockers, and the next safe action. Keep paths and command names exact." in
+let AgentGuidanceProfiles = ["spec-driven", "assurance", "no-spec-delta", "outcome-machine"] in
+let GeneratedEntryMaxBytes = 3072 in
+let GeneratedEntryStageRouteMaxBytes = 512 in
+let GeneratedEntryBoundaries = [
+  "Generated guidance does not grant command, filesystem, network, model, gate, or release authority.",
+  "Report checked evidence or an exact blocker; generated text alone never proves implementation, gate passage, or release eligibility.",
+  "Use only explicit project roots and policy-known Cairn command classes.",
+] in
+let GeneratedEntryEvidence = [
+  "Current status and workflow receipts",
+  "The selected stage instructions and their declared evidence prerequisites",
+] in
 let MinimumWorksetMembers = 1 in
 let StoreIdentityNonClaims = [
   "store identity proves only the observed checked projection and native lifecycle identity",
@@ -319,7 +332,8 @@ let WorkflowRequiredNonClaims = [
         "assurance profile conformance does not prove risk-analysis truth, test sufficiency, code correctness, or release eligibility",
       ],
     },
-        {
+    # r[impl cairn.outcome_machine_profile.selection]
+    {
       schema_version = "cairn.workflow-schema.v1",
       id = "outcome-machine",
       profile_version = 1,
@@ -527,7 +541,7 @@ let WorkflowRequiredNonClaims = [
     schema = "cairn.agent-guidance-policy.v1",
     allowed_source_roots = ["project", "lifecycle"],
     allowed_authority_classes = ["project_fact", "advisory_guidance"],
-    known_profiles = ["spec-driven", "assurance", "no-spec-delta", "outcome-machine"],
+    known_profiles = AgentGuidanceProfiles,
     known_artifacts = ["proposal", "specs", "design", "tasks", "risk", "verification", "assurance-review", "acceptance", "no-spec-review", "outcome-machine"],
     known_operations = ["context", "workflow-instructions"],
     bounds = {
@@ -635,6 +649,9 @@ let WorkflowRequiredNonClaims = [
       { id = "change-create", permission = "mutation" },
       { id = "context", permission = "read" },
       { id = "gate", permission = "read" },
+      { id = "guidance", permission = "read" },
+      { id = "guidance-pointer", permission = "mutation" },
+      { id = "readiness", permission = "read" },
       { id = "receipt-inspect", permission = "read" },
       { id = "spec-read", permission = "read" },
       { id = "status", permission = "read" },
@@ -642,17 +659,57 @@ let WorkflowRequiredNonClaims = [
       { id = "traceability", permission = "read" },
       { id = "workflow-inspect", permission = "read" },
     ],
+    command_catalog = [
+      { id = "agent-workflow-pointer", command_class = "guidance-pointer", invocation = "cairn agent workflow pointer --root PATH" },
+      { id = "agent-workflow-show", command_class = "workflow-inspect", invocation = "cairn agent workflow show <id>" },
+      { id = "agents", command_class = "guidance", invocation = "cairn agents <topic>" },
+      { id = "archive", command_class = "archive-execute", invocation = "cairn archive <change> --root PATH" },
+      { id = "change-create", command_class = "change-create", invocation = "cairn change create <name> --profile <profile> --root PATH" },
+      { id = "change-list", command_class = "status", invocation = "cairn change list --root PATH" },
+      { id = "collab", command_class = "artifact-edit", invocation = "cairn collab <subcommand>" },
+      { id = "context", command_class = "context", invocation = "cairn context --root PATH [--profile ID] [--artifact ID] [--operation ID]" },
+      { id = "doctor", command_class = "status", invocation = "cairn doctor --root PATH" },
+      { id = "drain-plan-readiness", command_class = "readiness", invocation = "cairn drain-plan --view readiness --root PATH" },
+      { id = "gate-stage", command_class = "gate", invocation = "cairn gate <stage> <change> --root PATH" },
+      { id = "gate-tasks", command_class = "gate", invocation = "cairn gate tasks <change> --root PATH" },
+      { id = "init", command_class = "change-create", invocation = "cairn init --root PATH" },
+      { id = "new", command_class = "change-create", invocation = "cairn new <name> [--request TEXT] --root PATH" },
+      { id = "observe", command_class = "context", invocation = "cairn observe <view> --root PATH" },
+      { id = "readiness", command_class = "readiness", invocation = "cairn readiness <change> --root PATH" },
+      { id = "status", command_class = "status", invocation = "cairn status --root PATH" },
+      { id = "sync", command_class = "sync-execute", invocation = "cairn sync <change> --root PATH" },
+      { id = "traceability-coverage", command_class = "traceability", invocation = "cairn traceability coverage --root PATH" },
+      { id = "validate", command_class = "status", invocation = "cairn validate --root PATH" },
+      { id = "workflow-instructions", command_class = "workflow-inspect", invocation = "cairn workflow instructions <artifact> --change <change> --root PATH" },
+      { id = "workflow-status", command_class = "workflow-inspect", invocation = "cairn workflow status <change> --root PATH" },
+    ],
+    entry = {
+      id = "entry",
+      version = 1,
+      goal = "Find the current Cairn project state, then request one artifact's current stage instructions.",
+      layout = ".cairn",
+      discovery_routes = ["status", "change-list", "workflow-status", "context"],
+      readiness_routes = ["doctor", "validate", "readiness", "gate-tasks"],
+      stage_route = "workflow-instructions",
+      profile_route = "change-create",
+      profiles = AgentGuidanceProfiles,
+      boundaries = GeneratedEntryBoundaries,
+      required_evidence = GeneratedEntryEvidence,
+      max_bytes = GeneratedEntryMaxBytes,
+      max_stage_route_bytes = GeneratedEntryStageRouteMaxBytes,
+    },
     descriptors = [
       {
         id = "apply",
         version = 1,
         goal = "Implement the accepted change without weakening its requirements or policy boundaries.",
         success_evidence = ["Changed code and tests map to accepted requirements.", "Relevant checks pass with recorded receipts."],
-        required_evidence = ["Accepted proposal, design, specifications, and tasks", "Baseline and final check results"],
-        command_classes = ["artifact-edit", "context", "workflow-inspect"],
+        required_evidence = ["Accepted proposal, design, specifications, and tasks", "Baseline and final check results", "Current readiness observation for the selected change"],
+        command_classes = ["artifact-edit", "context", "readiness", "workflow-inspect"],
         mutation_class = "preview_first",
         progress_rule = GeneratedWorkflowProgress,
-        immediate_action = "Run cairn workflow instructions for the selected change, then inspect its accepted artifacts before editing files.",
+        immediate_action = "Run {command:readiness}, then follow {command:workflow-instructions} for the accepted artifacts before editing files.",
+        immediate_action_commands = ["readiness", "workflow-instructions"],
         output_shape = GeneratedWorkflowOutput,
         constraints = GeneratedPreviewConstraints,
         non_claims = GeneratedWorkflowNonClaims,
@@ -662,11 +719,12 @@ let WorkflowRequiredNonClaims = [
         version = 1,
         goal = "Archive a completed change only after required gates, sync, and evidence checks pass.",
         success_evidence = ["Accepted specification deltas are synchronized.", "The archive receipt identifies the completed package and checked plan."],
-        required_evidence = ["Passing required gates", "Fresh sync and archive plans", "Completed task evidence"],
-        command_classes = ["archive-execute", "gate", "sync-execute", "workflow-inspect"],
+        required_evidence = ["Passing required gates", "Fresh sync and archive plans", "Completed task evidence", "Current readiness observation for the selected change"],
+        command_classes = ["archive-execute", "gate", "readiness", "sync-execute", "workflow-inspect"],
         mutation_class = "preview_first",
         progress_rule = GeneratedWorkflowProgress,
-        immediate_action = "Run the required gates, preview sync and archive plans, then execute only their unchanged plan hashes.",
+        immediate_action = "Run {command:readiness}, then preview its sync and archive plans and execute only their unchanged plan hashes.",
+        immediate_action_commands = ["readiness"],
         output_shape = GeneratedWorkflowOutput,
         constraints = GeneratedPreviewConstraints,
         non_claims = GeneratedWorkflowNonClaims,
@@ -676,11 +734,12 @@ let WorkflowRequiredNonClaims = [
         version = 1,
         goal = "Complete each active change through implementation, validation, sync, and archive with bounded evidence.",
         success_evidence = ["Each selected task is complete or has an exact blocker.", "Each completed change has passing gates and an archive receipt."],
-        required_evidence = ["Dependency order and active status", "Implementation and gate receipts", "Fresh sync and archive plans"],
-        command_classes = ["archive-execute", "artifact-edit", "context", "gate", "sync-execute", "workflow-inspect"],
+        required_evidence = ["Dependency order and active status", "Implementation and gate receipts", "Fresh sync and archive plans", "Current readiness observation for each selected change"],
+        command_classes = ["archive-execute", "artifact-edit", "context", "gate", "readiness", "sync-execute", "workflow-inspect"],
         mutation_class = "preview_first",
         progress_rule = GeneratedWorkflowProgress,
-        immediate_action = "Run cairn workflow status, select the first unblocked change, and inspect its instructions and task evidence.",
+        immediate_action = "Run {command:workflow-status}, then {command:drain-plan-readiness} for the next change and follow {command:workflow-instructions}.",
+        immediate_action_commands = ["workflow-status", "drain-plan-readiness", "workflow-instructions"],
         output_shape = GeneratedWorkflowOutput,
         constraints = GeneratedPreviewConstraints,
         non_claims = GeneratedWorkflowNonClaims,
@@ -694,7 +753,8 @@ let WorkflowRequiredNonClaims = [
         command_classes = ["context", "spec-read", "status", "workflow-inspect"],
         mutation_class = "read_only",
         progress_rule = GeneratedWorkflowProgress,
-        immediate_action = "Run cairn status for the explicit project root, then inspect only the relevant specifications and context.",
+        immediate_action = "Run {command:status} for the explicit project root, then inspect only the relevant specifications and context.",
+        immediate_action_commands = ["status"],
         output_shape = GeneratedWorkflowOutput,
         constraints = GeneratedExploreConstraints,
         non_claims = GeneratedWorkflowNonClaims,
@@ -718,11 +778,12 @@ let WorkflowRequiredNonClaims = [
         version = 1,
         goal = "Check requirement coverage, gates, tests, and receipts without changing lifecycle artifacts.",
         success_evidence = ["Required checks pass or return exact diagnostics.", "Traceability has no missing or dangling references."],
-        required_evidence = ["Gate and test outputs", "Traceability and receipt identities", "Known blockers and non-claims"],
-        command_classes = ["gate", "receipt-inspect", "traceability", "workflow-inspect"],
+        required_evidence = ["Gate and test outputs", "Traceability and receipt identities", "Known blockers and non-claims", "Current readiness observation for the selected change", "Declared completion inputs and subject identity"],
+        command_classes = ["gate", "readiness", "receipt-inspect", "traceability", "workflow-inspect"],
         mutation_class = "read_only",
         progress_rule = GeneratedWorkflowProgress,
-        immediate_action = "Run the smallest required gate and traceability check for the selected change before broad validation.",
+        immediate_action = "Run {command:readiness}, then follow {command:workflow-instructions} for the recorded verification inputs.",
+        immediate_action_commands = ["readiness", "workflow-instructions"],
         output_shape = GeneratedWorkflowOutput,
         constraints = GeneratedWorkflowConstraints,
         non_claims = GeneratedWorkflowNonClaims,
@@ -1366,13 +1427,13 @@ let WorkflowRequiredNonClaims = [
     },
     {
       command = "sync",
-      top_level_keys = ["actions", "blocked", "change", "cross_repo_dependencies", "cross_repo_evidence_issues", "delta_specs", "dry_run", "input_hash", "layout", "merge_preflight", "mutated", "mutation_manifest", "plan_hash", "policy", "policy_hash", "reasons", "receipt_hash"],
+      top_level_keys = ["actions", "blocked", "change", "cross_repo_dependencies", "cross_repo_evidence_issues", "delta_specs", "dry_run", "input_hash", "layout", "merge_preflight", "mutated", "mutation_manifest", "plan_hash", "policy", "policy_hash", "policy_selection", "reasons", "receipt_hash"],
       action_keys = ["description", "kind", "path"],
       hash_fields = ["input_hash", "plan_hash", "policy_hash", "receipt_hash"],
     },
     {
       command = "archive",
-      top_level_keys = ["actions", "blocked", "change", "cross_repo_dependencies", "cross_repo_evidence_issues", "dry_run", "input_hash", "layout", "mutated", "mutation_manifest", "plan_hash", "policy", "policy_hash", "reasons", "receipt_hash"],
+      top_level_keys = ["actions", "blocked", "change", "cross_repo_dependencies", "cross_repo_evidence_issues", "dry_run", "input_hash", "layout", "mutated", "mutation_manifest", "plan_hash", "policy", "policy_hash", "policy_selection", "reasons", "receipt_hash"],
       action_keys = ["description", "kind", "path"],
       hash_fields = ["input_hash", "plan_hash", "policy_hash", "receipt_hash"],
     },

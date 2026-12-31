@@ -1,6 +1,6 @@
 # Cairn Policy Source
 
-The current policy source files come from [OnixResearch/cairn](https://github.com/OnixResearch/cairn) at verified revision `a1e8a0d2d0af0b8b10f63e70fe4a674f5885b127`. The dated audits below retain their original cohort boundaries; the verified MCP cutover supersedes their migration blockers, not historical runtime findings.
+The current policy source files come from [OnixResearch/cairn](https://github.com/OnixResearch/cairn) at verified revision `94cf2c6ebcf2df56bab9db2abc27d8f140809290`. The dated audits below retain their original cohort boundaries; the verified MCP cutover supersedes their migration blockers, not historical runtime findings.
 
 Imported files:
 
